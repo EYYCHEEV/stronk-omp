@@ -590,6 +590,7 @@ let registryDescription: string | undefined;
  */
 export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchResultDetails>, FileTouchingTool {
 	readonly name = "web_search";
+	readonly compactDescription = "Search; cite sources.";
 	readonly approval = "read" as const;
 	/** Touches no file: later edits need not wait for the search. */
 	touchedFiles(): readonly string[] {

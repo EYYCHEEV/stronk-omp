@@ -15,6 +15,7 @@ import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
 import { parseSessionOrigin, type SessionOrigin } from "./session-entries";
 import { visitEntriesFromFile } from "./session-loader";
+import { projectJournalFile } from "./journal-replay";
 import { computeDefaultSessionDirAsync } from "./session-paths";
 import {
 	FileSessionStorage,
@@ -552,14 +553,54 @@ async function scanSessionFile(
 		return cached.info ? { ...cached.info } : undefined;
 	}
 	try {
-		const [content, suffix] = await storage.readTextSlices(
-			file,
-			SESSION_LIST_PREFIX_BYTES,
-			withStatus ? SESSION_LIST_SUFFIX_BYTES : 0,
-		);
+		const preview: Record<string, unknown>[] = [];
+		let previewLeft = SESSION_LIST_PREFIX_BYTES,
+			journalMessages = 0,
+			journalAssistant = 0;
+		let journalSummary: string | undefined;
+		const journalTail: SessionTail = { status: "unknown" };
+		let firstUser = false;
+		const projected =
+			storage instanceof FileSessionStorage
+				? await projectJournalFile(file, e => {
+						if (e.type === "session") {
+							preview.push({ ...e });
+							return;
+						}
+						if (e.type === "compaction" && e.shortSummary) journalSummary = e.shortSummary;
+						if (e.type === "custom_message" && !firstUser && skillInvocation(e)) {
+							preview.push({ ...e });
+							firstUser = true;
+						}
+						if (e.type !== "message") return;
+						journalMessages++;
+						const m = e.message;
+						if (withStatus) journalTail.status = statusFromTailMessage(m);
+						if (m.role === "assistant") {
+							journalAssistant++;
+							journalTail.model =
+								m.provider && m.model
+									? singleLine(stripControl(`${m.provider}/${m.model}`)).trim() || undefined
+									: undefined;
+						}
+						if (
+							(m.role === "user" || m.role === "assistant") &&
+							(previewLeft > 0 || (!firstUser && m.role === "user"))
+						) {
+							const text = textContent(m.content, " ").slice(0, previewLeft || SESSION_LIST_PREFIX_BYTES);
+							previewLeft = Math.max(0, previewLeft - text.length);
+							if (m.role === "user" && text) firstUser = true;
+							preview.push({ type: "message", message: { role: m.role, content: text } });
+						}
+					})
+				: undefined;
+		const [content, rawSuffix] = projected
+			? ["", ""]
+			: await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, withStatus ? SESSION_LIST_SUFFIX_BYTES : 0);
 		const { size, mtime } = stat;
-		const entries = parseJsonlLenient<Record<string, unknown>>(content);
-		const header = parseSessionListHeader(content, entries);
+		const entries = projected ? preview : parseJsonlLenient<Record<string, unknown>>(content);
+		const header = projected ? sessionListHeaderFromRecord(entries[0]) : parseSessionListHeader(content, entries);
+		const suffix = rawSuffix;
 		if (!header) {
 			// Cache the negative result too: an unparseable file stays unparseable
 			// until its stat identity changes.
@@ -571,7 +612,7 @@ async function scanSessionFile(
 		let assistantTurns = 0;
 		let firstMessage = "";
 		const allMessages: string[] = [];
-		let shortSummary: string | undefined;
+		let shortSummary: string | undefined = journalSummary;
 
 		for (let i = 1; i < entries.length; i++) {
 			const entry = entries[i] as {
@@ -610,14 +651,16 @@ async function scanSessionFile(
 			}
 		}
 
-		assistantTurns = Math.max(assistantTurns, countAssistantMarkers(content), countAssistantMarkers(suffix));
+		assistantTurns = projected
+			? journalAssistant
+			: Math.max(assistantTurns, countAssistantMarkers(content), countAssistantMarkers(suffix));
 		// Records between the bounded windows go unseen: a first prompt behind a
 		// large leading entry (memory recall, attachment) or a reply (after a
 		// `/skill:` invocation), and an assistant record that fits in neither
 		// window. Recover both in one line-boundary pass rather than trusting the gap.
 		let needPrompt = !firstMessage;
 		let needTurn = assistantTurns === 0;
-		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES) {
+		if (!projected && (needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES) {
 			const recover = (line: string): boolean => {
 				// A skill-started session's first record holds the whole SKILL.md, past the prefix window.
 				const invocation = needPrompt ? skillInvocationLine(line) : undefined;
@@ -666,7 +709,7 @@ async function scanSessionFile(
 			}
 		}
 		firstMessage ||= extractFirstDisplayMessageFromPrefix(content) ?? "";
-		const messageCount = Math.max(parsedMessageCount, countMessageMarkers(content));
+		const messageCount = projected ? journalMessages : Math.max(parsedMessageCount, countMessageMarkers(content));
 		const info: SessionInfo = {
 			path: file,
 			id: header.id,
@@ -682,7 +725,7 @@ async function scanSessionFile(
 			size,
 			firstMessage: firstMessage || "(no messages)",
 			allMessagesText: allMessages.length > 0 ? allMessages.join(" ") : firstMessage,
-			...(withStatus ? deriveSessionTail(suffix) : { status: undefined }),
+			...(withStatus ? (projected ? journalTail : deriveSessionTail(suffix)) : { status: undefined }),
 		};
 		// The cache keeps its own shallow copy; hits also hand out copies, so
 		// callers can never mutate the shared cached object.
@@ -1156,6 +1199,13 @@ interface SessionActivity {
  * header's creation time, and to `-Infinity` for an unreadable file.
  */
 async function lastActivity(session: SessionInfo, storage: SessionStorage): Promise<SessionActivity> {
+	if (storage instanceof FileSessionStorage) {
+		let last: SessionActivity = { time: session.created.getTime(), id: undefined };
+		const projected = await projectJournalFile(session.path, e => {
+			if (movesConversation(e)) last = { time: Date.parse(e.timestamp), id: e.id };
+		});
+		if (projected) return last;
+	}
 	for (let window = ACTIVITY_TAIL_BYTES; ; window *= 4) {
 		let suffix: string;
 		try {

@@ -610,7 +610,7 @@ export interface SessionMaintenanceHost {
 	/** Re-aligns advisors after an in-place prune their own contexts already cover (no re-prime). */
 	rebaseAdvisorPrefix(reason: string): void;
 	rebaseAfterCompaction(): void;
-	recordAnchoredHistoryRewrite(tokensRemoved: number): void;
+	recordAnchoredHistoryRewrite(tokensRemoved: number): string | undefined | void;
 	getContextBreakdown(options?: {
 		contextWindow?: number;
 		pendingMessages?: AgentMessage[];
@@ -894,7 +894,12 @@ export class SessionMaintenance {
 	/** Persists a prune (undoing it if the rewrite fails) and rebuilds the live context from the rewritten branch. */
 	async #persistPrune(result: PruneResult, advisorRebaseReason: string): Promise<void> {
 		try {
-			await this.#host.sessionManager.rewriteEntries();
+			await this.#host.sessionManager.rewriteEntries(
+				result.changedEntryIds.flatMap(id => [
+					{ id, field: "message.content" as const },
+					{ id, field: "message.prunedAt" as const },
+				]),
+			);
 		} catch (error) {
 			result.undo();
 			throw error;
@@ -1003,6 +1008,7 @@ export class SessionMaintenance {
 		let removed = 0;
 		let tokensFreed = 0;
 		let anchoredTokensRemoved = 0;
+		const changed: { id: string }[] = [];
 		for (const [index, entry] of branchEntries.entries()) {
 			// Only entries the anchor's provider-reported prompt already carried may
 			// be subtracted from it, and a remote compaction's replacement history
@@ -1012,6 +1018,7 @@ export class SessionMaintenance {
 				const before = this.#tokenizer.countMessage(entry.message, countOptions);
 				const dropped = stripImagesFromMessage(entry.message);
 				if (dropped === 0) continue;
+				changed.push({ id: entry.id });
 				const saved = Math.max(0, before - this.#tokenizer.countMessage(entry.message, countOptions));
 				removed += dropped;
 				tokensFreed += saved;
@@ -1038,6 +1045,7 @@ export class SessionMaintenance {
 				kept.push({ type: "text", text: "[image removed]" });
 			}
 			entry.content = kept;
+			changed.push({ id: entry.id });
 			// A spread keeps the second count off the projected message's memoized identity.
 			const saved = Math.max(
 				0,
@@ -1050,8 +1058,9 @@ export class SessionMaintenance {
 		if (removed === 0) {
 			return { removed: 0, tokensFreed: 0 };
 		}
-		this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
-		await this.#host.sessionManager.rewriteEntries();
+		const anchor = this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
+		if (anchor) changed.push({ id: anchor });
+		await this.#host.sessionManager.rewriteEntries(changed);
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.resetAdvisorRuntimes("drop-images");
@@ -1115,6 +1124,7 @@ export class SessionMaintenance {
 			const countOptions = { excludeEncryptedReasoning: true } as const;
 			const model = this.#host.model();
 			const nativeHistoryReplay = openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState);
+			const changed: { id: string }[] = [];
 			for (const [index, entry] of branchEntries.entries()) {
 				let saved: number;
 				if (entry.type === "message" && entry.message.role === "assistant") {
@@ -1160,6 +1170,7 @@ export class SessionMaintenance {
 					if ("role" in note) invalidateMessageCache(note);
 					notesDropped++;
 				}
+				changed.push({ id: entry.id });
 				tokensFreed += saved;
 				if (isAnchored(index)) {
 					anchoredTokensRemoved += saved;
@@ -1175,8 +1186,9 @@ export class SessionMaintenance {
 				tokensFreed,
 			};
 			if (removed === 0 && notesDropped === 0) return result;
-			this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
-			await this.#host.sessionManager.rewriteEntries();
+			const anchor = this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
+			if (anchor) changed.push({ id: anchor });
+			await this.#host.sessionManager.rewriteEntries(changed);
 			const sessionContext = this.#host.buildDisplaySessionContext();
 			this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 			this.#host.resetAdvisorRuntimes("shake");
@@ -1298,7 +1310,7 @@ export class SessionMaintenance {
 		applyShakeRegions(items);
 		try {
 			this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
-			await this.#host.sessionManager.rewriteEntries();
+			await this.#host.sessionManager.rewriteEntries(Array.from(entrySnapshots.keys(), ({ id }) => ({ id })));
 		} catch (error) {
 			for (const [entry, snapshot] of entrySnapshots) Object.assign(entry, snapshot);
 			// The rewrite just failed, so restore the live history without writing to the session.
@@ -2285,7 +2297,7 @@ export class SessionMaintenance {
 				const entry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 				if (entry) {
 					entry.warning = warning;
-					await this.#host.sessionManager.rewriteEntries();
+					await this.#host.sessionManager.rewriteEntries([{ id: entry.id, field: "warning" }]);
 				}
 				this.#host.emitNotice("warning", warning, "compaction");
 				return { ...COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION, historyRewritten: true };
@@ -5700,7 +5712,7 @@ export class SessionMaintenance {
 			[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
 		};
 		try {
-			await this.#host.sessionManager.rewriteEntries();
+			await this.#host.sessionManager.rewriteEntries([{ id: entry.id, field: "withoutThinking" }]);
 		} catch (error) {
 			entry.preserveData = preserveData;
 			logger.warn("Persisting the snapcompact archive without reasoning failed", {
@@ -6061,7 +6073,7 @@ export class SessionMaintenance {
 						const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 						if (stampEntry) {
 							stampEntry.warning = deadEndWarning;
-							await this.#host.sessionManager.rewriteEntries();
+							await this.#host.sessionManager.rewriteEntries([{ id: stampEntry.id, field: "warning" }]);
 						}
 					}
 					// A successful frame rescue rewrote history and activated a new
@@ -6949,7 +6961,7 @@ export class SessionMaintenance {
 					: this.#projectCompactedContextTokens(args);
 			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
 				savedCompactionEntry.tokensAfter = postRescueTokensAfter;
-				await this.#host.sessionManager.rewriteEntries();
+				await this.#host.sessionManager.rewriteEntries([{ id: savedCompactionEntry.id, field: "tokensAfter" }]);
 			}
 		}
 		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
@@ -6963,7 +6975,7 @@ export class SessionMaintenance {
 			const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch()) ?? savedCompactionEntry;
 			if (stampEntry) {
 				stampEntry.warning = deadEndWarning;
-				await this.#host.sessionManager.rewriteEntries();
+				await this.#host.sessionManager.rewriteEntries([{ id: stampEntry.id, field: "warning" }]);
 			}
 		}
 

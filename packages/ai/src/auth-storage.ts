@@ -32,7 +32,7 @@ import { KeyCascade, KeyOverrides } from "./auth/cascade";
 import { CredentialHealth } from "./auth/health";
 import { OAuthAccounts } from "./auth/oauth";
 import { AccountPolicies } from "./auth/policy";
-import { CredentialPool } from "./auth/pool";
+import { CredentialPool, launchBound } from "./auth/pool";
 import { OAuthRefresher } from "./auth/refresh";
 import { ResetCredits } from "./auth/resets";
 import { RateLimits } from "./auth/rotation";
@@ -228,6 +228,11 @@ export class AuthStorage {
 	 * Legacy redirect for callers of the pre-namespace flat API (e.g. repo scripts).
 	 * @deprecated Use {@link AuthStorage.keys}`.get`.
 	 */
+	bindLaunchAccount(provider: string, id: number): void {
+		if (!(this.#backend instanceof LocalAuthStorageBackend)) throw new Error("--oauth-account requires a local credential owner");
+		this.#backend.bindLaunchAccount(provider, id);
+	}
+
 	getApiKey(provider: string, sessionId?: string, options?: AuthApiKeyOptions): Promise<string | undefined> {
 		return this.keys.get(provider, sessionId, options);
 	}
@@ -292,7 +297,13 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 		this.#policies.replace(config.accountPolicies, config.defaultReservePct, stored);
 	}
 
+	bindLaunchAccount(provider: string, id: number): void {
+		if (this.#overrides.has(provider)) throw new Error("--oauth-account conflicts with a configured key");
+		this.#modules.pool.bindLaunchAccount(provider, id);
+	}
+
 	async replaceStore(store: AuthCredentialStore, options: { sourceLabel?: string } = {}): Promise<void> {
+		if (launchBound()) throw new Error("Cannot replace the credential store during an account-bound launch");
 		const next = this.#compose(store, options.sourceLabel ?? this.#options.sourceLabel);
 		try {
 			await next.pool.reload();

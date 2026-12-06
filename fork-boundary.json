@@ -1,0 +1,1244 @@
+{
+  "schemaVersion": 2,
+  "release": {
+    "version": "19.4.4-stronk.1",
+    "disabledPatch": "0004-lean-system-prompt",
+    "reason": "Captain ruling 2026-12-06: keep baseline A built-in system prompt, no prompt cut."
+  },
+  "auditHead": "a9fcb2a51bc7fc9f35796d872ade47c9298e114e",
+  "upstreamUrl": "https://github.com/can1357/oh-my-pi.git",
+  "base": {
+    "tag": "v18.22.2",
+    "commit": "e1ae2cc998efd1ca151b46ebefc0e0dab6c23c63"
+  },
+  "targets": [
+    {
+      "tag": "v19.4.4",
+      "commit": "a9fcb2a51bc7fc9f35796d872ade47c9298e114e"
+    }
+  ],
+  "contracts": [
+    {
+      "id": "messdeck",
+      "disposition": "extension",
+      "owner": "messdeck",
+      "paths": [
+        "packages/coding-agent/test/stronk-compat/fixtures/file-36a255b2/index.ts.fixture",
+        "packages/coding-agent/test/stronk-compat/fixtures/file-433bb2c9/index.ts.fixture",
+        "packages/coding-agent/test/stronk-compat/fixtures/file-bf674912/index.ts.fixture",
+        "packages/coding-agent/test/stronk-compat/fixtures/file-d125b7a7/index.ts.fixture",
+        "packages/coding-agent/test/stronk-compat/fixtures/file-f81c17fb/index.ts.fixture",
+        "packages/coding-agent/test/stronk-compat/fixtures/mail-0ccf71ca/index.ts.fixture",
+        "packages/coding-agent/test/stronk-compat/fixtures/mail-2530c4b0/index.ts.fixture",
+        "packages/coding-agent/test/stronk-compat/fixtures/mail-8dbb1f75/index.ts.fixture"
+      ],
+      "tests": [
+        "packages/coding-agent/test/stronk-compat/messdeck.test.ts"
+      ]
+    },
+    {
+      "id": "quarterdeck-wake",
+      "disposition": "extension",
+      "owner": "quarterdeck-omp-wake",
+      "paths": [
+        "packages/coding-agent/test/stronk-compat/fixtures/quarterdeck/index.ts.fixture"
+      ],
+      "tests": [
+        "packages/coding-agent/test/stronk-compat/quarterdeck-wake.test.ts"
+      ]
+    },
+    {
+      "id": "herdr-bridge",
+      "disposition": "extension",
+      "owner": "herdr-omp",
+      "paths": [
+        "packages/coding-agent/test/stronk-compat/fixtures/herdr/bridge.ts.fixture"
+      ],
+      "tests": [
+        "packages/coding-agent/test/stronk-compat/herdr-bridge.test.ts"
+      ]
+    },
+    {
+      "id": "python-eval",
+      "disposition": "core",
+      "owner": "coding-agent-eval",
+      "paths": [
+        "packages/coding-agent/src/tools/eval.ts",
+        "packages/coding-agent/src/tools/approval.ts",
+        "packages/coding-agent/src/eval/py/executor.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/stronk-compat/python-eval.test.ts"
+      ]
+    },
+    {
+      "id": "computer-prelude",
+      "disposition": "core",
+      "owner": "coding-agent-sdk",
+      "paths": [
+        "packages/coding-agent/src/sdk.ts",
+        "packages/coding-agent/src/tools/computer.ts",
+        "packages/coding-agent/src/tools/computer/protocol.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/stronk-compat/computer-prelude.test.ts"
+      ]
+    },
+    {
+      "id": "workstation-extensions",
+      "disposition": "extension",
+      "owner": "workstation-extensions",
+      "paths": [
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/extensions/agent-turn-timer.ts.fixture",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/extensions/auto-resume-aborted.ts.fixture",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/extensions/dollar-skill-trigger.ts.fixture",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/extensions/lane-loader.ts.fixture",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/extensions/profile-marker.ts.fixture",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/extensions/skill-use-record.ts.fixture",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/extensions/thinking-divider.ts.fixture"
+      ],
+      "tests": [
+        "packages/coding-agent/test/stronk-compat/workstation-extensions.test.ts"
+      ]
+    },
+    {
+      "id": "safe-read-block",
+      "disposition": "extension",
+      "owner": "safe-read-block",
+      "paths": [
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/extensions/safe-read-block/index.ts.fixture",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/extensions/safe-read-block/path-policy.ts.fixture",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/extensions/safe-read-block/path-policy.json"
+      ],
+      "tests": [
+        "packages/coding-agent/test/stronk-compat/workstation-extensions.test.ts"
+      ]
+    },
+    {
+      "id": "tool-interceptor",
+      "disposition": "core",
+      "owner": "coding-agent-tools",
+      "paths": [
+        "packages/coding-agent/src/tools/tool-interceptor.ts",
+        "packages/coding-agent/src/tools/settings.ts",
+        "packages/coding-agent/src/extensibility/extensions/wrapper.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/stronk-compat/workstation-extensions.test.ts"
+      ]
+    },
+    {
+      "id": "profiles",
+      "disposition": "core",
+      "owner": "coding-agent-config",
+      "paths": [
+        "packages/coding-agent/src/config/settings.ts",
+        "packages/coding-agent/src/config/model-resolver.ts",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/profiles/sp-cohi.yml",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/profiles/sp-coxhi.yml",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/profiles/sp-csxhi.yml",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/profiles/sp-dbb.yml",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/profiles/sp-oaxhi.yml",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/profiles/sp-osxhi.yml",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/profiles/sp-sdsf.yml",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/profiles/sp-xgxhi.yml"
+      ],
+      "tests": [
+        "packages/coding-agent/test/stronk-compat/profiles.test.ts"
+      ]
+    },
+    {
+      "id": "neil-no-anthropic",
+      "disposition": "extension",
+      "owner": "neil-fleet-routing",
+      "paths": [
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/neil/clean-global.yml",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/neil/global.yml",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/neil/launch.yml",
+        "packages/coding-agent/test/stronk-compat/fixtures-l1b/neil/project.yml"
+      ],
+      "tests": [
+        "packages/coding-agent/test/stronk-compat/profiles.test.ts"
+      ]
+    },
+    {
+      "id": "shell-runtime",
+      "disposition": "core",
+      "owner": "upstream-shell",
+      "paths": [
+        "crates/shell/src/shell.rs",
+        "crates/shell/src/bash/engine.rs",
+        "packages/tui/src/driver/session.ts"
+      ],
+      "tests": []
+    },
+    {
+      "id": "bundle-build",
+      "disposition": "core",
+      "owner": "coding-agent-build",
+      "paths": [
+        "package.json",
+        "bun.lock",
+        "packages/coding-agent/scripts/compile-binary.ts"
+      ],
+      "tests": []
+    },
+    {
+      "id": "legacy-memory",
+      "disposition": "core",
+      "owner": "coding-agent-memory",
+      "paths": [
+        "packages/coding-agent/src/memory-backend/resolve.ts",
+        "packages/coding-agent/src/hindsight/backend.ts",
+        "packages/coding-agent/src/mnemopi/backend.ts",
+        "packages/mnemopi/package.json"
+      ],
+      "tests": []
+    },
+    {
+      "id": "rpc-wire",
+      "disposition": "core",
+      "owner": "coding-agent-rpc",
+      "paths": [
+        "packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json",
+        "sdk/go/omp-rpc/wire.go",
+        "sdk/python/omp-rpc/src/omp_rpc/_wire.py",
+        "sdk/rust/omp-rpc/src/wire.rs"
+      ],
+      "tests": []
+    },
+    {
+      "id": "fork-workflow",
+      "disposition": "retired",
+      "owner": "coding-agent-workflow",
+      "paths": [
+        "packages/coding-agent/src/task/executor.ts",
+        "packages/coding-agent/src/session/todo-tracker.ts",
+        "packages/coding-agent/src/prompts/agents/reviewer.md"
+      ],
+      "tests": []
+    },
+    {
+      "id": "oauth-account",
+      "disposition": "patch",
+      "owner": "launch-auth",
+      "paths": [
+        "packages/coding-agent/src/main.ts",
+        "packages/coding-agent/src/cli/args.ts",
+        "packages/ai/src/auth-storage.ts",
+        "packages/ai/src/auth/pool.ts",
+        "packages/ai/src/auth/cascade.ts"
+      ],
+      "tests": []
+    },
+    {
+      "id": "lane-runtime",
+      "disposition": "patch",
+      "owner": "agent-session",
+      "paths": [
+        "packages/coding-agent/src/session/session-manager.ts",
+        "packages/coding-agent/src/session/agent-session.ts",
+        "packages/coding-agent/src/extensibility/extensions/loader.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/stronk-compat/workstation-extensions.test.ts"
+      ]
+    },
+    {
+      "id": "archive-prewrite",
+      "disposition": "patch",
+      "owner": "archive-reader",
+      "paths": [
+        "packages/utils/src/ar/open.ts",
+        "packages/utils/src/ar/types.ts",
+        "packages/utils/src/ar/tar.ts",
+        "packages/utils/src/ar/zip.ts"
+      ],
+      "tests": []
+    },
+    {
+      "id": "eval-ingress",
+      "disposition": "patch",
+      "owner": "eval-runtime",
+      "paths": [
+        "packages/coding-agent/src/eval/executor-base.ts",
+        "packages/coding-agent/src/utils/title-generator.ts"
+      ],
+      "tests": []
+    },
+    {
+      "id": "status-segments",
+      "disposition": "patch",
+      "owner": "interactive-status",
+      "paths": [
+        "packages/coding-agent/src/ui/status/status-line.tsx",
+        "packages/coding-agent/src/modes/interactive/status-line.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/stronk-compat/workstation-extensions.test.ts"
+      ]
+    },
+    {
+      "id": "append-only-journal",
+      "disposition": "patch",
+      "owner": "session-persistence",
+      "paths": [
+        "packages/coding-agent/src/session/session-storage.ts",
+        "packages/coding-agent/src/session/session-loader.ts"
+      ],
+      "tests": []
+    },
+    {
+      "id": "lean-tool-usage",
+      "disposition": "patch",
+      "owner": "agent-tool-schema",
+      "paths": [
+        "packages/agent/src/agent-loop.ts",
+        "packages/coding-agent/src/internal-urls/help-protocol.ts"
+      ],
+      "tests": []
+    },
+    {
+      "id": "browser-opt-in",
+      "disposition": "patch",
+      "owner": "browser-prelude",
+      "paths": [
+        "packages/coding-agent/src/tools/browser/settings.ts",
+        "packages/coding-agent/src/tools/browser/prelude-definition.ts"
+      ],
+      "tests": []
+    },
+    {
+      "id": "stock-system-prompt",
+      "disposition": "core",
+      "owner": "coding-agent-prompt",
+      "paths": [
+        "packages/coding-agent/src/system-prompt.ts",
+        "packages/coding-agent/src/prompts/system/system-prompt.md"
+      ],
+      "tests": []
+    },
+    {
+      "id": "cli-fast-info",
+      "disposition": "patch",
+      "owner": "coding-agent-cli",
+      "paths": [
+        "packages/coding-agent/src/cli.ts"
+      ],
+      "tests": []
+    },
+    {
+      "id": "terminal-probe-deadline",
+      "disposition": "patch",
+      "owner": "tui-driver",
+      "paths": [
+        "packages/tui/src/driver/io.ts",
+        "packages/tui/src/driver/process/terminal-input.ts"
+      ],
+      "tests": []
+    },
+    {
+      "id": "optional-feature-loading",
+      "disposition": "patch",
+      "owner": "interactive-runtime",
+      "paths": [
+        "packages/coding-agent/src/modes/interactive-mode.ts",
+        "packages/ai/src/providers/anthropic.ts"
+      ],
+      "tests": []
+    },
+    {
+      "id": "bundled-catalog-frames",
+      "disposition": "patch",
+      "owner": "model-catalog",
+      "paths": [
+        "packages/catalog/src/models.ts",
+        "packages/coding-agent/scripts/json-parse-plugin.ts"
+      ],
+      "tests": []
+    },
+    {
+      "id": "scoped-idle-discovery",
+      "disposition": "patch",
+      "owner": "model-registry",
+      "paths": [
+        "packages/coding-agent/src/config/model-registry.ts",
+        "packages/ai/src/auth/usage.ts"
+      ],
+      "tests": []
+    }
+  ],
+  "patches": [
+    {
+      "id": "01-core-extension-seams",
+      "file": "patches/stronk/01-core-extension-seams.patch",
+      "sha256": "18265433da0dcc81d63789391775d5136f31140dc8b6da4f5519aae997770244",
+      "contracts": [
+        "messdeck",
+        "quarterdeck-wake",
+        "herdr-bridge",
+        "workstation-extensions",
+        "status-segments"
+      ]
+    },
+    {
+      "id": "02-extension-terminal-compat",
+      "file": "patches/stronk/02-extension-terminal-compat.patch",
+      "sha256": "1ed801daf9121c83d2e38b77ca27feb75d3ece9236426ecae7feee547fd4e296",
+      "contracts": [
+        "workstation-extensions"
+      ]
+    },
+    {
+      "id": "03-embedded-eval-tracking",
+      "file": "patches/stronk/03-embedded-eval-tracking.patch",
+      "sha256": "6d7b8d3f3578d12fb2995fbb2191506f9b2b8818e42c4f3c0e140f96f050dd88",
+      "contracts": [
+        "python-eval"
+      ]
+    },
+    {
+      "id": "04-live-fleet-seams",
+      "file": "patches/stronk/04-live-fleet-seams.patch",
+      "sha256": "8f96265f02a0110df2ba3a009ee2505b88538b8632f58fc3671012d0e793ac9b",
+      "contracts": [
+        "oauth-account",
+        "profiles",
+        "lane-runtime",
+        "archive-prewrite",
+        "eval-ingress",
+        "python-eval",
+        "computer-prelude",
+        "messdeck",
+        "quarterdeck-wake",
+        "herdr-bridge",
+        "workstation-extensions",
+        "safe-read-block",
+        "status-segments"
+      ]
+    },
+    {
+      "id": "0001-append-only-sessions",
+      "file": "patches/stronk/0001-append-only-sessions.patch",
+      "sha256": "7df57790cda59b4267afe1982edfd7d65739c859047af229f404997e09f2a651",
+      "contracts": [
+        "append-only-journal",
+        "lane-runtime"
+      ]
+    },
+    {
+      "id": "0002-on-demand-tool-usage",
+      "file": "patches/stronk/0002-on-demand-tool-usage.patch",
+      "sha256": "8d42c0402d79bf9174dbbf27b7f7bf012f76be21ff93e37cb7b24bac3b67afe4",
+      "contracts": [
+        "lean-tool-usage",
+        "python-eval",
+        "computer-prelude"
+      ]
+    },
+    {
+      "id": "0003-browser-opt-in",
+      "file": "patches/stronk/0003-browser-opt-in.patch",
+      "sha256": "1928e42b73932ab25d9065d12f916094ff53cc1dae916e3c66e310e0dd1eb282",
+      "contracts": [
+        "browser-opt-in",
+        "computer-prelude"
+      ]
+    },
+    {
+      "id": "0005-fast-cli-info",
+      "file": "patches/stronk/0005-fast-cli-info.patch",
+      "sha256": "62a029b5a835a7c6cd03aabeb44b1c620252a6c8e4c23a450f771a710055306d",
+      "contracts": [
+        "cli-fast-info",
+        "bundle-build"
+      ]
+    },
+    {
+      "id": "0006-shared-terminal-probe",
+      "file": "patches/stronk/0006-shared-terminal-probe.patch",
+      "sha256": "54fe284b5ad37836c3fe82e5a0ba4b99ec999581c84e45b6bbbe110d92975fa3",
+      "contracts": [
+        "terminal-probe-deadline",
+        "shell-runtime"
+      ]
+    },
+    {
+      "id": "0007-lazy-optional-features",
+      "file": "patches/stronk/0007-lazy-optional-features.patch",
+      "sha256": "21b63d819ab8cdf668b7689dfffaf2477d6f3d57ff843adeaf4596f4cdb81bc6",
+      "contracts": [
+        "optional-feature-loading",
+        "legacy-memory",
+        "python-eval",
+        "computer-prelude"
+      ]
+    },
+    {
+      "id": "0008-provider-catalog-frames",
+      "file": "patches/stronk/0008-provider-catalog-frames.patch",
+      "sha256": "1ff859862c19b935de7dde4b589af1fd3c025d4696b76f55621196db3b378fa3",
+      "contracts": [
+        "bundled-catalog-frames",
+        "bundle-build",
+        "profiles",
+        "oauth-account"
+      ]
+    },
+    {
+      "id": "0009-scoped-idle-discovery",
+      "file": "patches/stronk/0009-scoped-idle-discovery.patch",
+      "sha256": "b71a8c001533f221f7044e989e34e91f6c8a36a6ab061aecd94cac5242086448",
+      "contracts": [
+        "scoped-idle-discovery",
+        "bundled-catalog-frames",
+        "profiles",
+        "oauth-account"
+      ]
+    },
+    {
+      "id": "0010-release-packaging",
+      "file": "patches/stronk/0010-release-packaging.patch",
+      "sha256": "897bb39a4d35e3c4f240dad01c1fb0b7f5b9829417c91b50a960bc231a4a0a89",
+      "contracts": [
+        "bundle-build",
+        "cli-fast-info"
+      ]
+    }
+  ],
+  "verification": {
+    "bunVersion": "1.4.4",
+    "bunSha256": "10702245766b225e70bbf6235fd6b47214fd94b4760d00ffaed8ab0df57ac235",
+    "buildArgv": [
+      "bun",
+      "--cwd=packages/coding-agent",
+      "run",
+      "build"
+    ],
+    "artifact": "packages/coding-agent/dist/omp",
+    "testArgv": [
+      "bun",
+      "test",
+      "./packages/coding-agent/test/stronk-compat"
+    ],
+    "fixtureSetSha256": "caf28021f493e9d358851c7d00bf3a72f2437ea3f6d2bf1766aa153199af8145"
+  },
+  "replay": {
+    "from": {
+      "tag": "v18.20.0",
+      "commit": "c308970263ae13744ea15ab67302e3dac840e266"
+    },
+    "to": {
+      "tag": "v18.22.2",
+      "commit": "e1ae2cc998efd1ca151b46ebefc0e0dab6c23c63"
+    },
+    "startCommit": "881981aa8b2d9e79c2fd9dcd27f75464facbff65",
+    "referenceMerge": "133f2e30c511b5261aa81a8d7a5a599aba2c4c03",
+    "referenceTree": "2d9f4ebe9085ae9266ff36c4f49b8acd6e5da695",
+    "conflictStagesSha256": "0b9a2f82fcdfb15e1907a8a9e45f61bffcc5bdbdbc4f50c5082780f05164b274",
+    "resolutions": [
+      {
+        "path": "crates/pi-shell/src/bash/mem_store.rs",
+        "base": {
+          "mode": "100644",
+          "blob": "1757c67f753ee3752aaf71265ec311258ed4267b"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "0a1822e3ae5b5beb0cd2e587db51ccbf49fc791e"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "586cb9dafd0ff826bf8c4bd79d830385462c3a1d"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "c920a4aa413d4c9e1b1f124f0e2881a437f034a7"
+        }
+      },
+      {
+        "path": "crates/pi-shell/src/shell/tests/session.rs",
+        "base": {
+          "mode": "100644",
+          "blob": "edf67b432980f8a57bfcfcabd9e2a1093c2edf3b"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "eba4bf23dec65b412c8a64656da8aad6d5a3fe72"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "f95a78a019d937c5b46d218dad4059b691e9ae74"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "854670ec3833b3a5eb6cee6c7df101d58d0722d2"
+        }
+      },
+      {
+        "path": "docs/mnemosyne-memory-backend.md",
+        "base": {
+          "mode": "100644",
+          "blob": "f0dc309cf9569471c85c375eae4aa824bbb5f0cb"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "3cad1cb35dad392e50664b2a9757893762ed3689"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "fe08e6b6d36ed541bcee5a41b3a56d3bcc5afe41"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "524fdf0bf3a9d9cdbf9e289d9ce6255ba84eb575"
+        }
+      },
+      {
+        "path": "packages/ai/CHANGELOG.md",
+        "base": {
+          "mode": "100644",
+          "blob": "919869f1d4f23737021b137e283c3907ffe56e60"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "8a7bf762276c107e305a92648f415b34a402f550"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "0c706460e87ce88f241f5897f3a2bd3550fb6de5"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "f9b796553c0242626d8baff899b262742accc9d9"
+        }
+      },
+      {
+        "path": "packages/ai/src/auth/cascade.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "cedfa188e4d3fc5f4ba186d4cf7a23eb72bee09a"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "3546db6f42e1772f2dd22dda061fdc1c1496dc6a"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "0f78b8b0413d42424a6ec1c8244b7dd651075d84"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "a24acc2d433d91aeeb70bd08447a610af119e663"
+        }
+      },
+      {
+        "path": "packages/ai/src/auth/select.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "38dec226ef50d2c7464c710537863743ecfd2527"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "e1874650c2910d7f0cb786aeafbaf243017b15b7"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "cc913d1c5cd2a8bc350d5f49e1b2aa0bf088a61e"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "243ce8270f569162b92d8f52993e3a3317925892"
+        }
+      },
+      {
+        "path": "packages/ai/src/auth/types.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "6205e080f64cc01aa2b90ebb2249e8afe7978a3d"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "022c87cb2e40fce6d662d8795d8a46b6bb806efe"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "75b21e080d8d4af1cc6281ae4c5f8bafeeb7c865"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "33859f56f8fdc4b3b850f785106528982c20801e"
+        }
+      },
+      {
+        "path": "packages/catalog/CHANGELOG.md",
+        "base": {
+          "mode": "100644",
+          "blob": "cb5b7961639a63de4c807ddd5d1a463cce5d31cb"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "c7b0a8f67429242afa0e850f0854f711944c5f57"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "7183c97ea32b2d6ee9a80f82d4bf58e3f966632e"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "83b07626c07b4875b6666b0180a08d2313de7ccb"
+        }
+      },
+      {
+        "path": "packages/catalog/src/compat/rules.json",
+        "base": {
+          "mode": "100644",
+          "blob": "9bd06b59d69966c593fa2c523ef252897b8f629f"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "13e6043d0bc88eb136339fec46b5dc8d8834fa2a"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "f4b9a901ae7ede5bf26afa80d8f757703e4fef0f"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "c2a5a3a4954649e47863d40f6a4dee8714dcc9e7"
+        }
+      },
+      {
+        "path": "packages/catalog/src/models.json",
+        "base": {
+          "mode": "100644",
+          "blob": "5e52b8e544aca18b8041f31f8d17e0f510dda954"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "b579d31410668ed6dab31e171972e93898c74d27"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "bb18915a1746a3c56b5d75e1a8a6bbbb06509bc9"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "286db2f7deaf96a68e52ffb09b7295da774315e2"
+        }
+      },
+      {
+        "path": "packages/catalog/src/provider-models/cache-provider-id.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "b910ebc2bb9aa505b8443464cf992912116bc72e"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "eab2d06267fc4b890c6272d874116b3252bc04aa"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "cd47c1a8222e9947ffa951271cf8e461fda941c2"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "3872ff69574edb67287860f2c76454abcdf2874f"
+        }
+      },
+      {
+        "path": "packages/coding-agent/CHANGELOG.md",
+        "base": {
+          "mode": "100644",
+          "blob": "1bc6d6e17afd80be521ef1425c298c6a7e1a29d1"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "4509c848660931ba8053b0b2174f22fa311000f2"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "1416be2991a65c6f556576034f017d8064c22ad8"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "4ed6070e4582c2807cd34174af8d94bf76d0d393"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/config/model-provider-discovery.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "b0442fa2c364079e73900ccc393be299e25af3dc"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "8ea8c6d7a740e17031c16393795af4ddf3ec0be6"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "af9e3b96e5a206661c8599c926fe64b70558adda"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "7bf3641dc14dd9b553e479c05db63bb85f02b1bc"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/export/html/viewer.generated.json",
+        "base": {
+          "mode": "100644",
+          "blob": "04a1c4a4297ca3eae7dccf29e3b7d8062a6656bc"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "35eee34f75192a6e76e100f25f471984ac84b254"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "cfd945f16aa18065f82c2cd2ac101e2e2aa262a2"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "81b68ffd3e1b74c49650572377f3793fc3c6dbcc"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/main.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "db7e94f63c0ad3916a647b35a70800b5d535e185"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "a81435fdfdf874874fa79b4078067ad61299c6ae"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "eb3870fbb640975ff4cfee829a6b6501e3023780"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "4f43598e511d7dc0b442d82404273ecb88b495d5"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/mnemopi/config.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "cd7ec99cedd08278f63bec8e10c811b0e3370466"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "831a0a8cfd1302e7552a6ba4b1ef33d0702b7988"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "5a3be964c37ad34d4121d97577eca8d506627c50"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "2e36124e2782f2e230eb5cce7759d36d1aa4ff05"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/mnemopi/state.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "5684acb781c86b9c1bb246796e0879c7cc4d0b3b"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "b735ee3a47e0742ca5f5e15c911ec8353e2cd828"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "84303f45acef333e38b372b91d9016cda2b1f49d"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "1c83d1c01700e9c2f35e8e5998a6acc299954b60"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/modes/print-mode.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "75b395f86e3f71fbd615689cf475cf5ba07c7f7a"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "51085324982568d7551e48e19ec124653f56e4d4"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "7bf2fa1028125dc422e5f409ff024b984eee35fd"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "db30e11e7e0d4ea1569afd38d97b513efc93e742"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/prompts/system/system-prompt.md",
+        "base": {
+          "mode": "100644",
+          "blob": "793fed8ec00a13ac145fde8031cc54c25b7cea60"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "e8ccacaadfd3c15ab9628bc259e571dcd027e48c"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "f5577c8270167f6d68930648acacf288e4e607b6"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "e4d78c9e7308c0f1738b8d7cbfb3e42ceb41c175"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/sdk.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "ad253ff78074c59f9dc86b388a647c5c4d334ce5"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "948ba17a103ce4b440e369ce38425dbe3ba9658e"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "9b901374062d8c0f084304d4e99c4b3c1b116557"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "19dd41b8e7242b3e3f5327bf7b7902b7c885dd3c"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/session/agent-session-events.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "3598a0f8ff32cf70cbcf0e02a9d450e423266c69"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "c2670d98b3e1b883a1e9c2d67b083385e3f9cacd"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "6aec858e087f694de08ba98bc8b3b7aab6a30df4"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "59a9ddd682788c9c5ea2141f626b9cf091e0059c"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/session/agent-session.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "8fdbac39ace69b277c7c24dba235bab700c0cc67"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "03066f37a555edf8ea11bd642f8462718e1c58e5"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "11f3d6a659a25f17befd8b174c91d87eb7aead28"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "d17e0a4b4bb23d32d16bc1cbf0a763e0b0f01819"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/session/session-manager.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "3e53566ad0ed6de5dd124dd8070c45035e181a6e"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "daa08ffcc1a7b036e23a9053e1436c871190ca68"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "9a12344923080be1de4742ce858415453438de5d"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "41c99049bbe6f8ccf61f26577f1fb3225ca7c425"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/task/executor.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "ef88e79cd083e298872c99bd3d06853bcfef4fd2"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "1a5f1e98488546726b21f873b015aff6aef05989"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "6b32f28b14c766fe5300ec51d2de9c968e142491"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "208b3c61ae04ff58880b7366c2f26c41cbb3d25b"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/task/seance-policy.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "8782bbe71f0f46c98404aee254de99e3a89eb658"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "84327d17a66bca9beabb519006f8890926ee5e7d"
+        },
+        "theirs": null,
+        "resolved": {
+          "mode": "100644",
+          "blob": "84327d17a66bca9beabb519006f8890926ee5e7d"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/task/structured-subagent.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "b3547cda6bae356b47688be6f6637389007b2195"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "8c28b53d791a9f765d11eced362ad8462ff23ca3"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "ee49a81fe92a7e815636af9de7c6ff405b5dfb14"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "2620a7c1f991dc9ce41c97c0d013e5fffbf10f75"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/tools/index.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "1ec93606a08077ef230253b60cf2a0ba744ea767"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "9f41624f65e117c2a9b513321ea981f94d528c66"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "5bb3126e2e0deb73a43a627b739ef995c2f86e82"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "76b224eb816078f033aadd68670b9c74f91d6277"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/web/search/index.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "22f66a1ad03c6125921e2312d0cf2c0b3527e960"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "ccf4554bd14c8ce2fd320a3f4640de304e03e60f"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "42b4ec1180b7ffb3372831de0447f3c5411a0097"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "e6aac57f4e5de0da0a134b51424fdbebbd3a1970"
+        }
+      },
+      {
+        "path": "packages/coding-agent/src/web/search/providers/codex.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "7685c6894d440a6f7fce5796b1a985145de1b8ac"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "1c7dfb1d6bc764d8abc787dc02e80a8981644d5a"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "bf6897ba7d35c9c59c6c9b893e08137ef98c6e78"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "5f7ba5bbc7fcb4db3954dbdf13133ef805f691bf"
+        }
+      },
+      {
+        "path": "packages/mnemopi/CHANGELOG.md",
+        "base": {
+          "mode": "100644",
+          "blob": "1bb91882f5dacafc35a57e196d455b1036d04a27"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "e4e1def1e566c2253a9dd8c75be32e33eda8ac85"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "a37117a62ece479e3cb294e734e581a45037fbe4"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "ec61d9f55c124c7c7bf5c96824faa5a347bb040d"
+        }
+      },
+      {
+        "path": "packages/mnemopi/src/core/memory.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "e242fe344c725446b8bff3791efe828f00cd7963"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "a887e1d6836228ba10edbb8498163b90ccbdcd00"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "e94c817f433802e0e4d69f4becaea495a2b206b1"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "3c6993c6954ce8d987535f1a76810190f371699b"
+        }
+      },
+      {
+        "path": "packages/mnemopi/src/db.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "5aceff70ab837ac1f94cb595638f75941029e413"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "5194b273eecf4728bc935476f81625af12a79196"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "7dcf624959faa3d77e6f7474809a281cdd5e6e60"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "2c05e4d6cd8530076f7b6969382784203cd1f017"
+        }
+      },
+      {
+        "path": "packages/tui/CHANGELOG.md",
+        "base": {
+          "mode": "100644",
+          "blob": "8bead027c61b59ef2751fc8f9feda45938495d1d"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "b653dbe45c640a10fd1fce40be34dd0c542b90bb"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "1b54ed2cb089edf754228957f34b95c3a6e7e367"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "07b04f1065e0ef00cee8eb8cbbe051caae29b532"
+        }
+      },
+      {
+        "path": "packages/tui/src/terminal.ts",
+        "base": {
+          "mode": "100644",
+          "blob": "2c228d7edb75a419a0e37c88dfd9b7411a1792f6"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "bdc05e4b1f9d4b5efa6801dac0904b908e932dea"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "e3bff56c301bee1c1a758c82448f4a6b31297098"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "5de2b699f6177c2a069c28726e0f5a6a776160a8"
+        }
+      },
+      {
+        "path": "packages/utils/CHANGELOG.md",
+        "base": {
+          "mode": "100644",
+          "blob": "2183b7c755325106546364269711a77c3fa30092"
+        },
+        "ours": {
+          "mode": "100644",
+          "blob": "2b6b5a9e62e8033aae8a1d1c23eb0ba892d7ba91"
+        },
+        "theirs": {
+          "mode": "100644",
+          "blob": "3cf538c513be61449277413668be7b7c8d69b594"
+        },
+        "resolved": {
+          "mode": "100644",
+          "blob": "ee1029da9369ad4953f761851bd6d879b9189551"
+        }
+      }
+    ],
+    "nonConflictOverlay": {
+      "file": "patches/stronk/replay/non-conflict-overlay.patch",
+      "sha256": "9f0fa499013970998a719ce113f69c14470ba37b76a7ac36708b812434af3275"
+    },
+    "compatPatches": [
+      {
+        "id": "01-guard-delegation",
+        "file": "patches/stronk/replay/01-guard-delegation.patch",
+        "sha256": "c56dd49e93315edfe18bb808b4a626c325c1b279d1f727ec031c3b273a08aa3a",
+        "contracts": [
+          "safe-read-block",
+          "workstation-extensions"
+        ]
+      },
+      {
+        "id": "02-tool-interception",
+        "file": "patches/stronk/replay/02-tool-interception.patch",
+        "sha256": "9cd4712c16464eed74b9c510b398b071a1db44df36d42ce9894e253e44aa15fd",
+        "contracts": [
+          "tool-interceptor"
+        ]
+      },
+      {
+        "id": "03-interceptor-wiring",
+        "file": "patches/stronk/replay/03-interceptor-wiring.patch",
+        "sha256": "8348c6250aaa4d6ee967ad79e419c817e72118d9874550fbc7748b302fbf0a76",
+        "contracts": [
+          "tool-interceptor",
+          "safe-read-block"
+        ]
+      },
+      {
+        "id": "04-interceptor-cache-judge",
+        "file": "patches/stronk/replay/04-interceptor-cache-judge.patch",
+        "sha256": "dbe5c7c5d0a70200f610492033599e01be88cde8bc0b250fa31af4d4d5bff639",
+        "contracts": [
+          "tool-interceptor"
+        ]
+      }
+    ]
+  }
+}

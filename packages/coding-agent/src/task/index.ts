@@ -719,6 +719,7 @@ function asyncCallState(
  */
 export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetails, Theme> {
 	readonly name = "task";
+	readonly compactDescription = "Scoped assignments; omit default agent. Results auto-deliver. Discover roles in help://task.";
 	readonly approval = "exec" as const;
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const params = args as Partial<TaskParams>;

@@ -488,6 +488,7 @@ export class OAuthRefresher {
 		);
 		const row = rows.find(
 			entry =>
+				this.#deps.pool.entries(provider).some(visible => visible.id === entry.id) &&
 				entry.credential.type === "oauth" &&
 				(options.credentialId === undefined || entry.id === options.credentialId),
 		);

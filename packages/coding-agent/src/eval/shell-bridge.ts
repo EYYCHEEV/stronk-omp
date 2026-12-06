@@ -23,7 +23,7 @@ import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import { ovnfsCommand } from "../task/settings";
 import type { ToolSession } from "../tools";
 import { owningSessionId } from "../tools/session-id";
-import { sessionShellSpeech } from "../tts/shell-speech";
+import { sessionShellSpeech } from "../tts/shell-binding";
 import type { JsStatusEvent } from "./js/shared/types";
 import type { FileChange } from "../tools/file-changes";
 

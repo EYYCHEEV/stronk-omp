@@ -372,8 +372,15 @@ describe("SessionManager cross-process rewrite freshness", () => {
 	])("keeps another writer's entries in the file it owns after $path", async ({ tornTail }) => {
 		using tempDir = TempDir.createSync("@omp-session-rewrite-conflict-");
 		const { file } = await createSession(tempDir.path());
-		// A torn line makes the next append replace the whole file.
-		if (tornTail) await fs.appendFile(file, '{"type":"message"\n');
+		// A malformed committed frame in the new format must not be repaired
+		// by dropping a potentially restrictive record and rewriting the file.
+		if (tornTail) {
+			await fs.appendFile(file, '{"type":"message"\n');
+			const damaged = await fs.readFile(file);
+			await expect(openFile(file, tempDir.path())).rejects.toThrow(/malformed/i);
+			expect(await fs.readFile(file)).toEqual(damaged);
+			return;
+		}
 		const storage = new FileSessionStorage();
 		const ours = await openFile(file, tempDir.path(), storage);
 		// A writer without the ownership lease appends to the same file.
@@ -382,9 +389,9 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		await theirs.close();
 		const { notices, errors } = watch(ours);
 
-		// One attempt meets the other writer's entry and one republishes with it kept.
+		// Reconcile the other writer's additions without replacing either prefix.
 		expect(await countFullRewrites(storage, ours, async () => (tornTail ? undefined : ours.rewriteEntries()))).toBe(
-			2,
+			0,
 		);
 		expect(ours.getSessionFile()).toBe(file);
 		expect(notices).toEqual([]);
@@ -402,9 +409,9 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		race: (() => void) | undefined;
 		raced: string | undefined;
 
-		override writeTextAtomic(fpath: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
-			if (this.raced !== undefined && path.resolve(fpath) === path.resolve(this.raced)) this.race?.();
-			return super.writeTextAtomic(fpath, content, options);
+		override appendJournal(...args: Parameters<FileSessionStorage["appendJournal"]>) {
+			if (this.raced !== undefined && path.resolve(args[0]) === path.resolve(this.raced)) this.race?.();
+			return super.appendJournal(...args);
 		}
 	}
 
@@ -424,7 +431,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		const { notices, errors } = watch(ours);
 
 		// The first attempt and every read-back retry meet a racing turn; one more publishes the sibling.
-		expect(await countFullRewrites(storage, ours, () => ours.rewriteEntries())).toBe(5);
+		expect(await countFullRewrites(storage, ours, () => ours.rewriteEntries())).toBe(0);
 		expect(racingTurns).toHaveLength(4);
 		const sibling = fileOf(ours);
 		expect(sibling).not.toBe(file);
@@ -495,7 +502,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 				// Saved right after the move, while the background artifact copy may still run.
 				laterArtifactId = await ours.saveArtifact("output after the move");
 			});
-			expect(rewrites).toBe(1);
+			expect(rewrites).toBe(0);
 
 			const sibling = fileOf(ours);
 			expect(await Bun.file(owned).text()).toBe(ownedBytes);

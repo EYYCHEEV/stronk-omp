@@ -1,7 +1,7 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { providerPauseReason, providerPauseRevision } from "../registry/oauth";
 import { logger } from "@oh-my-pi/pi-utils";
-import { credentialDataMatches, resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
+import { SqliteAuthCredentialStore, credentialDataMatches, resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
 import type { BlockStoreHealth } from "./blocks";
 import type { AccountPolicies } from "./policy";
 import type { AuthCredentialStore } from "./store";
@@ -21,6 +21,12 @@ import type {
 	StoredAuthCredential,
 } from "./types";
 import type { UsageCredential } from "../usage";
+
+// Immutable for the lifetime of the launch. Other AuthStorage instances must not widen it.
+let launchAccount: { provider: string; id: number; store: string | object } | undefined;
+export function launchBound(provider?: string): boolean {
+	return launchAccount !== undefined && (provider === undefined || launchAccount.provider === provider);
+}
 
 const OAUTH_BEARER_FINGERPRINT_HISTORY_LIMIT = 8;
 const MAX_PENDING_DISABLED_EVENTS = 32;
@@ -106,6 +112,7 @@ export class CredentialPool implements CredentialsApi {
 	#loaded: Map<string, StoredCredential[]> = new Map();
 	/** {@link providerPauseRevision} `#data` was filtered against. */
 	#pauseRevision = providerPauseRevision();
+	#binding = launchAccount;
 	/** Recent bearer fingerprints resolved for each durable OAuth row; used only for delayed usage-limit attribution. */
 	#oauthBearerFingerprints: Map<string, Map<number, string[]>> = new Map();
 	#credentialDisabledListeners: Set<(event: CredentialDisabledEvent) => void | Promise<void>> = new Set();
@@ -332,6 +339,18 @@ export class CredentialPool implements CredentialsApi {
 	 * @param provider - Provider name (e.g., "anthropic", "openai")
 	 * @returns Array of stored credentials, empty if none exist
 	 */
+	bindLaunchAccount(provider: string, id: number): void {
+		if (!(this.#store instanceof SqliteAuthCredentialStore)) throw new Error("--oauth-account requires a local SQLite credential store");
+		const store = this.#store.accountStoreIdentity;
+		const row = this.#store.listAuthCredentials(provider).find(row => row.id === id);
+		if (row?.credential.type !== "oauth" || row.disabledCause || providerPauseReason(provider) !== undefined)
+			throw new Error("--oauth-account does not name an active OAuth account");
+		if (launchAccount && (launchAccount.provider !== provider || launchAccount.id !== id || launchAccount.store !== store))
+			throw new Error("--oauth-account cannot change during a launch");
+		launchAccount ??= { provider, id, store };
+		this.#syncPause();
+	}
+
 	entries(provider: string): StoredCredential[] {
 		this.#syncPause();
 		return this.#data.get(provider) ?? [];
@@ -363,14 +382,17 @@ export class CredentialPool implements CredentialsApi {
 	 */
 	#syncPause(): void {
 		const revision = providerPauseRevision();
-		if (revision === this.#pauseRevision) return;
+		if (revision === this.#pauseRevision && this.#binding === launchAccount) return;
+		this.#binding = launchAccount;
 		this.#pauseRevision = revision;
 		for (const [provider, stored] of this.#loaded) this.#cache(provider, stored);
 	}
 
 	/** Caches `stored` for `provider` unless it is paused, bumping the generation on change. */
 	#cache(provider: string, stored: StoredCredential[], localMutation = true): void {
-		const credentials = providerPauseReason(provider) === undefined ? stored : [];
+		const binding = launchAccount;
+		const credentials = providerPauseReason(provider) !== undefined ? [] : binding?.provider === provider
+			? stored.filter(row => this.#store instanceof SqliteAuthCredentialStore && this.#store.accountStoreIdentity === binding.store && row.id === binding.id && row.credential.type === "oauth") : stored;
 		const current = this.#data.get(provider) ?? [];
 		if (storedCredentialArraysEqual(current, credentials)) return;
 		const trackedBearerFingerprints = this.#oauthBearerFingerprints.get(provider);

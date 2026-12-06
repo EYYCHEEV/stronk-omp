@@ -5,8 +5,6 @@ import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { CustomEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
-import intentField from "../prompts/spotlight/intent-field.md" with { type: "text" };
-import intentGuidance from "../prompts/spotlight/intent-guidance.md" with { type: "text" };
 import { SpotlightClient } from "./client";
 import {
 	cfgSpotlightExperimentEnabled,
@@ -28,17 +26,7 @@ import {
 	type SpotlightThinking,
 } from "./types";
 
-/**
- * Schema description of the tool-call intent field `i` in experiment sessions. Spotlight ranks output against the
- * full intent, while the UI shows its brief label; `PI_INTENT_DESC` still overrides it.
- */
-export const SPOTLIGHT_INTENT_DESCRIPTION: string = intentField.trim();
-
-/**
- * System-prompt guidance for `i` in experiment sessions (see {@link SPOTLIGHT_INTENT_DESCRIPTION});
- * `PI_INTENT_PROMPT` still overrides it.
- */
-export const SPOTLIGHT_INTENT_GUIDANCE: string = intentGuidance.trim();
+export { SPOTLIGHT_INTENT_DESCRIPTION, SPOTLIGHT_INTENT_GUIDANCE, SPOTLIGHT_NOTICE_SOURCE, NO_CREDENTIAL_NOTICE, accessDeniedNotice } from "./notices";
 
 /** The journal fields of a `spotlight:session` entry: what the session shapes with, and the coin shares in effect. */
 export interface SpotlightSessionEntry extends SpotlightShares {
@@ -71,17 +59,6 @@ export interface SpotlightExperimentOptions extends Partial<SpotlightShares> {
 	tools?: readonly string[];
 }
 
-/** The `source` of the experiment's session notices. */
-export const SPOTLIGHT_NOTICE_SOURCE = "spotlight";
-
-/** The warning a session shows when Spotlight finds no Stencil credential. */
-export const NO_CREDENTIAL_NOTICE =
-	"No Stencil credential: Spotlight ranking is off, and tool output is cut by the unranked fallback rules. To restore it, run /login and choose Stencil, sign in to Stencil in Tern, or set STENCIL_API_KEY.";
-
-/** The warning a session shows when Stencil Cloud refuses the account Spotlight access (`waitlisted`/`forbidden`). */
-export function accessDeniedNotice(reason: string): string {
-	return `Spotlight ranking is off: ${reason} Tool output is cut by the unranked fallback rules; omp asks again in a few hours, or as soon as you sign in to another Stencil account.`;
-}
 
 /**
  * The experiment's state for one session: the Spotlight client, the coin shares, and the per-session shaping state

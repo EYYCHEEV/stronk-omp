@@ -1,3 +1,4 @@
+import { SpotlightError } from "./error";
 import { decodeJwtPayload } from "@oh-my-pi/pi-ai/registry/engine/common";
 import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { logger, USER_AGENT } from "@oh-my-pi/pi-utils";
@@ -73,18 +74,7 @@ export interface SpotlightReply {
 }
 
 /** A failed ranking: no credential, transport failure, timeout, or a non-200 answer. */
-export class SpotlightError extends Error {
-	constructor(
-		message: string,
-		/** HTTP status, or 0 when the request never got an answer. */
-		readonly status: number,
-		/** The error code the service sent, if any. */
-		readonly code: string | null,
-	) {
-		super(message);
-		this.name = "SpotlightError";
-	}
-}
+export { SpotlightError } from "./error";
 
 export interface SpotlightClientOptions {
 	url?: string;

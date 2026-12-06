@@ -1,0 +1,312 @@
+diff --git a/packages/agent/src/agent-loop.ts b/packages/agent/src/agent-loop.ts
+index cc2c06ba637cf4e9241f7c8f7c6c7a72e43de228..a2c63be11d2dc102ebff72abccc6b5ddb5003627 100644
+--- a/packages/agent/src/agent-loop.ts
++++ b/packages/agent/src/agent-loop.ts
+@@ -1104,6 +1104,7 @@ export interface NormalizeToolsOptions {
+ 
+ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeToolsOptions): Context["tools"] {
+ 	const pruneDescriptions = options.pruneDescriptions === true;
++	const hasHelp = tools?.some(t => t.name === "read" && t.compactDescription !== undefined);
+ 	const injectIntent = options.injectIntent && Bun.env.PI_NO_INTENT !== "1";
+ 	const intentDescription = Bun.env.PI_INTENT_DESC || options.intentDescription || DEFAULT_INTENT_FIELD_DESCRIPTION;
+ 	return tools?.map(t => {
+@@ -1123,10 +1124,14 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
+ 			) as TSchema;
+ 			return toolSpec(t, parameters, "");
+ 		}
+-		const wire = toolWireSchema(t);
++		const short = hasHelp ? t.compactDescription : undefined;
++		const wire = short === undefined ? toolWireSchema(t) : stripSchemaDescriptions(toolWireSchema(t));
+ 		const parameters = (
+ 			doInjectIntent ? memoizedInjectIntentIntoSchema(wire, intentMode, intentDescription) : wire
+ 		) as TSchema;
++		if (short !== undefined) {
++			return toolSpec(t, parameters, options.inheritedDescriptions?.resolve(t.name, short) ?? short, false);
++		}
+ 		const description = t.description ?? "";
+ 		const examplesBlock = renderToolExamples({ ...t, parameters }, doInjectIntent ? INTENT_FIELD : undefined);
+ 		const finalDescription = examplesBlock ? `${description}\n\n${examplesBlock}` : description;
+@@ -1144,14 +1149,14 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
+  * spread would copy into the context, where transports serializing it whole
+  * (`pi-native`, proxy) ship it with every request.
+  */
+-function toolSpec(t: AgentTool, parameters: TSchema, description: string): Tool {
++function toolSpec(t: AgentTool, parameters: TSchema, description: string, includeExamples = true): Tool {
+ 	const spec: Tool = { name: t.name, description, parameters };
+ 	if (t.strict !== undefined) spec.strict = t.strict;
+ 	if (t.deferLoading !== undefined) spec.deferLoading = t.deferLoading;
+ 	if (t.customFormat !== undefined) spec.customFormat = t.customFormat;
+ 	if (t.customWireName !== undefined) spec.customWireName = t.customWireName;
+ 	if (t.native !== undefined) spec.native = t.native;
+-	if (t.examples !== undefined) spec.examples = t.examples;
++	if (includeExamples && t.examples !== undefined) spec.examples = t.examples;
+ 	return spec;
+ }
+ 
+diff --git a/packages/agent/src/types.ts b/packages/agent/src/types.ts
+index 80770003a76c1aa8cb93da0480d46b805804a574..baef4ecfc1f12f22fffec75d000b4d442732bff2 100644
+--- a/packages/agent/src/types.ts
++++ b/packages/agent/src/types.ts
+@@ -1131,6 +1131,8 @@ export interface AgentTool<
+ 	loadMode?: ToolLoadMode;
+ 	/** Short one-line summary used for tool discovery indexes. */
+ 	summary?: string;
++	/** Short native-wire instructions when the built-in read help transport is advertised. */
++	readonly compactDescription?: string;
+ 	/**
+ 	 * Instructions a same-name extension replacement inherits in its description, because results it
+ 	 * obtains by delegating to this native tool through `ctx.invokeTool` follow this tool's contract.
+diff --git a/packages/agent/test/normalize-tools-prune.test.ts b/packages/agent/test/normalize-tools-prune.test.ts
+index 3de6f38418f28880498f8a41dc310f7873de3fa6..27de4fd1f251b754fe50a8a0884a18b0f660d300 100644
+--- a/packages/agent/test/normalize-tools-prune.test.ts
++++ b/packages/agent/test/normalize-tools-prune.test.ts
+@@ -50,6 +50,22 @@ describe("Agent.prunesToolDescriptions", () => {
+ });
+ 
+ describe("normalizeTools — pruneDescriptions", () => {
++	it("keeps full instructions without the help reader and preserves validation with it", () => {
++		const schema = type({ mode: "'safe' | 'preview'", "rows?": type("number.integer >= 1").describe("row count") });
++		const tool = makeTool(schema, { compactDescription: "Choose a mode." });
++		const reader = makeTool(toolSchema, { name: "read", compactDescription: "Read files." });
++		const full = normalizeTools([tool], { injectIntent: true })![0];
++		const small = normalizeTools([tool, reader], { injectIntent: true })![0];
++		expect(full.description).toBe(tool.description);
++		expect(small.description).toBe("Choose a mode.");
++		const expected = structuredClone(full.parameters) as Record<string, any>;
++		delete expected.properties.rows.description;
++		expect(small.parameters).toEqual(expected);
++		expect(wireProps(full.parameters).rows.description).toBe("row count");
++		const replacement = makeTool(schema, { name: "demo", description: "Extension instructions" });
++		expect(normalizeTools([replacement, reader], { injectIntent: true })![0].description).toBe(replacement.description);
++	});
++
+ 	it("strips every description, the injected intent's included, while keeping the schema structure", () => {
+ 		expect(normalizeTools([makeTool(toolSchema)], { injectIntent: false })?.[0]?.description).toBe(
+ 			"top-level tool description",
+diff --git a/packages/coding-agent/src/edit/index.ts b/packages/coding-agent/src/edit/index.ts
+index dfadb97534eb3ed21668e79963f050c09f5b9114..12062512e97d13ead796f10323d5d66f63922990 100644
+--- a/packages/coding-agent/src/edit/index.ts
++++ b/packages/coding-agent/src/edit/index.ts
+@@ -524,6 +524,14 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
+ 
+ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
+ 	readonly name = "edit";
++	get compactDescription(): string | undefined {
++		return !this.#magic && this.mode === "hashline" ? "Copy latest [PATH#TAG]; original visible lines only. See help://edit/grammar." : undefined;
++	}
++
++	docTopics(): Record<string, string> {
++		const grammar = this.customFormat?.definition;
++		return { grammar: grammar ? `${this.description}\n\n${grammar}` : this.description };
++	}
+ 	readonly label = "Edit";
+ 	readonly loadMode = "essential";
+ 	readonly strict = true;
+diff --git a/packages/coding-agent/src/internal-urls/help-protocol.ts b/packages/coding-agent/src/internal-urls/help-protocol.ts
+index e5c61115c72ffabeaf858cd12f55032e919bbac4..7af359f5d44d745fc9eee1b868a2a29259948c25 100644
+--- a/packages/coding-agent/src/internal-urls/help-protocol.ts
++++ b/packages/coding-agent/src/internal-urls/help-protocol.ts
+@@ -1,3 +1,5 @@
++import { toolWireSchema } from "@oh-my-pi/pi-ai";
++import { renderToolExamples } from "@oh-my-pi/pi-ai/dialect";
+ import { ToolError } from "../tools/tool-errors";
+ import { getEnabledEvalPreludes } from "../eval/preludes";
+ import helpReferenceDoc from "../prompts/internal-urls/help-reference.md" with { type: "text" };
+@@ -66,6 +68,17 @@ export class HelpProtocolHandler implements ProtocolHandler {
+ 			(name === "eval" && !tool
+ 				? getEvalDocTopics({ preludes: getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []) })
+ 				: undefined);
++		if (tool && "compactDescription" in tool) {
++			return {
++				get usage() {
++					const { name, description, examples } = tool;
++					const parameters = toolWireSchema(tool);
++					const rendered = renderToolExamples({ name, description, parameters, examples });
++					return [description, JSON.stringify(parameters, null, 2), rendered].filter(Boolean).join("\n\n");
++				},
++				...topics,
++			};
++		}
+ 		if (!topics) {
+ 			throw new ToolError(tool ? `Tool '${name}' has no doc topics.` : `No tool '${name}' in this session.`);
+ 		}
+diff --git a/packages/coding-agent/src/sdk.ts b/packages/coding-agent/src/sdk.ts
+index 802636ffa13e06e5cbf695144f034d294944500b..1293febf7323fcdfafaf610b41fee5dd185c0e9e 100644
+--- a/packages/coding-agent/src/sdk.ts
++++ b/packages/coding-agent/src/sdk.ts
+@@ -1706,6 +1706,7 @@ const CAPTURE_ADVERTISED_KEYS = [
+ 	"readsSkillUris",
+ 	"deferrable",
+ 	"delegationGuidance",
++	"compactDescription",
+ 	"lenientArgValidation",
+ ] as const satisfies readonly (keyof AgentTool)[];
+ 
+diff --git a/packages/coding-agent/src/task/index.ts b/packages/coding-agent/src/task/index.ts
+index 8baf04db58619540c142ce3aee6e6a63150cf1be..55afebe252da33cfdf33637ebca9ecfa9546d2ed 100644
+--- a/packages/coding-agent/src/task/index.ts
++++ b/packages/coding-agent/src/task/index.ts
+@@ -719,6 +719,7 @@ function asyncCallState(
+  */
+ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetails, Theme> {
+ 	readonly name = "task";
++	readonly compactDescription = "Scoped assignments; omit default agent. Results auto-deliver. Discover roles in help://task.";
+ 	readonly approval = "exec" as const;
+ 	readonly formatApprovalDetails = (args: unknown): string[] => {
+ 		const params = args as Partial<TaskParams>;
+diff --git a/packages/coding-agent/src/tools/ask.ts b/packages/coding-agent/src/tools/ask.ts
+index 377efa5755fbe1b3e44be3feabadccf1e6352e72..b8f00dc5a80bbde48283440f2396529715c9b68a 100644
+--- a/packages/coding-agent/src/tools/ask.ts
++++ b/packages/coding-agent/src/tools/ask.ts
+@@ -487,6 +487,7 @@ async function askFieldByField(
+ /** Asks the user to fill in one HTML form and returns the submitted form data. */
+ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, FileTouchingTool {
+ 	readonly name = "ask";
++	readonly compactDescription = "One labeled HTML form; name controls, group options, preselect defaults. No scripts, styles, buttons or manual Other.";
+ 	readonly approval = "read" as const;
+ 	/** Touches no file: later edits run while the user answers. */
+ 	touchedFiles(): readonly string[] {
+diff --git a/packages/coding-agent/src/tools/bash.ts b/packages/coding-agent/src/tools/bash.ts
+index 084d8d40ce3f5eada934cf2d41eb9b0254fddace..fe18d2cc629606f3c67fd57c0a10bae8692a1edc 100644
+--- a/packages/coding-agent/src/tools/bash.ts
++++ b/packages/coding-agent/src/tools/bash.ts
+@@ -905,6 +905,7 @@ const SIGNAL_NUMBERS: ReadonlyMap<string, number> = new Map(Object.entries(os.co
+  */
+ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
+ 	readonly name = "bash";
++	readonly compactDescription = "Shell; cwd resets. Respect exit status, deadlines and approvals.";
+ 	/** Bash reads `skill://` paths through its shell filesystem, including as a working directory. */
+ 	readonly readsSkillUris = true;
+ 	/**
+diff --git a/packages/coding-agent/src/tools/eval.ts b/packages/coding-agent/src/tools/eval.ts
+index 636dde7dbc76a36f849177946d7520a4bb0a9d76..8ba11e454a74d467dece308c3d7f8ce6f2df9714 100644
+--- a/packages/coding-agent/src/tools/eval.ts
++++ b/packages/coding-agent/src/tools/eval.ts
+@@ -215,6 +215,11 @@ function resolveStatusEvent(event: EvalStatusEvent): EvalStatusEvent {
+ 
+ export class EvalTool implements AgentTool<typeof evalSchema> {
+ 	readonly name = "eval";
++	get compactDescription(): string | undefined {
++		const preludes = this.session?.getAdvertisedEvalPreludes?.() ?? getEnabledEvalPreludes(this.session?.getEvalPreludes?.() ?? []);
++		if (preludes.some(prelude => prelude.inlineDocumentation)) return undefined;
++		return "Persistent cell. Reset only this language; retry failed steps, not setup. Read help://eval for enabled helpers.";
++	}
+ 	readonly approval = "exec" as const;
+ 	readonly loadMode = "essential";
+ 	readonly label = "Eval";
+diff --git a/packages/coding-agent/src/tools/glob.ts b/packages/coding-agent/src/tools/glob.ts
+index e3a73ed6c0f240d6e4b02458c13d80a59ef306b2..55549a379f986ac3b227aaa76cebaaeba3c3d249 100644
+--- a/packages/coding-agent/src/tools/glob.ts
++++ b/packages/coding-agent/src/tools/glob.ts
+@@ -127,6 +127,7 @@ interface NativePreparedTarget {
+ 
+ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
+ 	readonly name = "glob";
++	readonly compactDescription = "Find matching paths.";
+ 	readonly approval = (args: unknown) => searchPathTier({ path: globSearchPath(args) });
+ 	/**
+ 	 * `always-ask-cached` keys: the folders and files this glob searches, so a
+diff --git a/packages/coding-agent/src/tools/grep.ts b/packages/coding-agent/src/tools/grep.ts
+index 9a006a7623ade2a7856198920eb925881a9a41a0..7293dbea012811c0ad93eafd1f24b9031777c676 100644
+--- a/packages/coding-agent/src/tools/grep.ts
++++ b/packages/coding-agent/src/tools/grep.ts
+@@ -556,6 +556,7 @@ export interface GrepToolOptions {
+ 
+ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails> {
+ 	readonly name = "grep";
++	readonly compactDescription = "Regex file search.";
+ 	readonly approval = searchPathTier;
+ 	/**
+ 	 * `always-ask-cached` keys: every file and folder this grep searches, so a
+diff --git a/packages/coding-agent/src/tools/read.ts b/packages/coding-agent/src/tools/read.ts
+index 20afda09f704ddbb689ed9bdede37d6c040fafca..02925e53e822c11644a5460af58526dbb96422cc 100644
+--- a/packages/coding-agent/src/tools/read.ts
++++ b/packages/coding-agent/src/tools/read.ts
+@@ -1198,6 +1198,7 @@ function isSingleWebUrl(readPath: string): boolean {
+  */
+ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, FileTouchingTool {
+ 	readonly name = "read";
++	readonly compactDescription = "Read files or URLs; ranges in path, :raw exact. Copy snapshot tag; honor refusals.";
+ 	readonly readsSkillUris = true;
+ 	readonly approval = (args: unknown): ToolTier => {
+ 		let readPath = "";
+diff --git a/packages/coding-agent/src/tools/todo.ts b/packages/coding-agent/src/tools/todo.ts
+index 128d3030d4607bcef588711ca7ac00b21888c1e0..d9f647dd9b08384c2a24ad255c08f1db2d46096d 100644
+--- a/packages/coding-agent/src/tools/todo.ts
++++ b/packages/coding-agent/src/tools/todo.ts
+@@ -784,6 +784,7 @@ function formatSummary(phases: TodoPhase[], errors: string[], readOnly = false):
+ 
+ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, FileTouchingTool {
+ 	readonly name = "todo";
++	readonly compactDescription = "Exact task text.";
+ 	readonly approval = "read" as const;
+ 	/** Touches no file: later edits and reads need not wait for it. */
+ 	touchedFiles(): readonly string[] {
+diff --git a/packages/coding-agent/src/tools/wait.ts b/packages/coding-agent/src/tools/wait.ts
+index 3a2158d914331578965d0a040e5681e0de9b0f2f..c7c5f736e12677b2c527cb370c923f4f6c27a74b 100644
+--- a/packages/coding-agent/src/tools/wait.ts
++++ b/packages/coding-agent/src/tools/wait.ts
+@@ -316,6 +316,7 @@ export function hasWaitTool(session: ToolSession): boolean {
+  */
+ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetails> {
+ 	readonly name = "wait";
++	readonly compactDescription = "Wait only on owned work or owed answers; never poll.";
+ 	readonly label = "Wait";
+ 	readonly summary = "Wait for the next result of a background job or service you started, or a reply you asked for";
+ 	readonly parameters = waitSchema;
+diff --git a/packages/coding-agent/src/tools/write.ts b/packages/coding-agent/src/tools/write.ts
+index 58061647050707aabb21d27e8bb1b4fea3c0b19e..eca7c5982c7ecf46092da43da64c69ef1c709e10 100644
+--- a/packages/coding-agent/src/tools/write.ts
++++ b/packages/coding-agent/src/tools/write.ts
+@@ -390,6 +390,7 @@ function writeSqliteRow(db: Database, table: string, key: string | undefined, co
+ /** Creates or overwrites files (and archive members / SQLite rows) with optional LSP formatting and diagnostics. */
+ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails>, FileTouchingTool {
+ 	readonly name = "write";
++	readonly compactDescription = "Write whole files.";
+ 	readonly approval = (args: unknown): ToolApprovalDecision => {
+ 		const rawPath = stringArg(args, "path");
+ 		if (rawPath === undefined) return "write";
+diff --git a/packages/coding-agent/src/web/search/index.ts b/packages/coding-agent/src/web/search/index.ts
+index 53690ebbf9ef79de4f8f38d19041126954963833..e73b806ac0f3180677e416d91940f4034f58fcd1 100644
+--- a/packages/coding-agent/src/web/search/index.ts
++++ b/packages/coding-agent/src/web/search/index.ts
+@@ -590,6 +590,7 @@ let registryDescription: string | undefined;
+  */
+ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchResultDetails>, FileTouchingTool {
+ 	readonly name = "web_search";
++	readonly compactDescription = "Search; cite sources.";
+ 	readonly approval = "read" as const;
+ 	/** Touches no file: later edits need not wait for the search. */
+ 	touchedFiles(): readonly string[] {
+diff --git a/packages/coding-agent/test/internal-urls/tool-usage.test.ts b/packages/coding-agent/test/internal-urls/tool-usage.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..adba6851818c05f787a12495c7fd56cb68565096
+--- /dev/null
++++ b/packages/coding-agent/test/internal-urls/tool-usage.test.ts
+@@ -0,0 +1,26 @@
++import { expect, it } from "bun:test";
++import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
++import { HelpProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/help-protocol";
++import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
++import { BUILTIN_TOOLS, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
++
++it("serves full usage from all twelve registered owners and the selected edit grammar", async () => {
++	const tools = new Map<string, Tool>();
++	const session = {
++		cwd: process.cwd(), settings: Settings.isolated({ "edit.mode": "hashline" }), hasUI: true,
++		getSessionSpawns: () => "*", getToolByName: (name: string) => tools.get(name),
++	} as ToolSession;
++	const handler = new HelpProtocolHandler();
++	const read = async (url: string) => (await handler.resolve(parseInternalUrl(url), { session })).content;
++	for (const name of ["ask", "bash", "edit", "eval", "glob", "grep", "read", "task", "todo", "wait", "web_search", "write"] as const) {
++		const tool = await BUILTIN_TOOLS[name](session);
++		if (!tool) throw new Error(`missing tool ${name}`);
++		tools.set(name, tool);
++		const topic = `help://${name}/usage`;
++		expect(await read(`help://${name}`)).toContain(topic);
++		expect(await read(topic)).toContain(tool.description);
++	}
++	expect(await read("help://edit/grammar")).toContain("*** Begin Patch");
++	expect(await read("help://ask/usage")).toContain('<input type="radio"');
++	expect(await read("help://eval/usage")).toContain("%load");
++});

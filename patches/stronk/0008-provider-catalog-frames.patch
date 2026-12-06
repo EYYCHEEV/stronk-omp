@@ -1,0 +1,760 @@
+diff --git a/packages/agent/src/agent.ts b/packages/agent/src/agent.ts
+index 22695cd0d459589413f726fbd61ebd300efa3b22..c801745fad0c64a3a7acdbcae52f465bc78a5b27 100644
+--- a/packages/agent/src/agent.ts
++++ b/packages/agent/src/agent.ts
+@@ -385,19 +385,8 @@ interface QueuedMessageClaim {
+ }
+ 
+ export class Agent {
+-	#state: AgentState = {
+-		systemPrompt: [],
+-		model: getBundledModel("google", "gemini-2.5-flash-lite-preview-06-17"),
+-		thinkingLevel: undefined,
+-		disableReasoning: false,
+-		tools: [],
+-		messages: [],
+-		isStreaming: false,
+-		streamMessage: null,
+-		pendingToolCalls: new Set<string>(),
+-		error: undefined,
+-	};
+-	#tokenizer = new Tokenizer(this.#state.model);
++	#state: AgentState;
++	#tokenizer: Tokenizer;
+ 	#listeners = new Set<(e: AgentEvent) => void>();
+ 	#queueListeners = new Set<() => void>();
+ 	#pauseListeners = new Set<(paused: boolean) => void>();
+@@ -554,11 +543,27 @@ export class Agent {
+ 	hasQueuedAsides?: AgentLoopConfig["hasQueuedAsides"];
+ 
+ 	constructor(opts: AgentOptions = {}) {
+-		this.#state = { ...this.#state, ...opts.initialState };
++		this.#state = {
++			systemPrompt: [],
++			model: opts.initialState && Object.hasOwn(opts.initialState, "model")
++				? opts.initialState.model as AgentState["model"]
++				: getBundledModel("google", "gemini-2.5-flash-lite-preview-06-17"),
++			thinkingLevel: undefined,
++			disableReasoning: false,
++			tools: [],
++			messages: [],
++			isStreaming: false,
++			streamMessage: null,
++			pendingToolCalls: new Set<string>(),
++			error: undefined,
++			...opts.initialState,
++		};
+ 		if (opts.initialState?.messages) this.#state.messages = opts.initialState.messages.slice();
+ 		if (opts.initialState?.pendingToolCalls)
+ 			this.#state.pendingToolCalls = new Set(opts.initialState.pendingToolCalls);
+-		this.#syncTokenizer(this.#state.model);
++		this.#tokenizer = new Tokenizer(this.#state.model, {
++			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(this.#state.model, this.#providerSessionState),
++		});
+ 		this.#convertToLlm = opts.convertToLlm || defaultConvertToLlm;
+ 		this.#transformContext = opts.transformContext;
+ 		this.#steeringMode = opts.steeringMode || "one-at-a-time";
+diff --git a/packages/catalog/src/identity/bundled.ts b/packages/catalog/src/identity/bundled.ts
+index 67484b82177f28ed7520d2189b224c746855afd1..16e55a179d59627fa2d329a85d8c99ff8d3bb001 100644
+--- a/packages/catalog/src/identity/bundled.ts
++++ b/packages/catalog/src/identity/bundled.ts
+@@ -7,9 +7,15 @@
+  * ({@link buildModelReferenceIndex}).
+  */
+ import { isBareIdReferenceProvider } from "../compat/behavior";
+-import { getBundledModels, getBundledProviders } from "../models";
++import { bundledSource } from "../model-catalog-source";
++import { getBundledModel, getBundledModels, getBundledProviders } from "../models";
+ import type { Api, Model } from "../types";
+-import { buildModelReferenceIndex, type ModelReferenceIndex } from "./reference";
++import {
++	buildModelReferenceIndex,
++	lookupModelReference,
++	resolveModelReference,
++	type ModelReferenceIndex,
++} from "./reference";
+ 
+ let bundledModels: readonly Model<Api>[] | undefined;
+ 
+@@ -27,3 +33,13 @@ export function getBundledModelReferenceIndex(): ModelReferenceIndex {
+ 	referenceIndex ??= buildModelReferenceIndex(getBundledModelList());
+ 	return referenceIndex;
+ }
++
++/** Resolve the single winning bundled row without composing a full runtime index in the release. */
++export function resolveBundledModelReference(id: string): Model<Api> | undefined {
++	const find = bundledSource.reference;
++	if (!find) return resolveModelReference(id, getBundledModelReferenceIndex());
++	return lookupModelReference(id, key => {
++		const target = find(key);
++		return target && getBundledModel(target[0], target[1]);
++	});
++}
+diff --git a/packages/catalog/src/identity/reference.ts b/packages/catalog/src/identity/reference.ts
+index b6cf16218b30a5a53acbc6848f551980a386b313..f46fd127412440049deaa40be9da5f86236600a3 100644
+--- a/packages/catalog/src/identity/reference.ts
++++ b/packages/catalog/src/identity/reference.ts
+@@ -190,12 +190,19 @@ export function inheritReferenceThinking(
+ 
+ /** Resolve a (possibly proxied/affixed) model id to its bundled upstream reference. */
+ export function resolveModelReference(modelId: string, index: ModelReferenceIndex): Model<Api> | undefined {
++	return lookupModelReference(modelId, key => index.exact.get(key) ?? index.suffixAlias.get(key));
++}
++
++export function lookupModelReference(
++	modelId: string,
++	lookup: (key: string) => Model<Api> | undefined,
++): Model<Api> | undefined {
+ 	// Portkey/gateway wire ids (`@provider/model`) are opaque; fuzzy matching would
+ 	// map them to unrelated bundled entries (e.g. `@modal/GLM-5-2-FP8` → devin/glm-5-2).
+ 	if (modelId.startsWith("@")) return undefined;
+ 	for (const candidate of getReferenceCandidateIds(modelId)) {
+ 		const key = normalizeReferenceKey(candidate);
+-		const reference = index.exact.get(key) ?? index.suffixAlias.get(key);
++		const reference = lookup(key);
+ 		if (reference) return reference;
+ 	}
+ 	return undefined;
+diff --git a/packages/catalog/src/model-catalog-frames.ts b/packages/catalog/src/model-catalog-frames.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6651578f25c1983e16cc286ea1d2c1a5d32cae73
+--- /dev/null
++++ b/packages/catalog/src/model-catalog-frames.ts
+@@ -0,0 +1,50 @@
++import { getCatalogProvider, openModelCatalog, type ModelCatalog } from "./model-catalog-format";
++import type { Api, Model } from "./types";
++
++type Data = ModelCatalog["data"];
++export type ProviderFrame = [Data["providers"][number], [number, Data["nodes"][number]][]];
++export type ProviderInfo = [id: string, count: number, hash: string | null, apis: Api[]];
++export interface CatalogManifest extends Pick<Data, "version" | "keys" | "booleanShapes" | "compat"> {
++	hash: string;
++	roster: ProviderInfo[];
++}
++export interface BundledCatalogSource {
++	providers: string[];
++	catalogHash(): string;
++	read(provider: string): Record<string, Model<Api>> | undefined;
++	hash(provider: string): string | undefined;
++	hasRows(provider: string): boolean;
++	hasApi(provider: string, admits: (api: Api) => boolean): boolean;
++	reference?(key: string): readonly [string, string] | undefined;
++}
++
++/** Frame nodes retain canonical IDs so nested objects and compat deltas share identity across providers. */
++export function openCatalogFrames(
++	manifest: CatalogManifest,
++	load: (ordinal: number) => ProviderFrame,
++	reference: NonNullable<BundledCatalogSource["reference"]>,
++): BundledCatalogSource {
++	const catalog = openModelCatalog({ ...manifest, nodes: [], providers: [] });
++	const providers = manifest.roster.map(info => info[0]);
++	const indices = new Map(providers.map((id, i) => [id, i]));
++	const info = (provider: string) => manifest.roster[indices.get(provider) ?? -1];
++	return {
++		providers,
++		reference,
++		catalogHash: () => manifest.hash,
++		hash: provider => info(provider)?.[2] ?? undefined,
++		hasRows: provider => Boolean(info(provider)?.[1]),
++		hasApi: (provider, admits) => info(provider)?.[3].some(admits) ?? false,
++		read(provider) {
++			const cached = catalog.providers.get(provider);
++			if (cached) return cached;
++			const i = indices.get(provider);
++			if (i === undefined) return undefined;
++			const [row, pairs] = load(i);
++			if (row[0] !== provider || row[2].length !== manifest.roster[i][1]) throw new Error("Invalid provider frame");
++			const nodes: Data["nodes"] = [];
++			for (const [id, node] of pairs) nodes[id] = node;
++			return getCatalogProvider({ ...catalog, data: { ...catalog.data, nodes, providers: [row] } }, provider);
++		},
++	};
++}
+diff --git a/packages/catalog/src/model-catalog-source.ts b/packages/catalog/src/model-catalog-source.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..89c79029481ae047127b3b6a5166c41a1204d1f7
+--- /dev/null
++++ b/packages/catalog/src/model-catalog-source.ts
+@@ -0,0 +1,20 @@
++import type { BundledCatalogSource } from "./model-catalog-frames";
++import { getCatalogProvider, openModelCatalog } from "./model-catalog-format";
++import data from "./models.json" with { type: "json" };
++
++// Plain-source adapter. The release plugin replaces this module, never arbitrary JSON imports.
++const catalog = openModelCatalog(data);
++const sizes = new Map(catalog.data.providers.map(([id, , rows]) => [id, rows.length]));
++let hash: string | undefined;
++export const bundledSource: BundledCatalogSource = {
++	providers: [...sizes.keys()],
++	catalogHash: () => (hash ??= Bun.hash(JSON.stringify(data)).toString(36)),
++	read: provider => getCatalogProvider(catalog, provider),
++	hash: provider => {
++		const value = catalog.data.providerHashes?.[provider];
++		return typeof value === "string" ? value : undefined;
++	},
++	hasRows: provider => Boolean(sizes.get(provider)),
++	hasApi: (provider, admits) =>
++		Object.values(getCatalogProvider(catalog, provider) ?? {}).some(row => admits(row.api)),
++};
+diff --git a/packages/catalog/src/models.ts b/packages/catalog/src/models.ts
+index 72db96a128d7095bbb1d05f75ee8ce66cd1c38a0..296a8b847fe03a3c53c3af742653add019eb3985 100644
+--- a/packages/catalog/src/models.ts
++++ b/packages/catalog/src/models.ts
+@@ -1,7 +1,6 @@
+ import { classifyModel } from "./compat/taxonomy";
+ import { modelMatchesHost } from "./hosts";
+-import { getCatalogProvider, getCatalogProviders, openModelCatalog } from "./model-catalog-format";
+-import modelsData from "./models.json" with { type: "json" };
++import { bundledSource } from "./model-catalog-source";
+ import { dueDatedCard, dueEffectiveRate } from "./pricing";
+ import type {
+ 	Api,
+@@ -22,14 +21,12 @@ import type {
+  *
+  * For runtime-aware resolution, use `createModelManager()` / `resolveProviderModels()`.
+  */
+-const catalog = openModelCatalog(modelsData);
+-let bundledCatalogHash: string | undefined;
+ 
+ /** Content identity of the generated catalog, independent of which providers have been decoded. */
+ export function getBundledCatalogHash(): string {
+-	return (bundledCatalogHash ??= Bun.hash(JSON.stringify(modelsData)).toString(36));
++	return bundledSource.catalogHash();
+ }
+-const bundledProviders: readonly GeneratedProvider[] = Object.freeze(getCatalogProviders(catalog));
++const bundledProviders: readonly GeneratedProvider[] = Object.freeze(bundledSource.providers);
+ const bundledProviderSet = new Set<string>(bundledProviders);
+ const modelRegistry = new Map<string, Map<string, Model<Api>>>();
+ 
+@@ -37,7 +34,7 @@ const modelRegistry = new Map<string, Map<string, Model<Api>>>();
+ function getProviderModels(provider: string): Map<string, Model<Api>> | undefined {
+ 	const cachedModels = modelRegistry.get(provider);
+ 	if (cachedModels !== undefined) return cachedModels;
+-	const rawModels = getCatalogProvider(catalog, provider);
++	const rawModels = bundledSource.read(provider);
+ 	if (!rawModels) return undefined;
+ 
+ 	const providerModels = new Map<string, Model<Api>>();
+@@ -119,16 +116,18 @@ export function isBundledModelSlice(models: readonly unknown[]): boolean {
+ 
+ /** Digest of a nonempty bundled slice, without decoding its rows. Empty and legacy slices use the normal resolver. */
+ export function getBundledProviderModelHash(provider: string): string | undefined {
+-	const hash = catalog.data.providerHashes?.[provider];
+-	return typeof hash === "string" && catalog.data.providers.find(row => row[0] === provider)?.[2].length
+-		? hash
+-		: undefined;
++	return bundledSource.hasRows(provider) ? bundledSource.hash(provider) : undefined;
+ }
+ 
+ /** Only unmodified generator-materialized slices have a precomputed content digest. */
+ export function getBundledModelSliceHash(models: readonly unknown[]): string | undefined {
+ 	const provider = bundledSliceProvider(models);
+-	return provider === undefined ? undefined : catalog.data.providerHashes?.[provider];
++	return provider === undefined ? undefined : bundledSource.hash(provider);
++}
++
++/** Test bundled API membership without opening a compiled provider frame. */
++export function bundledProviderHasApi(provider: string, admits: (api: Api) => boolean): boolean {
++	return bundledSource.hasApi(provider, admits);
+ }
+ 
+ /** Resolve display semantics without mistaking an absent rate card for a free model. */
+diff --git a/packages/catalog/src/provider-models/bundled-references.ts b/packages/catalog/src/provider-models/bundled-references.ts
+index ce6f5071f037567fd2ccc6821ed44b7e0f134098..de346d2feddcb8e6b510342f6a33a58462430029 100644
+--- a/packages/catalog/src/provider-models/bundled-references.ts
++++ b/packages/catalog/src/provider-models/bundled-references.ts
+@@ -86,10 +86,9 @@ export function createReferenceResolver<TApi extends Api>(
+ 			: () => providerReferenceSource;
+ 	return (modelId: string) => {
+ 		const providerRefs = getProviderReferences();
+-		const globalRefs = getGlobalReferences();
+ 		const providerRef = providerRefs.get(modelId);
+ 		if (providerRef) return providerRef;
+-		const globalRef = globalRefs.get(modelId);
++		const globalRef = getGlobalReferences().get(modelId);
+ 		return globalRef ? toModelSpec(globalRef as Model<TApi>) : undefined;
+ 	};
+ }
+diff --git a/packages/catalog/src/provider-models/openai-compat.ts b/packages/catalog/src/provider-models/openai-compat.ts
+index ff564763ec3a57aa09dc7c99b24261d6450fe0fc..f5012c97958a03b98cc74a97674c919b83fddf86 100644
+--- a/packages/catalog/src/provider-models/openai-compat.ts
++++ b/packages/catalog/src/provider-models/openai-compat.ts
+@@ -26,9 +26,8 @@ import {
+ } from "../discovery/openai-compatible";
+ import { Effort, THINKING_EFFORTS } from "../effort";
+ import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
+-import { getBundledModelReferenceIndex } from "../identity/bundled";
++import { resolveBundledModelReference } from "../identity/bundled";
+ import { bareModelId } from "../identity/id";
+-import { resolveModelReference } from "../identity/reference";
+ import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
+ import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
+ import { datedCost } from "../pricing";
+@@ -710,9 +709,10 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>({
+ 		options.mapModel = mapModel;
+ 		options.filterModel = filterModel;
+ 	} else {
+-		const references = createBundledReferenceMap<TApi>(providerId);
+-		options.mapModel = (entry, defaults) => mapModel(entry, defaults, references.get(defaults.id), references);
+-		if (filterModel) options.filterModel = (entry, model) => filterModel(entry, model, references);
++		let references: Map<string, ModelSpec<TApi>> | undefined;
++		const refs = () => references ??= createBundledReferenceMap<TApi>(providerId);
++		options.mapModel = (entry, defaults) => mapModel(entry, defaults, refs().get(defaults.id), refs());
++		if (filterModel) options.filterModel = (entry, model) => filterModel(entry, model, refs());
+ 	}
+ 	const fetchModels = () =>
+ 		fetchOpenAICompatibleModels({
+@@ -756,7 +756,7 @@ function createSimpleAnthropicProviderOptions(
+ 	const apiKey = config?.apiKey;
+ 	const baseUrl = normalizeAnthropicBaseUrl(config?.baseUrl, defaultBaseUrlFallback);
+ 	const discoveryBaseUrl = toAnthropicDiscoveryBaseUrl(baseUrl);
+-	const references = createBundledReferenceMap<"anthropic-messages">(providerId);
++	let references: Map<string, ModelSpec<"anthropic-messages">> | undefined;
+ 	return {
+ 		providerId,
+ 		...(apiKey && {
+@@ -767,7 +767,7 @@ function createSimpleAnthropicProviderOptions(
+ 					baseUrl: discoveryBaseUrl,
+ 					headers: buildAnthropicDiscoveryHeaders(apiKey, discoveryBaseUrl),
+ 					mapModel: (entry, defaults) => {
+-						const reference = references.get(defaults.id);
++						const reference = (references ??= createBundledReferenceMap<"anthropic-messages">(providerId)).get(defaults.id);
+ 						const model = mapWithBundledReference(entry, defaults, reference);
+ 						return {
+ 							...model,
+@@ -942,7 +942,7 @@ function mapWithCanonicalReference(
+ 	defaults: ModelSpec<"openai-completions">,
+ 	withThinking: boolean,
+ ): ModelSpec<"openai-completions"> | undefined {
+-	const canonical = resolveModelReference(defaults.id, getBundledModelReferenceIndex()) as
++	const canonical = resolveBundledModelReference(defaults.id) as
+ 		| ModelSpec<"openai-completions">
+ 		| undefined;
+ 	if (!canonical) return undefined;
+@@ -1851,7 +1851,7 @@ function buildCuratedClinePassModel(
+ 
+ /** A bundled reference pointing back at ClinePass encodes regen fallback constants, so it counts as none. */
+ function resolveClinePassUpstreamReference(id: string): ModelSpec<Api> | undefined {
+-	const reference = resolveModelReference(id, getBundledModelReferenceIndex());
++	const reference = resolveBundledModelReference(id);
+ 	return reference && reference.provider !== "cline-pass" ? reference : undefined;
+ }
+ 
+diff --git a/packages/coding-agent/scripts/catalog-frames-plugin.ts b/packages/coding-agent/scripts/catalog-frames-plugin.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5e1357031035e17db76d92260e51ee0988ab075
+--- /dev/null
++++ b/packages/coding-agent/scripts/catalog-frames-plugin.ts
+@@ -0,0 +1,99 @@
++import * as path from "node:path";
++import type { BunPlugin } from "bun";
++import { isBareIdReferenceProvider } from "../../catalog/src/compat/behavior";
++import { buildModelReferenceIndex } from "../../catalog/src/identity/reference";
++import { getCatalogProvider, openModelCatalog } from "../../catalog/src/model-catalog-format";
++import type { CatalogManifest, ProviderFrame } from "../../catalog/src/model-catalog-frames";
++import type { Api, Model } from "../../catalog/src/types";
++
++const catalogDir = path.resolve(import.meta.dir, "../../catalog/src");
++
++/** Split the canonical encoded graph, retaining node IDs shared by models in different frames. */
++export function packCatalog(data: unknown) {
++	const catalog = openModelCatalog(data);
++	const { version, keys, booleanShapes, compat } = catalog.data;
++	const manifest: CatalogManifest = {
++		version,
++		keys,
++		booleanShapes,
++		compat,
++		hash: Bun.hash(JSON.stringify(data)).toString(36),
++		roster: [],
++	};
++	const frames: Uint8Array[] = [];
++	const referenceRows: Model<Api>[] = [];
++	const targets = new Map<Model<Api>, [number, string]>();
++	for (const entry of catalog.data.providers) {
++		const [provider, constants, rows] = entry;
++		const models = getCatalogProvider(catalog, provider)!;
++		const ordinal = frames.length;
++		const seen = new Set<number>();
++		const visit = (value: unknown): void => {
++			if (!Array.isArray(value) || value[0] === -1 || seen.has(value[0])) return;
++			const id: number = value[0];
++			seen.add(id);
++			const node = catalog.data.nodes[id];
++			if (node[0] === 1) node[1].forEach(visit);
++			else for (let i = 1; i < node[1].length; i += 2) visit(node[1][i]);
++		};
++		visit(constants);
++		for (const [id, encoded, delta] of rows) {
++			visit(encoded);
++			if (delta) {
++				visit(delta[1]);
++				visit(catalog.compatBases.get(models[id].api));
++			}
++		}
++		const all = Object.values(models);
++		if (isBareIdReferenceProvider(provider)) {
++			for (const [id, model] of Object.entries(models)) targets.set(model, [ordinal, id]);
++			referenceRows.push(...all);
++		}
++		manifest.roster.push([
++			provider,
++			rows.length,
++			catalog.data.providerHashes?.[provider] ?? null,
++			[...new Set(all.map(m => m.api))],
++		]);
++		const frame: ProviderFrame = [entry, [...seen].sort((a, b) => a - b).map(i => [i, catalog.data.nodes[i]])];
++		frames.push(Bun.zstdCompressSync(JSON.stringify(frame)));
++	}
++	const { exact, suffixAlias } = buildModelReferenceIndex(referenceRows);
++	const winners = new Map([...suffixAlias, ...exact]);
++	const references = [...winners].map(([key, model]) => [key, targets.get(model)!]);
++	return { manifest, frames, references: Bun.zstdCompressSync(JSON.stringify(references)) };
++}
++
++export function registerCatalogFrames(build: Parameters<BunPlugin["setup"]>[0]): void {
++	let packed: ReturnType<typeof packCatalog>;
++	build.onLoad({ filter: /model-catalog-source\.ts$/ }, async args => {
++		if (args.path !== path.join(catalogDir, "model-catalog-source.ts")) return;
++		packed = packCatalog(await Bun.file(path.join(catalogDir, "models.json")).json());
++		const imports = packed.frames.map((_, i) => `import f${i} from "omp-catalog:${i}.json.zst";`);
++		return {
++			loader: "js",
++			contents: `
++import { readFileSync } from "node:fs";
++import { resolve } from "node:path";
++import { openCatalogFrames } from "./model-catalog-frames";
++import refFile from "omp-catalog:references.json.zst";
++${imports.join("\n")}
++const paths = [${packed.frames.map((_, i) => `f${i}`).join(",")}];
++const manifest = ${JSON.stringify(packed.manifest)};
++const unpack = file => JSON.parse(Bun.zstdDecompressSync(readFileSync(resolve(import.meta.dir,file))).toString("utf8"));
++let references;
++export const bundledSource = openCatalogFrames(manifest, i => unpack(paths[i]), key => {
++ const target = (references ??= new Map(unpack(refFile))).get(key);
++ return target && [manifest.roster[target[0]][0],target[1]];
++});`,
++		};
++	});
++	build.onResolve({ filter: /^omp-catalog:/ }, ({ path }) => ({
++		namespace: "omp-catalog",
++		path: path.slice("omp-catalog:".length),
++	}));
++	build.onLoad({ filter: /.*/, namespace: "omp-catalog" }, ({ path }) => ({
++		loader: "file",
++		contents: path === "references.json.zst" ? packed.references : packed.frames[parseInt(path, 10)],
++	}));
++}
+diff --git a/packages/coding-agent/scripts/json-parse-plugin.ts b/packages/coding-agent/scripts/json-parse-plugin.ts
+index b0551df07ad87d56015c69ad26d4540dadac14d7..bf94c5474740fa6934c00a542dcd489e1918dbdf 100644
+--- a/packages/coding-agent/scripts/json-parse-plugin.ts
++++ b/packages/coding-agent/scripts/json-parse-plugin.ts
+@@ -1,4 +1,5 @@
+ import type { BunPlugin } from "bun";
++import { registerCatalogFrames } from "./catalog-frames-plugin";
+ 
+ /** Assets below this size stay object literals. */
+ const DEFAULT_MIN_BYTES = 256 * 1024;
+@@ -17,6 +18,7 @@ export function createJsonParsePlugin(minBytes: number = DEFAULT_MIN_BYTES): Bun
+ 		name: "omp-json-parse-asset",
+ 		target: "bun",
+ 		setup(build) {
++			registerCatalogFrames(build);
+ 			build.onResolve({ filter: /^omp-json-asset:/ }, ({ path }) => ({
+ 				path: `${path.slice("omp-json-asset:".length)}.zst`,
+ 				namespace: "omp-json-asset",
+diff --git a/packages/coding-agent/src/config/custom-models.ts b/packages/coding-agent/src/config/custom-models.ts
+index 41fd00bc1c96b76e1ac240dea09a403437f6b494..70764e02d7ebc48fa01fe82084d362099f127112 100644
+--- a/packages/coding-agent/src/config/custom-models.ts
++++ b/packages/coding-agent/src/config/custom-models.ts
+@@ -1,11 +1,7 @@
+ import type { Api, Model, ModelSpec, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
+ import { buildModel } from "@oh-my-pi/pi-catalog/build";
+ import { getVariantAliasSources, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
+-import {
+-	getBundledModelReferenceIndex,
+-	inheritReferenceThinking,
+-	resolveModelReference,
+-} from "@oh-my-pi/pi-catalog/identity";
++import { resolveBundledModelReference, inheritReferenceThinking } from "@oh-my-pi/pi-catalog/identity";
+ import { runnerApiKind } from "@oh-my-pi/pi-catalog/types";
+ import { logger } from "@oh-my-pi/pi-utils";
+ import { type ConfigHeaderResolver, type ConfigHeaderSource, createConfigHeaderResolver } from "./resolve-config-value";
+@@ -116,9 +112,7 @@ export function buildCustomModelOverlay(
+ }
+ 
+ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: CustomModelBuildOptions): Model<Api> {
+-	const reference = options.useDefaults
+-		? resolveModelReference(resolvedModel.id, getBundledModelReferenceIndex())
+-		: undefined;
++	const reference = options.useDefaults ? resolveBundledModelReference(resolvedModel.id) : undefined;
+ 	const cost =
+ 		resolvedModel.cost ??
+ 		reference?.cost ??
+diff --git a/packages/coding-agent/src/config/model-discovery.ts b/packages/coding-agent/src/config/model-discovery.ts
+index e0cb9fd56c364890c8987b97f351dd3097837a34..72cbb4c54274012b45260642d40bf5ba3d2d0e67 100644
+--- a/packages/coding-agent/src/config/model-discovery.ts
++++ b/packages/coding-agent/src/config/model-discovery.ts
+@@ -12,9 +12,8 @@ import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi
+ import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
+ import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+ import {
+-	getBundledModelReferenceIndex,
++	resolveBundledModelReference,
+ 	inheritReferenceThinking,
+-	resolveModelReference,
+ 	stripBracketedModelIdAffixes,
+ } from "@oh-my-pi/pi-catalog/identity";
+ import {
+@@ -1305,7 +1304,6 @@ export async function discoverOpenAIModelsList(
+ 		attempt,
+ 	);
+ 	const models = payload.data ?? [];
+-	const references = getBundledModelReferenceIndex();
+ 	const specs: ModelSpec<Api>[] = [];
+ 	for (const item of models) {
+ 		const id = item.id;
+@@ -1321,7 +1319,7 @@ export async function discoverOpenAIModelsList(
+ 		// reasoning support — flows through when the provider is silent. Local
+ 		// runtime state and provider-reported values still win; proxy-specific
+ 		// headers/baseUrl/cost stay local.
+-		const reference = resolveModelReference(id, references) as ModelSpec<Api> | undefined;
++		const reference = resolveBundledModelReference(id) as ModelSpec<Api> | undefined;
+ 		// Whether `reasoning_effort` is sent, and which wire value each tier maps to,
+ 		// are host contracts, not model facts, so only a same-provider reference
+ 		// lends them, as with its thinking. Class-wide effort maps still resolve
+@@ -1477,8 +1475,7 @@ export async function discoverLiteLLMModels(
+ 	ctx: DiscoveryContext,
+ ): Promise<Model<Api>[]> {
+ 	const baseUrl = normalizeLiteLLMDiscoveryBaseUrl(providerConfig.baseUrl);
+-	const references = getBundledModelReferenceIndex();
+-	const resolveReference = (id: string) => resolveModelReference(id, references) as ModelSpec<Api> | undefined;
++	const resolveReference = (id: string) => resolveBundledModelReference(id) as ModelSpec<Api> | undefined;
+ 	const baseHeaders: Record<string, string> = { ...providerConfig.headers };
+ 	const timeoutMs = providerConfig.discovery.timeoutMs ?? 10_000;
+ 	const attempt = async (h: Record<string, string>) => {
+@@ -1600,7 +1597,7 @@ export async function discoverProxyModels(
+ 				: providerConfig.api;
+ 		if (!api) continue;
+ 		const isAnthropic = api === "anthropic-messages";
+-		const reference = resolveModelReference(id, getBundledModelReferenceIndex());
++		const reference = resolveBundledModelReference(id);
+ 		// Effort support is a host contract, so only a same-provider reference lends it.
+ 		const referenceEffortSupport =
+ 			reference?.provider === providerConfig.provider &&
+diff --git a/packages/coding-agent/src/config/model-registry.ts b/packages/coding-agent/src/config/model-registry.ts
+index 5d1bcb004b6a0ab6640cd60273defdd23fbeb90f..c244140b858823d095813122242268fce5a579eb 100644
+--- a/packages/coding-agent/src/config/model-registry.ts
++++ b/packages/coding-agent/src/config/model-registry.ts
+@@ -69,6 +69,7 @@ import {
+ 	shouldFetchRemoteSources,
+ } from "@oh-my-pi/pi-catalog/model-manager";
+ import {
++	bundledProviderHasApi,
+ 	getBundledCatalogHash,
+ 	getBundledModels,
+ 	getBundledModelSlice,
+@@ -4851,6 +4852,11 @@ export class ModelRegistry {
+ 		return this.#modelsConfigFile.path();
+ 	}
+ 
++	/** Whether an optional observer can read the complete catalog without composing it. */
++	get hasComposedCatalog(): boolean {
++		return this.#hasFullSnapshot;
++	}
++
+ 	/**
+ 	 * Get all models (built-in + custom) of one catalog kind.
+ 	 * If custom config had errors, returns only built-in models. The default
+@@ -4995,7 +5001,7 @@ export class ModelRegistry {
+ 			if (mayBeAvailable(provider) && rows.some(couldBeNative)) return false;
+ 		}
+ 		for (const provider of getBundledProviders()) {
+-			if (mayBeAvailable(provider) && getBundledModelSlice(provider).some(couldBeNative)) return false;
++			if (mayBeAvailable(provider) && bundledProviderHasApi(provider, api => isNativeApi(api) || apiProjections.has(provider))) return false;
+ 		}
+ 		return true;
+ 	}
+diff --git a/packages/coding-agent/src/config/model-resolver.ts b/packages/coding-agent/src/config/model-resolver.ts
+index 5451554c3e15eabc94868fce18983a9fad4974b4..b3da97dfb57347cf4d7e177cb1c11472079c2583 100644
+--- a/packages/coding-agent/src/config/model-resolver.ts
++++ b/packages/coding-agent/src/config/model-resolver.ts
+@@ -202,12 +202,12 @@ export function findScopedModelIndex(scoped: ReadonlyArray<{ model: Model }>, mo
+  */
+ export function splitCliModelSpeed(
+ 	selector: string,
+-	models: readonly Model<Api>[],
++	models: readonly Model<Api>[] | (() => readonly Model<Api>[]),
+ ): { base: string; speed?: ModelSpeed } {
+ 	const split = splitSpeedSuffix(selector);
+ 	if (!split.speed) return split;
+ 	const lowered = selector.toLowerCase();
+-	const literal = models.some(
++	const literal = (typeof models === "function" ? models() : models).some(
+ 		model => model.id.toLowerCase() === lowered || formatModelString(model).toLowerCase() === lowered,
+ 	);
+ 	return literal ? { base: selector } : split;
+diff --git a/packages/coding-agent/src/config/settings.ts b/packages/coding-agent/src/config/settings.ts
+index bee3653691ae7c141a876372fbc8b2624a71f678..a66b8491c6e9b5d3173ed3f28938ecc81bc1141f 100644
+--- a/packages/coding-agent/src/config/settings.ts
++++ b/packages/coding-agent/src/config/settings.ts
+@@ -3833,11 +3833,16 @@ export class Settings {
+ 				const selector = bundledSelector(provider, model => model.webSearchModel);
+ 				return selector ? [selector] : [];
+ 			};
+-			const geminiSelectors = (model: string): string[] => [`google/${model}`];
+-			const webSelectors = (provider: string, geminiModel: string): string[] => {
++			const geminiSelectors = (): string[] => {
++				const model = typeof legacyGeminiModel === "string" && legacyGeminiModel.trim()
++					? legacyGeminiModel.trim()
++					: getBundledModels("google").find(model => model.webSearchModel)?.webSearchModel ?? "";
++				return [`google/${model}`];
++			};
++			const webSelectors = (provider: string): string[] => {
+ 				switch (provider) {
+ 					case "gemini":
+-						return geminiSelectors(geminiModel);
++						return geminiSelectors();
+ 					case "anthropic":
+ 						return webSearchSelector("anthropic");
+ 					case "codex":
+@@ -3850,20 +3855,16 @@ export class Settings {
+ 						return isRegisteredSearchEngine(provider) ? [`web/${provider}`] : [];
+ 				}
+ 			};
+-			const geminiModel =
+-				typeof legacyGeminiModel === "string" && legacyGeminiModel.trim()
+-					? legacyGeminiModel.trim()
+-					: (getBundledModels("google").find(model => model.webSearchModel)?.webSearchModel ?? "");
+ 			const excludedWebProviders = new Set(
+ 				Array.isArray(legacyWebExclude)
+ 					? legacyWebExclude.filter(
+ 							(value): value is string =>
+-								typeof value === "string" && webSelectors(value, geminiModel).length > 0,
++								typeof value === "string" && webSelectors(value).length > 0,
+ 						)
+ 					: [],
+ 			);
+ 			const isWebSelectorExcluded = (selector: string): boolean => {
+-				if (excludedWebProviders.has("gemini") && geminiSelectors(geminiModel).includes(selector)) return true;
++				if (excludedWebProviders.has("gemini") && geminiSelectors().includes(selector)) return true;
+ 				if (excludedWebProviders.has("anthropic") && selector.startsWith("anthropic/")) return true;
+ 				if (excludedWebProviders.has("codex") && selector.startsWith("openai-codex/")) return true;
+ 				if (excludedWebProviders.has("xai") && (selector.startsWith("xai/") || selector.startsWith("xai-oauth/"))) {
+@@ -3880,7 +3881,7 @@ export class Settings {
+ 					? [legacyWebSearch]
+ 					: [];
+ 			const orderedWebSelectors = orderedWebProviders.flatMap(value =>
+-				typeof value === "string" ? webSelectors(value, geminiModel) : [],
++				typeof value === "string" ? webSelectors(value) : [],
+ 			);
+ 			// The Gemini model only shapes an ordered `gemini` entry; the defaults hold no chat models.
+ 			if (orderedWebSelectors.length > 0 || excludedWebProviders.size > 0) {
+diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
+index 5308e5dcdd34077108a6f99a7116981106158dce..a3babe26897ff348736adb0453fc5723a6e57cac 100644
+--- a/packages/coding-agent/src/main.ts
++++ b/packages/coding-agent/src/main.ts
+@@ -1570,7 +1570,7 @@ export async function buildSessionOptions(
+ 	if (parsed.model) {
+ 		const provider = parsed.provider?.trim().toLowerCase() || modelSelectorProviderHint(parsed.model);
+ 		if (provider) await hydrateModelCaches(new Set([provider]));
+-		const { base: selector, speed } = splitCliModelSpeed(parsed.model, modelRegistry.getAll());
++		const { base: selector, speed } = splitCliModelSpeed(parsed.model, () => modelRegistry.getAll());
+ 		if (speed) options.modelSpeed = speed;
+ 		const exact = provider
+ 			? tryResolveExplicitProviderCliModel(parsed.provider, selector, modelRegistry, disabledProviders)
+diff --git a/packages/coding-agent/src/modes/interactive-mode.ts b/packages/coding-agent/src/modes/interactive-mode.ts
+index c5679c86e2ed9b3aabdcb510dafbdbc462b91d14..75435ce66bd8d9f76e65ebaf230a0c46c40dffa4 100644
+--- a/packages/coding-agent/src/modes/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive-mode.ts
+@@ -48,6 +48,7 @@ import { CollabController } from "../collab/controller";
+ import type { CollabHost } from "../collab/host";
+ import {
+ 	formatModelStringWithRouting,
++	modelSelectorProviderHint,
+ 	type ResolvedModelRoleValue,
+ 	resolveExactModelIdentity,
+ 	resolveModelRoleValue,
+@@ -1944,11 +1945,19 @@ export class InteractiveMode implements InteractiveModeContext {
+ 			getModelRole: (role: string) =>
+ 				this.settings.getProjectModelRole(role) ?? this.settings.getGlobalModelRole(role),
+ 		};
+-		const role = resolveModelRoleValue(roles.getModelRole("default"), this.session.modelRegistry.getAvailable(), {
++		const roleValue = roles.getModelRole("default");
++		if (!roleValue) return;
++		const registry = this.session.modelRegistry;
++		const provider = modelSelectorProviderHint(roleValue);
++		// Prepaint is a hint. Never force a global search or cache a fuzzy provider-local winner.
++		const available = registry.hasComposedCatalog ? registry.getAvailable() : provider ? registry.getAvailableForProviders(new Set([provider])) : undefined;
++		if (!available) return;
++		const role = resolveModelRoleValue(roleValue, available, {
+ 			settings: this.settings,
+ 			roleLookup: roles,
+ 		});
+ 		const model = role.model;
++		if (!registry.hasComposedCatalog && model && formatModelStringWithRouting(model) !== roleValue) return;
+ 		// Without a resolvable default the next launch picks a fallback: keep the previous prediction.
+ 		if (!model) return;
+ 		const project = getProjectDir();
+@@ -2566,9 +2575,6 @@ export class InteractiveMode implements InteractiveModeContext {
+ 			this.composer.warmAutocomplete();
+ 			this.session.prewarmModelConnection();
+ 			if (!$env.PI_NO_TITLE && !this.sessionManager.getSessionName()) this.#inputController.prewarmTinyTitleModel();
+-			this.#selectorController
+-				.warmModelPicker(this.#dialogLifetime.signal)
+-				.catch(error => logger.warn("Model picker prewarm failed", { error: String(error) }));
+ 		};
+ 		this.#cancelStartupBackground = cancel;
+ 		timer = setTimeout(run, STARTUP_BACKGROUND_QUIET_MS).unref();
+diff --git a/packages/coding-agent/test/catalog-frames.test.ts b/packages/coding-agent/test/catalog-frames.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..cec20007d50ecc863cf19efb8b2456d23727300f
+--- /dev/null
++++ b/packages/coding-agent/test/catalog-frames.test.ts
+@@ -0,0 +1,45 @@
++import { expect, test } from "bun:test";
++import { isDeepStrictEqual } from "node:util";
++import { openModelCatalog, getCatalogProvider } from "../../catalog/src/model-catalog-format";
++import { openCatalogFrames } from "../../catalog/src/model-catalog-frames";
++import catalogData from "../../catalog/src/models.json" with { type: "json" };
++import { packCatalog } from "../scripts/catalog-frames-plugin";
++
++test("framed provider reads preserve each canonical row, order, hash and shared nested objects", () => {
++	const original = openModelCatalog(catalogData);
++	const { manifest, frames } = packCatalog(catalogData);
++	const reads: number[] = [];
++	const source = openCatalogFrames(
++		manifest,
++		i => {
++			reads.push(i);
++			return JSON.parse(Bun.zstdDecompressSync(frames[i]).toString("utf8"));
++		},
++		() => undefined,
++	);
++	expect(source.providers).toEqual(original.data.providers.map(row => row[0]));
++	expect(source.catalogHash()).toBe(Bun.hash(JSON.stringify(catalogData)).toString(36));
++	expect(source.read("not-a-provider")).toBeUndefined();
++	for (const provider of source.providers)
++		expect(source.hash(provider)).toBe(original.data.providerHashes?.[provider]);
++	expect(reads).toHaveLength(0);
++	const interned = new WeakMap<object, object>();
++	for (const provider of source.providers.toReversed()) {
++		const rows = source.read(provider)!;
++		const canonical = getCatalogProvider(original, provider)!;
++		expect(isDeepStrictEqual(rows, canonical)).toBe(true);
++		expect(JSON.stringify(rows) === JSON.stringify(canonical)).toBe(true);
++		expect(Bun.hash(JSON.stringify(Object.values(rows))).toString(36)).toBe(source.hash(provider)!);
++		for (const [id, model] of Object.entries(canonical)) {
++			const compat = model.compat;
++			if (!compat) continue;
++			const other = interned.get(compat);
++			const framed = rows[id].compat;
++			if (!framed) throw new Error(`Missing compatibility fields for ${provider}/${id}`);
++			if (other) expect(Object.is(framed, other)).toBe(true);
++			else interned.set(compat, framed);
++		}
++		expect(source.read(provider)).toBe(rows);
++	}
++	expect(reads).toHaveLength(source.providers.length);
++});

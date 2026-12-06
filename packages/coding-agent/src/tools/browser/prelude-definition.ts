@@ -58,34 +58,43 @@ export function createBrowserPreludeDefinition(
 		relay?: BrowserRelayGuidance;
 	},
 ): HostEvalPreludeDefinition {
+	function sessionNotice(detailed: boolean): string {
+		const mode = host.relay;
+		const fallback = mode?.mode === "default" ? mode.fallback : undefined;
+		const guidance = prompt.doc(userSessionGuidance, {
+			detailed,
+			x11: !detailed && Boolean(browserX11Guidance(session.settings)),
+		});
+		if (mode) {
+			guidance.block("relay").append(
+				prompt.fragment(relayGuidance, {
+					only: mode.mode === "only",
+					// The block reaches the model provider: never echo userinfo or token params.
+					cdpUrl: fallback?.kind === "connected" ? redactUrlForLog(fallback.cdpUrl) : undefined,
+					tern: fallback?.kind === "tern",
+					cmux: fallback?.kind === "cmux",
+				}),
+				{ level: 1 },
+			);
+		}
+		return guidance.render().trim();
+	}
+
 	return {
 		name: "browser",
 		// Read per use: the definition is built once per session, while the browser settings it follows can change.
 		get documentation() {
-			return browserDocumentation(session.settings, { act: isActEnabled(session) });
+			return `${sessionNotice(true)}\n\n${browserDocumentation(session.settings, { act: isActEnabled(session) })}`;
 		},
 		get firstCallDocumentation() {
-			return prompt.render(browserCoreDescription, { act: isActEnabled(session) });
+			return [
+				sessionNotice(true),
+				browserX11Guidance(session.settings),
+				prompt.render(browserCoreDescription, { act: isActEnabled(session) }),
+			].filter(Boolean).join("\n\n");
 		},
 		get guidance() {
-			const mode = host.relay;
-			const fallback = mode?.mode === "default" ? mode.fallback : undefined;
-			const guidance = prompt.doc(userSessionGuidance, {});
-			if (mode) {
-				guidance.block("relay").append(
-					prompt.fragment(relayGuidance, {
-						only: mode.mode === "only",
-						// The block reaches the model provider: never echo userinfo or token params.
-						cdpUrl: fallback?.kind === "connected" ? redactUrlForLog(fallback.cdpUrl) : undefined,
-						tern: fallback?.kind === "tern",
-						cmux: fallback?.kind === "cmux",
-					}),
-					{ level: 1 },
-				);
-			}
-			const x11 = browserX11Guidance(session.settings);
-			if (x11) guidance.block("x11").append(x11);
-			return guidance.render().trim();
+			return cfgBrowserEnabled.get(session.settings) ? sessionNotice(false) : undefined;
 		},
 		javascript,
 		python: browserPython,

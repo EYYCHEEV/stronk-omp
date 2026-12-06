@@ -1,3 +1,4 @@
+import { denyEvaluationIngress } from "@oh-my-pi/pi-utils";
 import { type ArtifactAllocator, DEFAULT_MAX_BYTES, OutputSink } from "../../tools/streaming-output";
 import type { ToolSession } from "../../tools";
 import { formatTimeoutNotice } from "../../tools/details/bash";
@@ -92,6 +93,7 @@ function formatPackageInstallTimeoutAnnotation(installDeadlineReached: boolean):
 }
 
 export async function executeJs(code: string, options: JsExecutorOptions): Promise<EvalCellResult> {
+	denyEvaluationIngress("JavaScript evaluation");
 	const display = new DisplayOutputCollector();
 	const displayOutputs = display.outputs;
 	const outputSink = new OutputSink({

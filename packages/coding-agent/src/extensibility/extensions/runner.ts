@@ -661,7 +661,7 @@ export class ExtensionRunner {
 	#skillsView(): readonly Readonly<Skill>[] {
 		return this.#getSkillsFn().map(readonlySkillCopy);
 	}
-	#setSkillHiddenFn: ExtensionContextActions["setSkillHidden"] = async () => {};
+	#setSkillHiddenFn: NonNullable<ExtensionContextActions["setSkillHidden"]> = async () => {};
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
 	#ephemeralTurnBlocker = new AsyncLocalStorage<string | undefined>();
@@ -1028,6 +1028,8 @@ export class ExtensionRunner {
 	): void {
 		// Copy actions into the shared runtime (all extension APIs reference this)
 		this.runtime.sendMessage = actions.sendMessage;
+		this.runtime.bindRuntimeRequirement = actions.bindRuntimeRequirement;
+		this.runtime.sendMessageWithReceipt = actions.sendMessageWithReceipt;
 		this.runtime.sendUserMessage = actions.sendUserMessage;
 		this.runtime.appendEntry = actions.appendEntry;
 		this.runtime.getActiveTools = actions.getActiveTools;
@@ -1067,8 +1069,8 @@ export class ExtensionRunner {
 		this.#getContextUsageFn = contextActions.getContextUsage;
 		this.#compactFn = contextActions.compact;
 		this.#getSystemPromptFn = contextActions.getSystemPrompt;
-		this.#getSkillsFn = contextActions.getSkills;
-		this.#setSkillHiddenFn = contextActions.setSkillHidden;
+		this.#getSkillsFn = contextActions.getSkills ?? (() => []);
+		this.#setSkillHiddenFn = contextActions.setSkillHidden ?? (async () => { throw new Error("This host cannot change skill visibility"); });
 		this.#runEphemeralTurnFn = contextActions.runEphemeralTurn;
 		this.#startLiveFn = contextActions.startLive;
 
@@ -1088,6 +1090,13 @@ export class ExtensionRunner {
 			uiContext && this.#trackUserWait
 				? trackUserWaits(uiContext, this.#trackUserWait)
 				: (uiContext ?? noOpUIContext);
+		this.runtime.statusUI = this.#uiContext;
+		for (const ext of this.getLoadedExtensions()) {
+			for (const [key, registration] of ext.statusSegments ?? []) {
+				registration.disposeUI?.();
+				registration.disposeUI = this.#uiContext.registerStatusSegment?.(key, registration.definition);
+			}
+		}
 		this.#ownedUi.clear();
 		this.#mode = mode;
 		this.#initialized = true;

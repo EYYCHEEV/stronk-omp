@@ -1,0 +1,1300 @@
+diff --git a/packages/coding-agent/src/config/registry.ts b/packages/coding-agent/src/config/registry.ts
+index 9ee3570b860257bb2e3e452ae4c429abdf7a25ca..1b8a810d5a59c558ef581592bd45e9525cc0078a 100644
+--- a/packages/coding-agent/src/config/registry.ts
++++ b/packages/coding-agent/src/config/registry.ts
+@@ -113,6 +113,11 @@ interface DefinitionBase {
+ 	 * before every write, so a typo fails loudly instead of silently reading as the default.
+ 	 */
+ 	validate?: (raw: unknown) => void;
++	/**
++	 * Rejects malformed raw layer structures (e.g. non-array scoped containers) before
++	 * {@link configuredValue} flattens path-scoped entries on file load/reload.
++	 */
++	validateRaw?: (raw: unknown) => void;
+ 	/**
+ 	 * Canonicalizes a value on its way in — text parsed by {@link Setting.parse} and every
+ 	 * `set`/`override` — e.g. flooring request limits. May throw like `validate`.
+@@ -728,6 +733,11 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
+ 	 * @throws Error when `raw` fails `validate`. Unknown {@link ArrayDefinition.items} entries only warn,
+ 	 * once each per instance.
+ 	 */
++	/** Validates the raw unflattened configured value on file load/reload. */
++	checkRaw(raw: unknown): void {
++		this.definition.validateRaw?.(raw);
++	}
++
+ 	checkConfigured(settings: Settings, raw: unknown): void {
+ 		this.definition.validate?.(raw);
+ 		const unknown = this.#unknownItems(raw);
+diff --git a/packages/coding-agent/src/config/settings.ts b/packages/coding-agent/src/config/settings.ts
+index 72102fcf4a79d762a4d63ddc65551db0dddf1c6c..8d49c90226427832ef88989315a543709216d40d 100644
+--- a/packages/coding-agent/src/config/settings.ts
++++ b/packages/coding-agent/src/config/settings.ts
+@@ -4432,7 +4432,11 @@ export class Settings {
+ 	 * definition: `validate` throws, unknown `items` warn. Defaults to the live layers.
+ 	 */
+ 	#validateAll(merged: RawSettings = this.#mergedView(), cwd: string = this.#cwd): void {
+-		for (const setting of allSettings()) setting.checkConfigured(this, configuredValue(merged, setting, cwd));
++		for (const setting of allSettings()) {
++			const raw = getByPath(merged, setting.segments);
++			if (raw !== undefined && raw !== null) setting.checkRaw(raw);
++			setting.checkConfigured(this, configuredValue(merged, setting, cwd));
++		}
+ 	}
+ 
+ 	/**
+diff --git a/packages/coding-agent/src/cursor.ts b/packages/coding-agent/src/cursor.ts
+index eeda92b0fd4dccd2e10ad964b06b4436efaae08b..a7fd5b35e90e0f4df54ac45f8f8d269af513bca8 100644
+--- a/packages/coding-agent/src/cursor.ts
++++ b/packages/coding-agent/src/cursor.ts
+@@ -18,6 +18,7 @@ import type {
+ 	CursorMcpCall,
+ 	CursorMcpResource,
+ 	CursorMcpResourceContent,
++	Judge,
+ 	CursorShellStreamCallbacks,
+ 	CursorTodoSnapshot,
+ 	CursorExecHandlers as ICursorExecHandlers,
+@@ -36,7 +37,9 @@ import {
+ 	shellDeadlineSeconds,
+ } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
+ import { editDiffString } from "@oh-my-pi/pi-natives";
+-import { isEnoent, sanitizeText } from "@oh-my-pi/pi-utils";
++import { isEnoent, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
++import { cfgJudgmentAttemptTimeoutMs } from "./config/model-settings";
++import type { Settings } from "./config/settings";
+ import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./cursor-bridge-tools";
+ import { normalizeToLF, stripBom } from "./edit/normalize";
+ import type { MCPResourceReadResult } from "./mcp/types";
+@@ -54,6 +57,8 @@ import {
+ 	resolveToCwd,
+ 	splitPathAndSelPreferringLiteral,
+ } from "./tools/path-utils";
++import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "./tools/settings";
++import { checkToolInterception, formatInterceptionDenyReason } from "./tools/tool-interceptor";
+ import type { EditToolDetails } from "@oh-my-pi/pi-tui/tools/edit";
+ import type { TodoPhase, TodoStatus } from "@oh-my-pi/pi-tui/tools/todo";
+ 
+@@ -100,6 +105,7 @@ interface CursorExecBridgeOptions {
+ 	 */
+ 	getEditReplaceTool?: () => CursorBridgeTool | undefined;
+ 	getToolContext?: () => AgentToolContext | undefined;
++	getJudge?: (purpose: string, settings?: Settings) => Judge | undefined;
+ 	emitEvent?: (event: AgentEvent) => void;
+ 	/**
+ 	 * Whether frames that mutate the filesystem WITHOUT running a registry tool
+@@ -428,7 +434,12 @@ function allowsDirectFileMutation(options: CursorExecBridgeOptions): boolean {
+  * a file creation or removal belongs to. Returns `null` when the call may
+  * proceed, or the refusal text to answer with.
+  */
+-function refuseByWritePolicy(options: CursorExecBridgeOptions, toolName: string, pathArg: string): string | null {
++async function refuseByWritePolicy(
++	options: CursorExecBridgeOptions,
++	toolName: string,
++	pathArg: string,
++	signal?: AbortSignal,
++): Promise<string | null> {
+ 	const context = options.getToolContext?.();
+ 	const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
+ 	const approval = resolveApproval(
+@@ -438,6 +449,7 @@ function refuseByWritePolicy(options: CursorExecBridgeOptions, toolName: string,
+ 		userPolicies,
+ 		getApprovalGrants(context?.settings?.getAgentDir(), context?.sessionManager?.getSessionId()),
+ 	);
++	let policy: "allow" | "prompt" = "prompt";
+ 	if (approval.policy === "allow") {
+ 		// The frame names its file only in `pathArg`, so the restriction check keys it here.
+ 		const cwd = options.getCwd?.() ?? options.cwd;
+@@ -447,14 +459,41 @@ function refuseByWritePolicy(options: CursorExecBridgeOptions, toolName: string,
+ 			undefined,
+ 			approvalRestrictions(context?.settings, cwd),
+ 		);
+-		if (restriction === undefined) return null;
++		if (restriction === undefined) policy = "allow";
++	} else if (approval.policy === "deny") {
++		return `Tool "${toolName}" is blocked by user policy.`;
++	}
++	const settings = context?.settings;
++	if (settings && cfgToolInterceptorEnabled.get(settings)) {
++		const interception = await untilAborted(signal, () =>
++			checkToolInterception(
++				toolName,
++				{ path: pathArg },
++				{
++					availableTools: context?.toolNames ?? [],
++					policy,
++					rules: cfgToolInterceptorRules.get(settings),
++					judge: () => options.getJudge?.("tool-interceptor", settings),
++					timeoutMs: cfgJudgmentAttemptTimeoutMs.get(settings),
++					warnScope: settings,
++					signal,
++				},
++			),
++		);
++		if (interception.block) {
++			return formatInterceptionDenyReason(interception) ?? `Tool "${toolName}" was intercepted.`;
++		}
+ 	}
+-	return approval.policy === "deny"
+-		? `Tool "${toolName}" is blocked by user policy.`
+-		: `Tool "${toolName}" requires approval, which this channel cannot request.`;
++	if (policy === "allow") return null;
++	return `Tool "${toolName}" requires approval, which this channel cannot request.`;
+ }
+ 
+-async function executeDelete(options: CursorExecBridgeOptions, pathArg: string, toolCallId: string) {
++async function executeDelete(
++	options: CursorExecBridgeOptions,
++	pathArg: string,
++	toolCallId: string,
++	signal?: AbortSignal,
++) {
+ 	const toolName = "delete";
+ 
+ 	if (!allowsDirectFileMutation(options)) {
+@@ -466,7 +505,7 @@ async function executeDelete(options: CursorExecBridgeOptions, pathArg: string,
+ 	// `allowDirectFileMutation` answers "was a mutating tool granted", which is a
+ 	// different question from "does the user's policy allow this call" — without
+ 	// this, a configured `deny` or an `always-ask` session still lost the file.
+-	const refusal = refuseByWritePolicy(options, toolName, pathArg);
++	const refusal = await refuseByWritePolicy(options, toolName, pathArg, signal);
+ 	if (refusal) {
+ 		return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(refusal), true);
+ 	}
+@@ -478,6 +517,9 @@ async function executeDelete(options: CursorExecBridgeOptions, pathArg: string,
+ 	let result: AgentToolResult<unknown>;
+ 
+ 	try {
++		if (signal?.aborted) {
++			throw new Error("Delete operation cancelled");
++		}
+ 		let fileStat: fs.Stats | undefined;
+ 		try {
+ 			fileStat = fs.statSync(absolutePath);
+@@ -487,9 +529,11 @@ async function executeDelete(options: CursorExecBridgeOptions, pathArg: string,
+ 		if (!fileStat.isFile()) {
+ 			throw new Error(`Path is not a file: ${pathArg}`);
+ 		}
++		if (signal?.aborted) {
++			throw new Error("Delete operation cancelled");
++		}
+ 
+ 		fs.rmSync(absolutePath);
+-
+ 		const sizeText = fileStat.size ? ` (${fileStat.size} bytes)` : "";
+ 		const message = `Deleted ${pathArg}${sizeText}`;
+ 		result = { content: [{ type: "text", text: message }], details: { fileSize: fileStat.size } };
+@@ -714,9 +758,9 @@ export class CursorExecHandlers implements ICursorExecHandlers {
+ 		});
+ 	}
+ 
+-	async delete(args: Parameters<NonNullable<ICursorExecHandlers["delete"]>>[0]) {
++	async delete(args: Parameters<NonNullable<ICursorExecHandlers["delete"]>>[0], frame?: CursorExecFrameContext) {
+ 		const toolCallId = decodeToolCallId(args.toolCallId);
+-		const toolResultMessage = await executeDelete(this.options, args.path, toolCallId);
++		const toolResultMessage = await executeDelete(this.options, args.path, toolCallId, frame?.signal);
+ 		return toolResultMessage;
+ 	}
+ 
+@@ -1010,22 +1054,28 @@ export class CursorExecHandlers implements ICursorExecHandlers {
+ 	 * tool, and on the user's `write`-tier policy. The gate runs before the read
+ 	 * so a refused download never fetches the resource either.
+ 	 */
+-	async readMcpResource({
+-		server,
+-		uri,
+-		downloadPath,
+-	}: {
+-		server: string;
+-		uri: string;
+-		downloadPath?: string;
+-	}): Promise<CursorMcpResourceContent | null> {
++	async readMcpResource(
++		{
++			server,
++			uri,
++			downloadPath,
++		}: {
++			server: string;
++			uri: string;
++			downloadPath?: string;
++		},
++		frame?: CursorExecFrameContext,
++	): Promise<CursorMcpResourceContent | null> {
+ 		if (downloadPath) {
+ 			if (!allowsDirectFileMutation(this.options)) {
+ 				throw new Error('Tool "write" not available: this session cannot download resources to disk.');
+ 			}
+-			const refusal = refuseByWritePolicy(this.options, "write", downloadPath);
++			const refusal = await refuseByWritePolicy(this.options, "write", downloadPath, frame?.signal);
+ 			if (refusal) throw new Error(refusal);
+ 		}
++		if (frame?.signal?.aborted) {
++			throw new Error("Resource read cancelled");
++		}
+ 		const mcp = this.options.mcpResources;
+ 		if (!mcp) return null;
+ 		const read = await mcp.readServerResource(server, uri);
+@@ -1054,6 +1104,9 @@ export class CursorExecHandlers implements ICursorExecHandlers {
+ 			const cwd = this.options.getCwd?.() ?? this.options.cwd;
+ 			const absolutePath = confineToWorkspace(downloadPath, cwd);
+ 			if (!absolutePath) throw new Error(`Refusing to download outside the workspace: ${downloadPath}`);
++			if (frame?.signal?.aborted) {
++				throw new Error("Resource download cancelled");
++			}
+ 			await writeWithoutFollowingLinks(absolutePath, payload);
+ 			// The path echoed back is the one the frame asked for; the model
+ 			// addresses it the same relative way.
+@@ -1222,14 +1275,32 @@ export class CursorExecHandlers implements ICursorExecHandlers {
+ 		if (!tool) return false;
+ 		const context = this.options.getToolContext?.();
+ 		const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
++		const normalizedArgs = preferReplace ? normalizeCursorReplaceArgs(args) : args;
+ 		const approval = resolveApproval(
+ 			tool,
+-			preferReplace ? normalizeCursorReplaceArgs(args) : args,
++			normalizedArgs,
+ 			approvalMode,
+ 			userPolicies,
+ 			getApprovalGrants(context?.settings?.getAgentDir(), context?.sessionManager?.getSessionId()),
+ 			approvalRestrictions(context?.settings, this.options.getCwd?.() ?? this.options.cwd),
+ 		);
+-		return approval.policy === "allow";
++		if (approval.policy !== "allow") return false;
++		const settings = context?.settings;
++		if (settings && cfgToolInterceptorEnabled.get(settings)) {
++			const aliases = [approval.policyKey, tool.customWireName].filter(
++				(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== tool.name,
++			);
++			const interception = await checkToolInterception(tool.name, normalizedArgs, {
++				availableTools: context?.toolNames ?? [],
++				toolAliases: aliases,
++				policy: "allow",
++				rules: cfgToolInterceptorRules.get(settings),
++				judge: () => this.options.getJudge?.("tool-interceptor", settings),
++				timeoutMs: cfgJudgmentAttemptTimeoutMs.get(settings),
++				warnScope: settings,
++			});
++			if (interception.block) return false;
++		}
++		return true;
+ 	}
+ }
+diff --git a/packages/coding-agent/src/extensibility/extensions/runner.ts b/packages/coding-agent/src/extensibility/extensions/runner.ts
+index 93379cb66369e157b7ebd661d79a833fd5cf3625..383d2c8b4b4d53603d19a9f899d9f9d17ab343d1 100644
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -37,7 +37,6 @@ import type { ModelRegistry } from "../../config/model-registry";
+ import { type Settings, withActiveSettings } from "../../config/settings";
+ import { getExtensionNameFromPath } from "../../discovery/helpers";
+ import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
+-import { journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../../judgment";
+ import type { MemoryRuntimeContext } from "../../memory-backend";
+ import { type Theme, theme } from "@oh-my-pi/pi-tui/theme";
+ import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
+@@ -1046,19 +1045,7 @@ export class ExtensionRunner {
+ 	 * billed to this session's usage ledger and backed by the shared judgment cache.
+ 	 */
+ 	getJudge(purpose = "tool-interceptor", settingsOverride?: Settings): Judge | undefined {
+-		const preflightJudge = this.#toolCallPreflight?.judge?.(purpose, settingsOverride);
+-		if (preflightJudge) return preflightJudge;
+-		const effectiveSettings = settingsOverride ?? this.settings;
+-		if (!effectiveSettings || !this.modelRegistry) return undefined;
+-		return resolveJudge({
+-			settings: effectiveSettings,
+-			registry: this.modelRegistry,
+-			sessionModel: this.#getModel(),
+-			sessionId: this.sessionManager?.getSessionId?.(),
+-			purpose,
+-			onUsage: journalJudgmentUsage(this.sessionManager),
+-			cache: sharedJudgmentCache(),
+-		});
++		return this.#toolCallPreflight?.judge?.(purpose, settingsOverride);
+ 	}
+ 
+ 	initialize(
+diff --git a/packages/coding-agent/src/extensibility/extensions/wrapper.ts b/packages/coding-agent/src/extensibility/extensions/wrapper.ts
+index 297571ea7f8ba1ee53257da5b252c11707d6c1eb..5aa2144eb562bb55cc9173f36438ab0d875c5217 100644
+--- a/packages/coding-agent/src/extensibility/extensions/wrapper.ts
++++ b/packages/coding-agent/src/extensibility/extensions/wrapper.ts
+@@ -29,7 +29,9 @@ import { withToolApprovalScope } from "../../tools/approval-scope";
+ import { defaultLoadModeForToolName } from "../../tools/essential-tools";
+ import { withFileMutationSession } from "../../tools/file-write-fallback";
+ import { throwIfAborted } from "../../tools/tool-errors";
+-import { checkToolInterception } from "../../tools/tool-interceptor";
++import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
++import type { InterceptionResult } from "../../tools/bash-interceptor";
++import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
+ import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
+ import { normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
+ import { applyToolProxy } from "../tool-proxy";
+@@ -397,6 +399,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
+ 		// policy and prompts on `effectiveParams`, so the user approves exactly what executes. A revised
+ 		// input that newly resolves to `deny` is caught here even though the original passed the
+ 		// short-circuit above.
++		// Compare against `acpApprovedArgs` before `resolveApproval` runs: `EditTool.#inspect`
++		// caches a non-wire `Symbol(edit.inspection)` property on `resolvedArgs`, which
++		// makes `Bun.deepEquals` return `false` even when no extension rewrote the input.
++		const acpBypass =
++			context !== undefined &&
++			Object.hasOwn(context, "acpApprovedArgs") &&
++			Bun.deepEquals(effectiveParams, context.acpApprovedArgs);
+ 		const resolvedArgs = approvalArgs(effectiveParams, context);
+ 		this.tool.bindApprovalTargets?.(resolvedArgs);
+ 		const resolved = resolveApproval(
+@@ -427,10 +436,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
+ 		const xdevBypass =
+ 			context?.xdevPolicyKey !== undefined &&
+ 			(answered === undefined ? effectiveParams === params : isCallInputUnchanged(params, answered.input));
+-		const acpBypass =
+-			context !== undefined &&
+-			Object.hasOwn(context, "acpApprovedArgs") &&
+-			Bun.deepEquals(effectiveParams, context.acpApprovedArgs);
+ 		// Only a prompt `always-ask-cached` itself raised can be remembered by target; provider safety
+ 		// checks are per-call, so they never offer a grant of any kind.
+ 		const grantable =
+@@ -451,20 +456,28 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
+ 			reason: resolved.reason,
+ 		};
+ 		const interceptorEnabled = approvalSettings ? cfgToolInterceptorEnabled.get(approvalSettings) : false;
+-		if (interceptorEnabled && approvalSettings && !xdevBypass) {
++		if (interceptorEnabled && approvalSettings && !acpBypass) {
+ 			const aliases = [resolved.policyKey, this.tool.customWireName].filter(
+ 				(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== this.tool.name,
+ 			);
+-			const interception = await untilAborted(signal, () =>
+-				checkToolInterception(this.tool.name, resolvedArgs, {
+-					availableTools: context?.toolNames,
+-					toolAliases: aliases,
+-					policy: approvalCheck.required ? "prompt" : "allow",
+-					rules: cfgToolInterceptorRules.get(approvalSettings),
+-					judge: () => this.runner.getJudge?.("tool-interceptor", approvalSettings),
+-					signal,
+-				}),
+-			);
++			let interception: InterceptionResult;
++			try {
++				interception = await untilAborted(signal, () =>
++					checkToolInterception(this.tool.name, resolvedArgs, {
++						availableTools: context?.toolNames ?? [],
++						toolAliases: aliases,
++						policy: approvalCheck.required ? "prompt" : "allow",
++						rules: cfgToolInterceptorRules.get(approvalSettings),
++						judge: () => this.runner.getJudge("tool-interceptor", approvalSettings),
++						timeoutMs: cfgJudgmentAttemptTimeoutMs.get(approvalSettings),
++						warnScope: approvalSettings,
++						signal,
++					}),
++				);
++			} catch (error) {
++				cancelPreflight();
++				throw error;
++			}
+ 			if (interception.block) {
+ 				cancelPreflight();
+ 				throw denyError(
+@@ -473,7 +486,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
+ 						tier: resolved.tier,
+ 						override: true,
+ 						source: "tool",
+-						reason: interception.message,
++						reason: formatInterceptionDenyReason(interception),
+ 						...(resolved.policyKey ? { policyKey: resolved.policyKey } : {}),
+ 					},
+ 					this.tool.name,
+diff --git a/packages/coding-agent/src/prompts/judge/tool-interceptor.json b/packages/coding-agent/src/prompts/judge/tool-interceptor.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f05001e17a864396380598c699d320f0a91520c
+--- /dev/null
++++ b/packages/coding-agent/src/prompts/judge/tool-interceptor.json
+@@ -0,0 +1,43 @@
++{
++	"evalToolBridge": {
++		"tools": ["eval"],
++		"pattern": "\\btool\\.(?:read|write|edit|apply_patch|grep|glob|bash)\\s*\\(",
++		"instructions": "Is this code merely wrapping one or a few direct session tool calls (`tool.<name>(...)`) that could be invoked directly as tool calls, rather than orchestrating them inside a programmatic loop or reusable `@tool` definition?",
++		"message": "Do not call dedicated session tools (read, write, edit, grep, glob, bash) through `eval`'s tool bridge when a direct tool call suffices; invoke the tool directly."
++	},
++	"evalShell": {
++		"tools": ["eval"],
++		"suggestedTool": "bash",
++		"pattern": "(?:^|[^\\w.])sh\\s*(?:\\(|`)|\\bsubprocess\\.|\\bos\\.(?:system|popen)\\s*\\(|\\bBun\\.(?:spawn(?:Sync)?|\\$)|\\bchild_process\\b|\\bexec(?:File)?(?:Sync)?\\s*\\(",
++		"instructions": "Is this code merely running one or a few shell commands that could be executed directly with the bash tool (rather than programmatically parsing or aggregating command output, looping over dynamic inputs, or driving a benchmark or test harness)?",
++		"message": "Do not use `eval` to run standalone shell commands; use the `bash` tool directly."
++	},
++	"evalJson": {
++		"tools": ["eval"],
++		"suggestedTool": "read",
++		"pattern": "^(?=[\\s\\S]*(?:\\bjson\\s*\\.\\s*loads?\\s*\\(|\\bJSON\\s*\\.\\s*parse\\s*\\(|\\bBun\\.JSONL\\b))(?=[\\s\\S]*(?:(?:^|[^\\w.])(?:read|output|(?:io\\.)?open)\\s*\\(|\\.\\s*read_(?:text|bytes)\\s*\\(|\\bBun\\.file\\s*\\(|\\breadFile(?:Sync)?\\s*\\())",
++		"instructions": "Is this code only reading a single JSON or JSONL file or local:// artifact to extract, filter, or inspect fields—without joining multiple sources, computing statistical aggregations, or mutating persistent kernel state—such that a single read tool call with a ?q=<jq filter> selector handles it directly?",
++		"message": "Do not use `eval` to parse or filter a single JSON file or local:// artifact; use the `read` tool with a jq query selector (e.g. path: 'file.json?q=<filter>' or 'local://<N>.log?q=<filter>')."
++	},
++	"evalRead": {
++		"tools": ["eval"],
++		"suggestedTool": "read",
++		"pattern": "(?:^|[^\\w.])read\\s*\\(|(?:^|[^\\w.])(?:io\\.)?open\\s*\\(|\\.\\s*read_(?:text|bytes)\\s*\\(|\\bBun\\.file\\s*\\(|\\breadFile(?:Sync)?\\s*\\(",
++		"instructions": "Is this code merely reading, slicing, or printing a file's contents without performing non-trivial computation, statistical aggregation, cross-file analysis, or testing that the read tool cannot do?",
++		"message": "Do not use `eval` to read or slice a file; use the `read` tool (with line selectors or query selectors) instead."
++	},
++	"evalGlob": {
++		"tools": ["eval"],
++		"suggestedTool": "glob",
++		"pattern": "\\bglob\\.i?glob\\s*\\(|\\bos\\.(?:walk|listdir|scandir)\\s*\\(|\\.\\s*(?:r?glob|iterdir)\\s*\\(|\\bnew\\s+Bun\\.Glob\\s*\\(|\\breaddir(?:Sync)?\\s*\\(",
++		"instructions": "Is this code merely listing or walking directories to find file paths that the glob tool could find (rather than reading and analyzing or aggregating the contents of many files in bulk)?",
++		"message": "Use the `glob` tool instead of listing or walking directories in `eval`."
++	},
++	"evalWrite": {
++		"tools": ["eval"],
++		"suggestedTool": "write",
++		"pattern": "(?:^|[^\\w.])write\\s*\\(|\\.\\s*write_(?:text|bytes)\\s*\\(|(?:^|[^\\w.])(?:io\\.)?open\\s*\\([^()\\n]*,\\s*(?:mode\\s*=\\s*)?(?:[\"'][waxWAX][^\"']*[\"']|[\"'][^\"']*\\+[^\"']*[\"'])|\\bBun\\.write\\s*\\(|\\b(?:writeFile|appendFile)(?:Sync)?\\s*\\(",
++		"instructions": "Is this code writing or modifying text files in the project or workspace that should be written with the write or edit tool (rather than writing to an internal URL such as out://, local://, or agent://, generating binary/plot/image data, or creating an isolated temporary test fixture)?",
++		"message": "Use the `write` or `edit` tool instead of writing or modifying workspace text files in `eval`."
++	}
++}
+diff --git a/packages/coding-agent/src/sdk.ts b/packages/coding-agent/src/sdk.ts
+index f6337f2de1d13a5a70e94ea18e8115eae5299006..4f35f0a1e8083b98441c653d688cfb9b83a1beec 100644
+--- a/packages/coding-agent/src/sdk.ts
++++ b/packages/coding-agent/src/sdk.ts
+@@ -4719,6 +4719,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			// this session did not start on Cursor.
+ 			getEditReplaceTool: getCursorBridgeEditTool,
+ 			getToolContext: () => toolContextStore.getContext(),
++			getJudge: (purpose, s) => extensionRunner.getJudge(purpose, s),
+ 			mcpResources: cursorMcpResources,
+ 			emitEvent: event => cursorEventEmitter?.(event),
+ 			getTodoPhases: () => session.getTodoPhases(),
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index b96ca812fda4a62afae562514126f5b7f464de94..e1e7cd28535b027ffffd64417b35adbceaaba7ab 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -2933,9 +2933,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			before: (toolCallId, tool, args) => this.#ttsr.beforeBridgedToolCall(toolCallId, tool, args),
+ 			after: (toolCallId, result, context) => this.#ttsr.afterBridgedToolCall(toolCallId, result, context),
+ 			cancel: toolCallId => this.#ttsr.cancelBridgedToolCall(toolCallId),
+-			judge: (purpose, settingsOverride) =>
+-				resolveJudge({
+-					settings: settingsOverride ?? this.settings,
++			judge: (purpose, settingsOverride) => {
++				const judgeSettings = settingsOverride ?? this.settings;
++				if (!hasNativeJudge(judgeSettings, this.#modelRegistry, this.model)) return undefined;
++				const chainJudge = resolveJudge({
++					settings: judgeSettings,
+ 					registry: this.#modelRegistry,
+ 					sessionModel: this.model,
+ 					sessionId: this.sessionId,
+@@ -2945,7 +2947,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 					telemetry: this.agent.telemetry,
+ 					cache: sharedJudgmentCache(),
+ 					costGate: this.#costGate,
+-				}),
++				});
++				return {
++					label: chainJudge.label,
++					judge: (request, options) =>
++						chainJudge.withCandidate((candidate, kind) => {
++							if (kind !== "native") throw new Error(`${purpose}: the judge role has no native backend`);
++							return candidate.judge(request, options);
++						}, options),
++				};
++			},
+ 		});
+ 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
+ 		this.agent.setOnModelCallSystemPrompt(prompt => {
+@@ -3144,6 +3155,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			sessionId: () => this.sessionId,
+ 			restrictOAuthAccounts: providerSessionId => this.#accountPoolScope?.restrict(providerSessionId),
+ 			agentKind: () => this.#agentKind,
++			getJudge: (purpose, settingsOverride) => this.#extensionRunner?.getJudge(purpose, settingsOverride),
+ 		};
+ 		const sharedTransformProviderContext = config.transformProviderContext;
+ 		this.#advisors = new SessionAdvisors(advisorsHost, {
+diff --git a/packages/coding-agent/src/session/session-advisors.ts b/packages/coding-agent/src/session/session-advisors.ts
+index f95d6d710f7080b38544f6425785077a0f5b2ff6..ac0cd4e71c4de14700ee283252060023b0c61392 100644
+--- a/packages/coding-agent/src/session/session-advisors.ts
++++ b/packages/coding-agent/src/session/session-advisors.ts
+@@ -30,6 +30,7 @@ import {
+ import type {
+ 	AssistantMessage,
+ 	CodexCompactionContext,
++	Judge,
+ 	Context,
+ 	Message,
+ 	Model,
+@@ -523,6 +524,7 @@ export interface SessionAdvisorsHost {
+ 	abortInProgress(): boolean;
+ 	planModeState(): PlanModeState | undefined;
+ 	clientBridge(): ClientBridge | undefined;
++	getJudge?(purpose: string, settingsOverride?: Settings): Judge | undefined;
+ 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
+ 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
+ 	sendCustomMessage(message: CustomMessagePayload, options?: AdvisorMessageDeliveryOptions): Promise<boolean>;
+@@ -1451,6 +1453,15 @@ export class SessionAdvisors {
+ 			// swaps in a `replace` instance for the exec channel only — the
+ 			// advisor's own loop keeps the tool it was given — and only when
+ 			// `edit` was actually granted.
++			const getAdvisorScopedToolContext: SessionAdvisorsOptions["getToolContext"] = toolCall => {
++				const context = this.#advisorGetToolContext?.(toolCall);
++				if (!context) return undefined;
++				return {
++					...context,
++					abort: () => advisorAgent.abort(),
++					toolNames: advisorAgent.state.tools.map(tool => tool.name),
++				};
++			};
+ 			const advisorCursorExecHandlers = new CursorExecHandlers({
+ 				cwd: this.#host.sessionManager.getCwd(),
+ 				getCwd: () => this.#host.sessionManager.getCwd(),
+@@ -1458,7 +1469,8 @@ export class SessionAdvisors {
+ 				// Approval mode, per-tool policies and `autoApprove` live only on
+ 				// this context; without it every bridge tool fails closed to
+ 				// `always-ask`.
+-				getToolContext: this.#advisorGetToolContext,
++				getToolContext: () => getAdvisorScopedToolContext(),
++				getJudge: (purpose, s) => this.#host.getJudge?.(purpose, s),
+ 				allowDirectFileMutation: advisorCanMutateFiles,
+ 				// Gated on the advisor's own grant: the factory builds a fresh
+ 				// tool, so handing it over unconditionally would give a roster
+@@ -1511,18 +1523,7 @@ export class SessionAdvisors {
+ 				providerSessionState: this.#host.providerSessionState,
+ 				cursorExecHandlers: advisorCursorExecHandlers,
+ 				cwdResolver: () => this.#host.sessionManager.getCwd(),
+-				// The primary's context, scoped to this advisor: a tool that cancels
+-				// (`ask`) stops the advisor, and `bash` judges commands against the
+-				// tools the advisor has, not the primary's.
+-				getToolContext: toolCall => {
+-					const context = this.#advisorGetToolContext?.(toolCall);
+-					if (!context) return undefined;
+-					return {
+-						...context,
+-						abort: () => advisorAgent.abort(),
+-						toolNames: advisorAgent.state.tools.map(tool => tool.name),
+-					};
+-				},
++				getToolContext: getAdvisorScopedToolContext,
+ 				getApiKey: requestModel => this.#host.modelRegistry.resolver(requestModel, advisorProviderSessionId),
+ 				streamFn: advisorStreamFn,
+ 				// Maintenance installs compactionSummary messages; the core Agent's
+diff --git a/packages/coding-agent/src/session/session-tools.ts b/packages/coding-agent/src/session/session-tools.ts
+index 1a5ab006f102c122ecd67616fddbe25962bb845d..bdad13707db2c611454e6f63b864835f4d8e3097 100644
+--- a/packages/coding-agent/src/session/session-tools.ts
++++ b/packages/coding-agent/src/session/session-tools.ts
+@@ -7,6 +7,7 @@ import type { EffectiveExtensionRoots } from "../capability/types";
+ import { shouldInlineToolDescriptors } from "../config/inline-tool-descriptors-mode";
+ import type { ModelRegistry } from "../config/model-registry";
+ import { formatModelString } from "../config/model-resolver";
++import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
+ import type { Settings } from "../config/settings";
+ import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
+ import { clearPluginRootsAndCaches } from "../discovery/helpers";
+@@ -52,6 +53,7 @@ import { isFilesystemSourcePath } from "../tools/path-utils";
+ import { supportsExternalThinking } from "../tools/think";
+ import { ToolAbortError } from "../tools/tool-errors";
+ import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
++import { checkToolInterception, formatInterceptionDenyReason } from "../tools/tool-interceptor";
+ import {
+ 	isMountableUnderXdev,
+ 	listXdevTools,
+@@ -83,6 +85,8 @@ import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extens
+ import { cfgExternalThinking, cfgInlineToolDescriptors, cfgSkillful, systemPromptTemplatePatterns } from "./settings";
+ import { cfgStartupQuiet } from "../modes/settings";
+ import {
++	cfgToolInterceptorEnabled,
++	cfgToolInterceptorRules,
+ 	cfgToolsApproval,
+ 	cfgToolsApprovalMode,
+ 	cfgToolsXdevDocs,
+@@ -1228,29 +1232,29 @@ export class SessionTools {
+ 					const restrictions = approvalRestrictions(this.#host.settings, this.#host.sessionManager.getCwd());
+ 					// A restricted call is approved per call: a remembered ACP answer never covers it.
+ 					let cacheable = restrictedFolderReason(target, args, restrictions) === undefined;
++					const explicitAutoApprove = this.#isExplicitAutoApproveMode();
++					const { approvalMode, userPolicies } = resolveApprovalFromContext({
++						autoApprove: this.#autoApprove,
++						settings: this.#host.settings,
++					});
++					const mode = approvalMode === "yolo" && !explicitAutoApprove ? "always-ask" : approvalMode;
++					const acpResolved = resolveApproval(
++						target,
++						isRecord(args) ? { ...args } : args,
++						mode,
++						userPolicies,
++						getApprovalGrants(this.#host.settings.getAgentDir(), this.#host.sessionManager.getSessionId()),
++						restrictions,
++						ctx,
++					);
++					if (acpResolved.policy === "deny") throw denyError(acpResolved, target.name);
+ 					if (target.name === "bash") {
+-						const explicitAutoApprove = this.#isExplicitAutoApproveMode();
+-						const { approvalMode, userPolicies } = resolveApprovalFromContext({
+-							autoApprove: this.#autoApprove,
+-							settings: this.#host.settings,
+-						});
+-						const mode = approvalMode === "yolo" && !explicitAutoApprove ? "always-ask" : approvalMode;
+-						const resolved = resolveApproval(
+-							target,
+-							args,
+-							mode,
+-							userPolicies,
+-							getApprovalGrants(this.#host.settings.getAgentDir(), this.#host.sessionManager.getSessionId()),
+-							restrictions,
+-							ctx,
+-						);
+-						if (resolved.policy === "deny") throw denyError(resolved, target.name);
+-						if (resolved.policy === "allow") {
++						if (acpResolved.policy === "allow") {
+ 							return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
+ 						}
+ 						// A prompt forced by a critical command or an explicit pattern
+ 						// remains per-call, even after the client selects Always allow.
+-						cacheable = !resolved.override;
++						cacheable = !acpResolved.override;
+ 					}
+ 					const permissionIntent = getPermissionIntent(target.name, args);
+ 					if (!permissionIntent) {
+@@ -1268,15 +1272,45 @@ export class SessionTools {
+ 						: undefined;
+ 					// Short-circuit on persisted decisions.
+ 					const persisted = cacheable ? this.#acpPermissionDecisions.get(permissionIntent.cacheKey) : undefined;
+-					if (persisted === "allow_always") {
+-						return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
+-					}
+ 					if (persisted === "reject_always") {
+ 						throw new ToolError(`Tool call rejected by user (preference)`);
+ 					}
+ 					if (signal?.aborted) {
+ 						throw new ToolAbortError("Permission request cancelled");
+ 					}
++					if (cfgToolInterceptorEnabled.get(this.#host.settings)) {
++						const aliases = [acpResolved.policyKey, target.customWireName].filter(
++							(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== target.name,
++						);
++						const interception = await untilAborted(signal, () =>
++							checkToolInterception(target.name, args, {
++								availableTools: ctx?.toolNames ?? this.getActiveToolNames(),
++								toolAliases: aliases,
++								policy: persisted === "allow_always" ? "allow" : "prompt",
++								rules: cfgToolInterceptorRules.get(this.#host.settings),
++								judge: () => this.#host.extensionRunner()?.getJudge("tool-interceptor", this.#host.settings),
++								timeoutMs: cfgJudgmentAttemptTimeoutMs.get(this.#host.settings),
++								warnScope: this.#host.settings,
++								signal,
++							}),
++						);
++						if (interception.block) {
++							throw denyError(
++								{
++									policy: "deny",
++									tier: acpResolved.tier,
++									override: true,
++									source: "tool",
++									reason: formatInterceptionDenyReason(interception),
++									...(acpResolved.policyKey ? { policyKey: acpResolved.policyKey } : {}),
++								},
++								target.name,
++							);
++						}
++					}
++					if (persisted === "allow_always") {
++						return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
++					}
+ 					type PermissionRaceResult =
+ 						| { kind: "permission"; outcome: ClientBridgePermissionOutcome }
+ 						| { kind: "aborted" }
+diff --git a/packages/coding-agent/src/speculation/host.ts b/packages/coding-agent/src/speculation/host.ts
+index 698bf5885b1f99b09907618cd63623ea26000ae2..39075741519ef38e421031a0138b8a09bc32171b 100644
+--- a/packages/coding-agent/src/speculation/host.ts
++++ b/packages/coding-agent/src/speculation/host.ts
+@@ -36,11 +36,14 @@ import { isVideoPath } from "@oh-my-pi/pi-tui/prompt/video";
+ import { cfgTaskSpeculativeLaunch } from "../task/settings";
+ 
+ import {
++	cfgToolInterceptorEnabled,
++	cfgToolInterceptorRules,
+ 	cfgToolsApproval,
+ 	cfgToolsApprovalMode,
+ 	cfgToolsSpeculativeExecutionEnabled,
+ 	cfgToolsSpeculativeExecutionMaxInFlight,
+ } from "../tools/settings";
++import { hasApplicableToolInterceptorRules } from "../tools/tool-interceptor";
+ 
+ type LocalReadEvidence = {
+ 	path: string;
+@@ -217,7 +220,7 @@ export class CodingAgentSpeculativeExecutionHost implements SpeculativeExecution
+ 		return this.#policyGate(context.tool, context.args);
+ 	}
+ 
+-	/** Extension lifecycle handlers and non-auto-allow approval both veto early execution. */
++	/** Extension lifecycle handlers, tool interceptor rules, and non-auto-allow approval all veto early execution. */
+ 	#policyGate(tool: SpeculativeToolReference, args: unknown): SpeculativeAuthorization {
+ 		if (hasLifecycleHandlers(this.extensionRunner)) {
+ 			return { allowed: false, reason: "active extension lifecycle handler" };
+@@ -231,6 +234,17 @@ export class CodingAgentSpeculativeExecutionHost implements SpeculativeExecution
+ 			approvalRestrictions(this.settings, this.toolSession.cwd),
+ 		);
+ 		if (approval.policy !== "allow") return { allowed: false, reason: "tool approval is not auto-allow" };
++		if (cfgToolInterceptorEnabled.get(this.settings)) {
++			if (
++				hasApplicableToolInterceptorRules([tool.name], {
++					rules: cfgToolInterceptorRules.get(this.settings),
++					availableTools: this.toolSession.getToolContext?.()?.toolNames ?? [],
++					policy: "allow",
++				})
++			) {
++				return { allowed: false, reason: "active tool interceptor rule" };
++			}
++		}
+ 		return { allowed: true };
+ 	}
+ 
+diff --git a/packages/coding-agent/src/tools/settings.ts b/packages/coding-agent/src/tools/settings.ts
+index d3e5af36fb1a1f5bd2c5b36ad47f3290a2efedfd..3899ff291860539a211abed49a3f9dcc2166ed50 100644
+--- a/packages/coding-agent/src/tools/settings.ts
++++ b/packages/coding-agent/src/tools/settings.ts
+@@ -1,3 +1,5 @@
++import { judgeQuestions } from "@oh-my-pi/pi-ai";
++import { isRecord } from "@oh-my-pi/pi-utils";
+ import { combine, register } from "../config/registry";
+ import { cfgAutolearnEnabled } from "../autolearn/settings";
+ import { cfgBashEnabled } from "../exec/settings";
+@@ -5,9 +7,11 @@ import { cfgEditMode } from "../edit/settings";
+ import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
+ import { cfgEvalJs, cfgEvalPy } from "../eval/settings";
+ import { cfgLspEnabled } from "../lsp/settings";
++import toolInterceptorQuestionsFile from "../prompts/judge/tool-interceptor.json" with { type: "json" };
+ import { cfgTaskMaxRecursionDepth } from "../task/settings";
+ 
+ const EMPTY_STRING_ARRAY: string[] = [];
++const TOOL_INTERCEPTOR_QUESTIONS = judgeQuestions(toolInterceptorQuestionsFile);
+ 
+ /**
+  * One tool-interceptor rule (`toolInterceptor.rules`).
+@@ -36,63 +40,112 @@ export interface ToolInterceptorRule {
+ 	message: string;
+ }
+ 
+-export const DEFAULT_TOOL_INTERCEPTOR_RULES: ToolInterceptorRule[] = [
+-	{
+-		tools: ["eval"],
+-		pattern: "\\btool\\.(?:read|write|edit|apply_patch|grep|glob|bash)\\s*\\(",
+-		question:
+-			"Is this code merely wrapping one or a few direct session tool calls (`tool.<name>(...)`, including `xd://` device writes) that could be invoked directly as tool calls, rather than orchestrating them inside a programmatic loop or reusable `@tool` definition?",
+-		message:
+-			"Do not call dedicated session tools (read, write, edit, grep, glob, bash) through `eval`'s tool bridge when a direct tool call suffices; invoke the tool directly.",
+-	},
+-	{
+-		tools: ["eval"],
+-		suggestedTool: "bash",
+-		pattern:
+-			"(?:^|[^\\w.])sh\\s*(?:\\(|`)|\\bsubprocess\\.|\\bos\\.(?:system|popen)\\s*\\(|\\bBun\\.(?:spawn(?:Sync)?|\\$)|\\bchild_process\\b|\\bexec(?:File)?(?:Sync)?\\s*\\(",
+-		question:
+-			"Is this code merely running one or a few shell commands that could be executed directly with the bash tool (rather than programmatically parsing or aggregating command output, looping over dynamic inputs, or driving a benchmark or test harness)?",
+-		message: "Do not use `eval` to run standalone shell commands; use the `bash` tool directly.",
+-	},
+-	{
+-		tools: ["eval"],
+-		suggestedTool: "read",
+-		pattern:
+-			"^(?=[\\s\\S]*(?:\\bjson\\s*\\.\\s*loads?\\s*\\(|\\bJSON\\s*\\.\\s*parse\\s*\\(|\\bBun\\.JSONL\\b))(?=[\\s\\S]*(?:(?:^|[^\\w.])(?:read|output|(?:io\\.)?open)\\s*\\(|\\.\\s*read_(?:text|bytes)\\s*\\(|\\bBun\\.file\\s*\\(|\\breadFile(?:Sync)?\\s*\\())",
+-		question:
+-			"Is this code only reading a single JSON or JSONL file or artifact to extract, filter, or inspect fields—without joining multiple sources, computing statistical aggregations, or mutating persistent kernel state—such that a single read tool call with a ?q=<jq filter> selector handles it directly?",
+-		message:
+-			"Do not use `eval` to parse or filter a single JSON file or artifact; use the `read` tool with a jq query selector (e.g. path: 'file.json?q=<filter>' or 'artifact://<id>?q=<filter>').",
+-	},
+-	{
+-		tools: ["eval"],
+-		suggestedTool: "read",
+-		pattern:
+-			"(?:^|[^\\w.])read\\s*\\(|(?:^|[^\\w.])(?:io\\.)?open\\s*\\(|\\.\\s*read_(?:text|bytes)\\s*\\(|\\bBun\\.file\\s*\\(|\\breadFile(?:Sync)?\\s*\\(",
+-		question:
+-			"Is this code merely reading, slicing, or printing a file's contents without performing non-trivial computation, statistical aggregation, cross-file analysis, or testing that the read tool cannot do?",
+-		message:
+-			"Do not use `eval` to read or slice a file; use the `read` tool (with line selectors or query selectors) instead.",
+-	},
+-	{
+-		tools: ["eval"],
+-		suggestedTool: "glob",
+-		pattern:
+-			"\\bglob\\.i?glob\\s*\\(|\\bos\\.(?:walk|listdir|scandir)\\s*\\(|\\.\\s*(?:r?glob|iterdir)\\s*\\(|\\bnew\\s+Bun\\.Glob\\s*\\(|\\breaddir(?:Sync)?\\s*\\(",
+-		question:
+-			"Is this code merely listing or walking directories to find file paths that the glob tool could find (rather than reading and analyzing or aggregating the contents of many files in bulk)?",
+-		message: "Use the `glob` tool instead of listing or walking directories in `eval`.",
+-	},
+-	{
+-		tools: ["eval"],
+-		suggestedTool: "write",
+-		pattern:
+-			"(?:^|[^\\w.])write\\s*\\(|\\.\\s*write_(?:text|bytes)\\s*\\(|(?:^|[^\\w.])(?:io\\.)?open\\s*\\([^()\\n]*,\\s*(?:mode\\s*=\\s*)?(?:[\"'][waxWAX][^\"']*[\"']|[\"'][^\"']*\\+[^\"']*[\"'])|\\bBun\\.write\\s*\\(|\\b(?:writeFile|appendFile)(?:Sync)?\\s*\\(",
+-		question:
+-			"Is this code writing or modifying text files in the project or workspace that should be written with the write or edit tool (rather than writing to an internal URL such as out://, local://, or agent://, generating binary/plot/image data, or creating an isolated temporary test fixture)?",
+-		message: "Use the `write` or `edit` tool instead of writing or modifying workspace text files in `eval`.",
+-	},
+-];
++type DefaultToolInterceptorRuleId = keyof typeof toolInterceptorQuestionsFile;
++
++export const DEFAULT_TOOL_INTERCEPTOR_RULES: ToolInterceptorRule[] = (
++	Object.keys(toolInterceptorQuestionsFile) as DefaultToolInterceptorRuleId[]
++).map(id => {
++	const spec = toolInterceptorQuestionsFile[id];
++	return {
++		tools: spec.tools,
++		...("suggestedTool" in spec ? { suggestedTool: spec.suggestedTool } : {}),
++		pattern: spec.pattern,
++		question: TOOL_INTERCEPTOR_QUESTIONS[id].instructions,
++		message: spec.message,
++	};
++});
++
++const PATH_SCOPE_KEYS = new Set(["path", "paths", "pathPrefix", "pathPrefixes", "rules", "values", "items"]);
++
++function hasUsablePathScope(entry: Record<string, unknown>): boolean {
++	for (const key of ["path", "paths", "pathPrefix", "pathPrefixes"] as const) {
++		const raw = entry[key];
++		if (typeof raw === "string" && raw.trim().length > 0) return true;
++		if (Array.isArray(raw) && raw.some(item => typeof item === "string" && item.trim().length > 0)) return true;
++	}
++	return false;
++}
++
++function validateToolInterceptorRuleEntry(entry: unknown): void {
++	if (!isRecord(entry)) {
++		throw new Error("toolInterceptor.rules entries must be objects");
++	}
++	for (const nestedKey of ["rules", "values", "items"] as const) {
++		const nested = entry[nestedKey];
++		if (nested !== undefined) {
++			if (!Array.isArray(nested)) {
++				throw new Error(`toolInterceptor.rules scoped '${nestedKey}' must be an array`);
++			}
++			for (const child of nested) validateToolInterceptorRuleEntry(child);
++		}
++	}
++	const hasInlineRuleKeys = Object.keys(entry).some(key => !PATH_SCOPE_KEYS.has(key));
++	const hasNestedList = entry.rules !== undefined || entry.values !== undefined || entry.items !== undefined;
++	if (hasNestedList) {
++		if (!hasUsablePathScope(entry)) {
++			throw new Error(
++				"toolInterceptor.rules nested list container must specify a non-empty 'path', 'paths', 'pathPrefix', or 'pathPrefixes'",
++			);
++		}
++		if (!hasInlineRuleKeys) return;
++	}
++	if (typeof entry.message !== "string" || entry.message.trim().length === 0) {
++		throw new Error("toolInterceptor.rules entry must specify a non-empty string 'message'");
++	}
++	const hasPattern = entry.pattern !== undefined;
++	const hasQuestion = entry.question !== undefined;
++	if (!hasPattern && !hasQuestion) {
++		throw new Error("toolInterceptor.rules entry must specify 'pattern' and/or 'question'");
++	}
++	if (hasPattern) {
++		if (typeof entry.pattern !== "string" || entry.pattern.length === 0) {
++			throw new Error("toolInterceptor.rules 'pattern' must be a non-empty string");
++		}
++		const flags = entry.flags ?? "";
++		if (typeof flags !== "string") {
++			throw new Error("toolInterceptor.rules 'flags' must be a string");
++		}
++		try {
++			new RegExp(entry.pattern, flags);
++		} catch (error) {
++			throw new Error(
++				`toolInterceptor.rules invalid regex '${entry.pattern}': ${error instanceof Error ? error.message : String(error)}`,
++			);
++		}
++	}
++	if (hasQuestion && (typeof entry.question !== "string" || entry.question.trim().length === 0)) {
++		throw new Error("toolInterceptor.rules 'question' must be a non-empty string");
++	}
++	if (entry.threshold !== undefined) {
++		if (
++			typeof entry.threshold !== "number" ||
++			!Number.isFinite(entry.threshold) ||
++			entry.threshold < 0 ||
++			entry.threshold > 1
++		) {
++			throw new Error("toolInterceptor.rules 'threshold' must be a number between 0 and 1");
++		}
++	}
++	if (entry.whenPolicy !== undefined && entry.whenPolicy !== "prompt" && entry.whenPolicy !== "allow") {
++		throw new Error("toolInterceptor.rules 'whenPolicy' must be 'prompt' or 'allow'");
++	}
++	if (
++		entry.suggestedTool !== undefined &&
++		(typeof entry.suggestedTool !== "string" || entry.suggestedTool.trim().length === 0)
++	) {
++		throw new Error("toolInterceptor.rules 'suggestedTool' must be a non-empty string");
++	}
++	if (entry.tools !== undefined) {
++		const validTools =
++			(typeof entry.tools === "string" && entry.tools.trim().length > 0) ||
++			(Array.isArray(entry.tools) &&
++				entry.tools.length > 0 &&
++				entry.tools.every(tool => typeof tool === "string" && tool.trim().length > 0));
++		if (!validTools) {
++			throw new Error("toolInterceptor.rules 'tools' must be a non-empty string or array of non-empty strings");
++		}
++	}
++}
+ 
+ export const cfgToolsArtifactSpillThreshold = register({
+ 	id: "tools.artifactSpillThreshold",
+@@ -469,12 +522,22 @@ export const cfgToolInterceptorEnabled = register({
+ 	},
+ });
+ 
++function validateToolInterceptorRules(raw: unknown): void {
++	if (raw === undefined) return;
++	if (!Array.isArray(raw)) {
++		throw new Error("toolInterceptor.rules must be an array");
++	}
++	for (const entry of raw) validateToolInterceptorRuleEntry(entry);
++}
++
+ export const cfgToolInterceptorRules = register({
+ 	id: "toolInterceptor.rules",
+ 	type: "array",
+ 	default: DEFAULT_TOOL_INTERCEPTOR_RULES,
+ 	pathScoped: { valuesKey: "rules", itemType: "object" },
+ 	merge: "prepend",
++	validate: validateToolInterceptorRules,
++	validateRaw: validateToolInterceptorRules,
+ });
+ 
+ // Todo tool
+diff --git a/packages/coding-agent/src/tools/tool-interceptor.ts b/packages/coding-agent/src/tools/tool-interceptor.ts
+index 0df9f0c2e994b1043363426c8672e58e1b030edf..c00ad8d5093ef047df58eabdb8f7c149325844a3 100644
+--- a/packages/coding-agent/src/tools/tool-interceptor.ts
++++ b/packages/coding-agent/src/tools/tool-interceptor.ts
+@@ -3,17 +3,16 @@
+  * and/or batched judge questions (`toolInterceptor.rules`).
+  */
+ import type { Judge, JudgmentState, NoulQuestion } from "@oh-my-pi/pi-ai";
+-import { isRecord, logger } from "@oh-my-pi/pi-utils";
++import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
+ import { jevPrefix, JUDGED_CONTENT_MAX_TOKENS, JUDGED_RULE_THRESHOLD } from "../export/ttsr";
+ import type { ApprovalPolicy } from "./approval";
+ import type { InterceptionResult } from "./bash-interceptor";
+-import { unwrapHashlineHeaderPath } from "./hashline-header-path";
+ import { DEFAULT_TOOL_INTERCEPTOR_RULES, type ToolInterceptorRule } from "./settings";
+ 
+ export interface CheckToolInterceptionOptions {
+ 	/** Tool names available in the current session (gates `suggestedTool` when provided). */
+ 	availableTools?: readonly string[];
+-	/** Additional tool identities for the call (e.g. `policyKey` for an `xd://` device or `customWireName`). */
++	/** Additional tool identities for the call (e.g. `policyKey` or `customWireName`). */
+ 	toolAliases?: readonly string[];
+ 	/** Effective approval policy for the call (`"allow"` or `"prompt"`), used to filter `whenPolicy` rules. */
+ 	policy?: ApprovalPolicy;
+@@ -23,6 +22,10 @@ export interface CheckToolInterceptionOptions {
+ 	judge?: Judge | (() => Judge | undefined);
+ 	/** Cancellation signal forwarded to `judge.judge()`. */
+ 	signal?: AbortSignal;
++	/** Per-call judge timeout in milliseconds (defaults to 3000ms). */
++	timeoutMs?: number;
++	/** Session/settings object used to rate-limit fail-open warnings once per session. */
++	warnScope?: object;
+ }
+ 
+ function normalizeTargetPatterns(rule: ToolInterceptorRule): readonly string[] {
+@@ -41,10 +44,18 @@ function normalizeTargetPatterns(rule: ToolInterceptorRule): readonly string[] {
+ 	return ["*"];
+ }
+ 
++const compiledGlobs = new Map<string, Bun.Glob>();
++const compiledRegexes = new WeakMap<ToolInterceptorRule, { pattern: string; flags: string; regex: RegExp | null }>();
++
+ function matchesToolPattern(name: string, pattern: string): boolean {
+ 	if (pattern === "*") return true;
+ 	if (!pattern.includes("*")) return name === pattern;
+-	return new Bun.Glob(pattern).match(name);
++	let glob = compiledGlobs.get(pattern);
++	if (!glob) {
++		glob = new Bun.Glob(pattern);
++		compiledGlobs.set(pattern, glob);
++	}
++	return glob.match(name);
+ }
+ 
+ function ruleAppliesToTool(rule: ToolInterceptorRule, names: readonly string[]): boolean {
+@@ -57,33 +68,75 @@ function ruleAppliesToPolicy(rule: ToolInterceptorRule, policy: ApprovalPolicy |
+ 	return policy === rule.whenPolicy;
+ }
+ 
+-const PRIMARY_ARG_KEYS = ["code", "command", "input", "content", "path", "query"] as const;
+-const XD_HELP_CONTENT_RE = /^\s*(\?|help)?\s*$/i;
++/**
++ * Whether any rule in `rules` could apply to `toolNames` under `options`.
++ * Used by speculative execution gates so speculation is only vetoed for tools
++ * targeted by an active rule.
++ */
++export function hasApplicableToolInterceptorRules(
++	toolNames: string | readonly string[],
++	options: {
++		rules?: readonly ToolInterceptorRule[];
++		availableTools?: readonly string[];
++		policy?: ApprovalPolicy;
++	} = {},
++): boolean {
++	const rules = options.rules ?? DEFAULT_TOOL_INTERCEPTOR_RULES;
++	const names = (typeof toolNames === "string" ? [toolNames] : [...toolNames]).filter(Boolean);
++	if (names.length === 0) return false;
++	const availableTools = options.availableTools;
++	for (const rule of rules) {
++		if (!ruleAppliesToPolicy(rule, options.policy)) continue;
++		if (!ruleAppliesToTool(rule, names)) continue;
++		const suggestedTool = rule.suggestedTool?.trim() || undefined;
++		if (suggestedTool && !availableTools?.includes(suggestedTool)) continue;
++		const hasPattern = typeof rule.pattern === "string" && rule.pattern.length > 0;
++		const hasQuestion = typeof rule.question === "string" && rule.question.trim().length > 0;
++		if (hasPattern || hasQuestion) return true;
++	}
++	return false;
++}
++
++const DEFAULT_JUDGMENT_TIMEOUT_MS = 3_000;
++const warnedMissingJudgeScopes = new WeakSet<object>();
++const warnedJudgeFailureScopes = new WeakSet<object>();
++let warnedMissingJudgeFallback = false;
++let warnedJudgeFailureFallback = false;
+ 
+-function normalizeXdPath(args: unknown): string | undefined {
+-	if (!isRecord(args) || typeof args.path !== "string") return undefined;
+-	const unwrapped = unwrapHashlineHeaderPath(args.path.trim()).trim();
+-	return unwrapped.startsWith("xd://") ? unwrapped : undefined;
++function shouldWarnOnce(scopes: WeakSet<object>, scope: object | undefined, kind: "missing" | "failure"): boolean {
++	if (scope) {
++		if (scopes.has(scope)) return false;
++		scopes.add(scope);
++		return true;
++	}
++	if (kind === "missing") {
++		if (warnedMissingJudgeFallback) return false;
++		warnedMissingJudgeFallback = true;
++		return true;
++	}
++	if (warnedJudgeFailureFallback) return false;
++	warnedJudgeFailureFallback = true;
++	return true;
+ }
+ 
+-function isXdHelpQuery(args: unknown): boolean {
+-	if (!normalizeXdPath(args) || !isRecord(args)) return false;
+-	return typeof args.content === "string" && XD_HELP_CONTENT_RE.test(args.content);
++function escapeRegExp(value: string): string {
++	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+ }
+ 
+-function unwrapXdArgs(args: unknown): unknown {
+-	if (normalizeXdPath(args) && isRecord(args) && typeof args.content === "string") {
+-		try {
+-			const parsed: unknown = JSON.parse(args.content);
+-			if (isRecord(parsed)) return parsed;
+-		} catch {
+-			// Keep outer args when content is not a JSON object
+-		}
+-	}
+-	return args;
++/** Format the user/model-facing deny reason, surfacing `suggestedTool` when omitted from `message`. */
++export function formatInterceptionDenyReason(interception: InterceptionResult): string | undefined {
++	const message = interception.message?.trim();
++	const suggestedTool = interception.suggestedTool?.trim();
++	if (!message) return suggestedTool ? `Use the \`${suggestedTool}\` tool instead.` : undefined;
++	if (!suggestedTool) return message;
++	const toolToken = new RegExp(`(?:^|[^\\w-])${escapeRegExp(suggestedTool)}(?:$|[^\\w-])`);
++	if (toolToken.test(message)) return message;
++	return `${message} (Suggested tool: \`${suggestedTool}\`)`;
+ }
+ 
+-function extractCandidateStrings(args: unknown): string[] {
++const PRIMARY_ARG_KEYS = ["code", "command", "input", "content", "path", "query"] as const;
++
++function extractCandidateStrings(toolName: string, args: unknown): string[] {
+ 	const candidates: string[] = [];
+ 	const push = (value: string) => {
+ 		if (!candidates.includes(value)) candidates.push(value);
+@@ -96,11 +149,11 @@ function extractCandidateStrings(args: unknown): string[] {
+ 		return candidates;
+ 	}
+ 	if (isRecord(args)) {
+-		if (typeof args.code === "string") {
++		if (toolName === "eval" && typeof args.code === "string") {
+ 			push(args.code);
+ 			return candidates;
+ 		}
+-		if (typeof args.command === "string") {
++		if (toolName === "bash" && typeof args.command === "string") {
+ 			push(args.command);
+ 			return candidates;
+ 		}
+@@ -109,7 +162,7 @@ function extractCandidateStrings(args: unknown): string[] {
+ 			if (typeof value === "string") push(value);
+ 		}
+ 		try {
+-			const { i: _intent, title: _title, ...rest } = args;
++			const { i: _intent, ...rest } = args;
+ 			push(JSON.stringify(rest));
+ 		} catch {
+ 			// Ignore non-serializable values
+@@ -118,14 +171,26 @@ function extractCandidateStrings(args: unknown): string[] {
+ 	return candidates;
+ }
+ 
+-function matchesRulePattern(rule: ToolInterceptorRule, candidates: readonly string[]): boolean {
+-	if (!rule.pattern) return false;
+-	let regex: RegExp;
++function getCompiledRuleRegex(rule: ToolInterceptorRule): RegExp | null {
++	if (!rule.pattern) return null;
++	const flags = rule.flags ?? "";
++	const cached = compiledRegexes.get(rule);
++	if (cached && cached.pattern === rule.pattern && cached.flags === flags) {
++		return cached.regex;
++	}
++	let regex: RegExp | null;
+ 	try {
+-		regex = new RegExp(rule.pattern, rule.flags ?? "");
++		regex = new RegExp(rule.pattern, flags);
+ 	} catch {
+-		return false;
++		regex = null;
+ 	}
++	compiledRegexes.set(rule, { pattern: rule.pattern, flags, regex });
++	return regex;
++}
++
++function matchesRulePattern(rule: ToolInterceptorRule, candidates: readonly string[]): boolean {
++	const regex = getCompiledRuleRegex(rule);
++	if (!regex) return false;
+ 	for (const candidate of candidates) {
+ 		regex.lastIndex = 0;
+ 		if (regex.test(candidate)) return true;
+@@ -133,23 +198,12 @@ function matchesRulePattern(rule: ToolInterceptorRule, candidates: readonly stri
+ 	return false;
+ }
+ 
+-function resolveEffectiveToolName(toolName: string, args: unknown, aliases?: readonly string[]): string {
+-	const xdPath = normalizeXdPath(args);
+-	if (xdPath) {
+-		if (aliases && aliases.length > 0 && aliases[0]) return aliases[0];
+-		const xdTarget = xdPath.slice("xd://".length).split(/[/?#]/, 1)[0]?.trim();
+-		if (xdTarget) return xdTarget;
+-	}
+-	return toolName;
+-}
+-
+ function buildToolJudgmentState(toolName: string, args: unknown): JudgmentState {
+ 	if (isRecord(args)) {
+ 		if (toolName === "eval" && typeof args.code === "string") {
+ 			return {
+ 				tool: toolName,
+ 				...(typeof args.language === "string" ? { language: args.language } : {}),
+-				...(typeof args.title === "string" ? { title: args.title } : {}),
+ 				code: jevPrefix(args.code, JUDGED_CONTENT_MAX_TOKENS),
+ 			};
+ 		}
+@@ -183,19 +237,18 @@ export async function checkToolInterception(
+ 	args: unknown,
+ 	options: CheckToolInterceptionOptions = {},
+ ): Promise<InterceptionResult> {
+-	if (isXdHelpQuery(args)) return { block: false };
+ 	const rules = options.rules ?? DEFAULT_TOOL_INTERCEPTOR_RULES;
+ 	const names = [toolName, ...(options.toolAliases ?? [])].filter(Boolean);
+ 	const availableTools = options.availableTools;
+-	const effectiveArgs = unwrapXdArgs(args);
+ 	let candidates: string[] | undefined;
+ 	const judgedCandidates: Array<{ rule: ToolInterceptorRule; question: string; suggestedTool?: string }> = [];
++	let fallbackPatternBlock: InterceptionResult | undefined;
+ 
+ 	for (const rule of rules) {
+ 		if (!ruleAppliesToPolicy(rule, options.policy)) continue;
+ 		if (!ruleAppliesToTool(rule, names)) continue;
+ 		const suggestedTool = rule.suggestedTool?.trim() || undefined;
+-		if (suggestedTool && availableTools && !availableTools.includes(suggestedTool)) continue;
++		if (suggestedTool && !availableTools?.includes(suggestedTool)) continue;
+ 
+ 		const hasPattern = typeof rule.pattern === "string" && rule.pattern.length > 0;
+ 		const question = typeof rule.question === "string" ? rule.question.trim() : "";
+@@ -204,14 +257,19 @@ export async function checkToolInterception(
+ 		if (!hasPattern && !hasQuestion) continue;
+ 
+ 		if (hasPattern) {
+-			candidates ??= extractCandidateStrings(effectiveArgs);
++			candidates ??= extractCandidateStrings(toolName, args);
+ 			if (!matchesRulePattern(rule, candidates)) continue;
+ 			if (!hasQuestion) {
+-				return {
++				const patternBlock: InterceptionResult = {
+ 					block: true,
+ 					message: rule.message,
+ 					suggestedTool,
+ 				};
++				if (judgedCandidates.length === 0) return patternBlock;
++				// Earlier `question` rules exist: run the batch for them first so rule order is preserved,
++				// falling back to this pattern-only match if none of the earlier questions block.
++				fallbackPatternBlock = patternBlock;
++				break;
+ 			}
+ 		}
+ 
+@@ -220,24 +278,33 @@ export async function checkToolInterception(
+ 		}
+ 	}
+ 
+-	if (judgedCandidates.length === 0) return { block: false };
+-
+-	const judge = typeof options.judge === "function" ? options.judge() : options.judge;
+-	if (!judge) return { block: false };
++	if (judgedCandidates.length === 0) return fallbackPatternBlock ?? { block: false };
+ 
+ 	const questions: Record<string, NoulQuestion> = {};
+ 	for (const [index, candidate] of judgedCandidates.entries()) {
+ 		questions[`q${index}`] = { type: "noul", instructions: candidate.question };
+ 	}
+ 
++	const timeoutMs =
++		typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
++			? options.timeoutMs
++			: DEFAULT_JUDGMENT_TIMEOUT_MS;
++	const timeoutSignal = AbortSignal.timeout(timeoutMs);
++	const judgeSignal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
++
+ 	try {
+-		const state = buildToolJudgmentState(
+-			resolveEffectiveToolName(toolName, args, options.toolAliases),
+-			effectiveArgs,
+-		);
+-		const { answers } = await judge.judge(
+-			{ state, questions },
+-			options.signal ? { signal: options.signal } : undefined,
++		const judge = typeof options.judge === "function" ? options.judge() : options.judge;
++		if (!judge) {
++			if (shouldWarnOnce(warnedMissingJudgeScopes, options.warnScope, "missing")) {
++				logger.warn("toolInterceptor: judge role unavailable; question-backed rules are failing open", {
++					tool: toolName,
++				});
++			}
++			return fallbackPatternBlock ?? { block: false };
++		}
++		const state = buildToolJudgmentState(toolName, args);
++		const { answers } = await untilAborted(judgeSignal, () =>
++			judge.judge({ state, questions }, { signal: judgeSignal }),
+ 		);
+ 		for (const [index, candidate] of judgedCandidates.entries()) {
+ 			const threshold = candidate.rule.threshold ?? JUDGED_RULE_THRESHOLD;
+@@ -252,8 +319,15 @@ export async function checkToolInterception(
+ 		}
+ 	} catch (error) {
+ 		if (options.signal?.aborted) throw error;
+-		logger.debug("toolInterceptor judge failed", { tool: toolName, error: String(error) });
++		if (shouldWarnOnce(warnedJudgeFailureScopes, options.warnScope, "failure")) {
++			logger.warn("toolInterceptor: judge evaluation failed; question-backed rules are failing open", {
++				tool: toolName,
++				error: String(error),
++			});
++		} else {
++			logger.debug("toolInterceptor judge failed", { tool: toolName, error: String(error) });
++		}
+ 	}
+ 
+-	return { block: false };
++	return fallbackPatternBlock ?? { block: false };
+ }

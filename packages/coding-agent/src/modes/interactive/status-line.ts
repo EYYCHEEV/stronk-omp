@@ -19,6 +19,7 @@
  * snapshot reads; {@link SessionStatusLine.refresh} does the same for changes
  * that emit no event (a model switch through the API, a settings edit).
  */
+import type { ExtensionStatusSegmentDefinition } from "../../extensibility/extensions/types";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { UsageReport } from "@oh-my-pi/pi-ai";
@@ -128,6 +129,7 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #clock = signal(Date.now());
 	readonly #saved: Signal<StatusLineSettings>;
 	readonly #preview = signal<Partial<StatusLineSettings> | undefined>(undefined);
+	readonly #extensionSegments = new Map<string, ExtensionStatusSegmentDefinition>();
 	readonly #hooks = signal<ReadonlyMap<string, string>>(new Map());
 	readonly #awaiting = signal(false);
 	readonly #collab = signal<CollabStatus | null>(null);
@@ -407,6 +409,14 @@ export class SessionStatusLine implements StatusLineModel {
 		}
 		meter.file = file;
 		return meter;
+	}
+
+	registerExtensionSegment(key: string, definition: ExtensionStatusSegmentDefinition): () => void {
+		this.#extensionSegments.set(key, definition);
+		this.refresh();
+		return () => {
+			if (this.#extensionSegments.get(key) === definition) { this.#extensionSegments.delete(key); this.refresh(); }
+		};
 	}
 
 	setHookStatus(key: string, text: string | undefined): void {
@@ -730,6 +740,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...(this.#awaiting() ? { awaitingAnswer: true } : {}),
 			...(this.#focusedAgentId === undefined ? { treePosition: this.#treePosition() } : {}),
 			...(this.#quota() ? { quota: this.#quota() } : {}),
+			...(this.#extensionSegments.size ? { extensionSegments: [...this.#extensionSegments.values()] } : {}),
 			hooks: [...this.#hooks()].sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text),
 		};
 	}

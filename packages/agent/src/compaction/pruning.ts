@@ -82,6 +82,7 @@ export const DEFAULT_PRUNE_CONFIG: PruneConfig = {
 };
 
 export interface PruneResult {
+	readonly changedEntryIds: readonly string[];
 	prunedCount: number;
 	tokensSaved: number;
 	/**
@@ -92,7 +93,7 @@ export interface PruneResult {
 	undo(): void;
 }
 
-const NOTHING_PRUNED: PruneResult = { prunedCount: 0, tokensSaved: 0, undo: () => {} };
+const NOTHING_PRUNED: PruneResult = { changedEntryIds: [], prunedCount: 0, tokensSaved: 0, undo: () => {} };
 
 /** Blank `message` to `notice`, returning the step that restores it. */
 function blankToolResult(message: ToolResultMessage, notice: string, prunedAt: number): () => void {
@@ -531,7 +532,12 @@ export function pruneSupersededToolResults(
 
 	const prunedAt = Date.now();
 	const steps = toPrune.map(candidate => blankToolResult(candidate.message, candidate.notice, prunedAt));
-	return { prunedCount: toPrune.length, tokensSaved, undo: undoAll(steps) };
+	return {
+		changedEntryIds: toPrune.map(c => entries[c.index].id),
+		prunedCount: toPrune.length,
+		tokensSaved,
+		undo: undoAll(steps),
+	};
 }
 
 export function pruneToolOutputs(
@@ -662,7 +668,12 @@ export function pruneToolOutputs(
 		return blankToolResult(candidate.entry.message as ToolResultMessage, notice, prunedAt);
 	});
 
-	return { prunedCount: candidates.length, tokensSaved, undo: undoAll(steps) };
+	return {
+		changedEntryIds: candidates.map(c => c.entry.id),
+		prunedCount: candidates.length,
+		tokensSaved,
+		undo: undoAll(steps),
+	};
 }
 
 /**

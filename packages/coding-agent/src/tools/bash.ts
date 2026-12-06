@@ -125,7 +125,7 @@ import {
 } from "../exec/settings";
 import { cfgDisplayShellVisualization } from "../modes/settings";
 import { cfgWorktreeClone, ovnfsCommand } from "../task/settings";
-import { sessionShellSpeech } from "../tts/shell-speech";
+import { sessionShellSpeech } from "../tts/shell-binding";
 import { nativeShapingOff, shapeToolText, shapingExperiment } from "../spotlight";
 import { SPOTLIGHT_FULL_OUTPUT_MAX_BYTES } from "../spotlight/types";
 import type { SpotlightDetails } from "./details/spotlight";
@@ -905,6 +905,7 @@ const SIGNAL_NUMBERS: ReadonlyMap<string, number> = new Map(Object.entries(os.co
  */
 export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	readonly name = "bash";
+	readonly compactDescription = "Shell; cwd resets. Respect exit status, deadlines and approvals.";
 	/** Bash reads `skill://` paths through its shell filesystem, including as a working directory. */
 	readonly readsSkillUris = true;
 	/**

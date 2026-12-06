@@ -1,0 +1,143 @@
+diff --git a/packages/coding-agent/src/prompts/system/browser-user-session.md b/packages/coding-agent/src/prompts/system/browser-user-session.md
+index 9886ccabac054b3bb72c0f4794791e6d0046941d..dfd94c8d219a2aef008d5e707da8e61f9472e270 100644
+--- a/packages/coding-agent/src/prompts/system/browser-user-session.md
++++ b/packages/coding-agent/src/prompts/system/browser-user-session.md
+@@ -1,5 +1,6 @@
+ # Browser user sessions
+ 
++{% if detailed %}
+ - Relay and CDP actions operate on real user sessions.
+ - `target` borrows the user's own tab or Tern block: NEVER navigate it (`url`, `goto`) without authorization.
+ - A prompt opening with `<chrome-tab target="…" url="…" title="…"/>` tags comes from omp's Chrome panel: each tag is a tab the user attached, and the line after it authorizes acting in it.
+@@ -8,5 +9,8 @@
+ - Report a step as done only when the page did it. NEVER alter the page with scripts to make a step look done
+   (inserting controls, writing app state, revealing hidden elements); when a step cannot be done through the page, say so.
+   When the user asks you to change the page with a script, do it.
++{% else %}
++Relay/CDP acts in a real user session. Use the attached tab for the request; never navigate a borrowed target without authorization. Report only what the page did. Never script a fake success. Full guide: `help://eval/browser` (inline without read).
++{% if x11 %}On Linux under X11 a press can steal keyboard focus. Consult the guide before a focus-sensitive action.{% endif %}
++{% endif %}
+ {% slot relay %}
+-{% slot x11 %}
+diff --git a/packages/coding-agent/src/tools/browser/prelude-definition.ts b/packages/coding-agent/src/tools/browser/prelude-definition.ts
+index 524734764bed48cb49598861633dc5d44b4d3623..6536bf133698a0ce3e4d639fc0e486f2bf18abf2 100644
+--- a/packages/coding-agent/src/tools/browser/prelude-definition.ts
++++ b/packages/coding-agent/src/tools/browser/prelude-definition.ts
+@@ -58,34 +58,43 @@ export function createBrowserPreludeDefinition(
+ 		relay?: BrowserRelayGuidance;
+ 	},
+ ): HostEvalPreludeDefinition {
++	function sessionNotice(detailed: boolean): string {
++		const mode = host.relay;
++		const fallback = mode?.mode === "default" ? mode.fallback : undefined;
++		const guidance = prompt.doc(userSessionGuidance, {
++			detailed,
++			x11: !detailed && Boolean(browserX11Guidance(session.settings)),
++		});
++		if (mode) {
++			guidance.block("relay").append(
++				prompt.fragment(relayGuidance, {
++					only: mode.mode === "only",
++					// The block reaches the model provider: never echo userinfo or token params.
++					cdpUrl: fallback?.kind === "connected" ? redactUrlForLog(fallback.cdpUrl) : undefined,
++					tern: fallback?.kind === "tern",
++					cmux: fallback?.kind === "cmux",
++				}),
++				{ level: 1 },
++			);
++		}
++		return guidance.render().trim();
++	}
++
+ 	return {
+ 		name: "browser",
+ 		// Read per use: the definition is built once per session, while the browser settings it follows can change.
+ 		get documentation() {
+-			return browserDocumentation(session.settings, { act: isActEnabled(session) });
++			return `${sessionNotice(true)}\n\n${browserDocumentation(session.settings, { act: isActEnabled(session) })}`;
+ 		},
+ 		get firstCallDocumentation() {
+-			return prompt.render(browserCoreDescription, { act: isActEnabled(session) });
++			return [
++				sessionNotice(true),
++				browserX11Guidance(session.settings),
++				prompt.render(browserCoreDescription, { act: isActEnabled(session) }),
++			].filter(Boolean).join("\n\n");
+ 		},
+ 		get guidance() {
+-			const mode = host.relay;
+-			const fallback = mode?.mode === "default" ? mode.fallback : undefined;
+-			const guidance = prompt.doc(userSessionGuidance, {});
+-			if (mode) {
+-				guidance.block("relay").append(
+-					prompt.fragment(relayGuidance, {
+-						only: mode.mode === "only",
+-						// The block reaches the model provider: never echo userinfo or token params.
+-						cdpUrl: fallback?.kind === "connected" ? redactUrlForLog(fallback.cdpUrl) : undefined,
+-						tern: fallback?.kind === "tern",
+-						cmux: fallback?.kind === "cmux",
+-					}),
+-					{ level: 1 },
+-				);
+-			}
+-			const x11 = browserX11Guidance(session.settings);
+-			if (x11) guidance.block("x11").append(x11);
+-			return guidance.render().trim();
++			return cfgBrowserEnabled.get(session.settings) ? sessionNotice(false) : undefined;
+ 		},
+ 		javascript,
+ 		python: browserPython,
+diff --git a/packages/coding-agent/src/tools/browser/settings.ts b/packages/coding-agent/src/tools/browser/settings.ts
+index aef1911d6193a35557fdde5e113ed1a05d8ed5c7..17b01e428defefe362630972ad6efaba4e23f801 100644
+--- a/packages/coding-agent/src/tools/browser/settings.ts
++++ b/packages/coding-agent/src/tools/browser/settings.ts
+@@ -7,7 +7,7 @@ import { register } from "../../config/registry";
+ export const cfgBrowserEnabled = register({
+ 	id: "browser.enabled",
+ 	type: "boolean",
+-	default: true,
++	default: false,
+ 	ui: {
+ 		tab: "tools",
+ 		group: "Available Tools",
+diff --git a/packages/coding-agent/test/sdk-computer-prelude-toggle.test.ts b/packages/coding-agent/test/sdk-computer-prelude-toggle.test.ts
+index 5a0edf07421dd7d76c51f3652a72492672b0e147..729ff3a8555940177a296582a9af27fe83c57979 100644
+--- a/packages/coding-agent/test/sdk-computer-prelude-toggle.test.ts
++++ b/packages/coding-agent/test/sdk-computer-prelude-toggle.test.ts
+@@ -37,8 +37,8 @@ describe("AgentSession eval preludes", () => {
+ 		return { session, mock };
+ 	}
+ 
+-	it("updates enabled preludes without registering browser or computer tools", async () => {
+-		const settings = Settings.isolated({ "browser.enabled": false, ...QUIET });
++	it("starts browser off and independently updates preludes without standalone tools", async () => {
++		const settings = Settings.isolated(QUIET);
+ 		const { session } = await start(settings);
+ 		for (const tool of ["computer", "browser"]) {
+ 			expect(session.getAllToolNames()).not.toContain(tool);
+diff --git a/packages/coding-agent/test/tools/browser-prelude-documentation.test.ts b/packages/coding-agent/test/tools/browser-prelude-documentation.test.ts
+index 4feaaeb5e9da3813ef031106276e1f9b23f72d16..11f7a686f1cf3305717b5d29e8f793610fb2519b 100644
+--- a/packages/coding-agent/test/tools/browser-prelude-documentation.test.ts
++++ b/packages/coding-agent/test/tools/browser-prelude-documentation.test.ts
+@@ -37,7 +37,7 @@ describe("browser documentation", () => {
+ 
+ 	// Off Linux the note depends on the settings alone, so a settings change shows in the next read.
+ 	it.skipIf(process.platform === "linux")("follows a browser.cdpUrl change after the prelude was built", () => {
+-		const settings = Settings.isolated();
++		const settings = Settings.isolated({ "browser.enabled": true });
+ 		const definition = preludeDefinition(settings);
+ 		expect(definition.documentation).not.toContain(X11_NOTE);
+ 		expect(definition.guidance ?? "").not.toContain(X11_NOTE);
+diff --git a/packages/coding-agent/test/tools/browser-relay-kind.test.ts b/packages/coding-agent/test/tools/browser-relay-kind.test.ts
+index 75fce969b4e0a4eaeafe3f5891df6b1bf722fd0a..d33758f4deccd430460e06a7fcbcd7a14f9eecdf 100644
+--- a/packages/coding-agent/test/tools/browser-relay-kind.test.ts
++++ b/packages/coding-agent/test/tools/browser-relay-kind.test.ts
+@@ -25,7 +25,7 @@ describe("resolveRelayKind", () => {
+ });
+ 
+ function sessionWith(settings: Record<string, unknown> = {}, taskDepth?: number) {
+-	return toolSession(process.cwd(), { settings: Settings.isolated(settings), taskDepth });
++	return toolSession(process.cwd(), { settings: Settings.isolated({ "browser.enabled": true, ...settings }), taskDepth });
+ }
+ 
+ describe("Windows relay acquisition", () => {

@@ -556,6 +556,7 @@ export interface GrepToolOptions {
 
 export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails> {
 	readonly name = "grep";
+	readonly compactDescription = "Regex file search.";
 	readonly approval = searchPathTier;
 	/**
 	 * `always-ask-cached` keys: every file and folder this grep searches, so a

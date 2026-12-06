@@ -1,0 +1,29 @@
+enabledModels:
+- openai-codex/gpt-6.2-sol
+- openai-codex/gpt-6-luna
+modelRoles:
+  default: openai-codex/gpt-6.2-sol:xhigh
+  smol: openai-codex/gpt-6.2-sol:medium
+  slow: openai-codex/gpt-6.2-sol:xhigh
+  vision: openai-codex/gpt-6.2-sol:high
+  plan: openai-codex/gpt-6.2-sol:xhigh
+  planner: openai-codex/gpt-6.2-sol:xhigh
+  designer: openai-codex/gpt-6.2-sol:xhigh
+  commit: openai-codex/gpt-6.2-sol:high
+  tiny: openai-codex/gpt-6-luna:medium
+  task: openai-codex/gpt-6.2-sol:xhigh
+  advisor: openai-codex/gpt-6.2-sol:xhigh
+  memory: openai-codex/gpt-6.2-sol:xhigh
+  widget: openai-codex/gpt-6.2-sol:xhigh
+  judge: openai-codex/gpt-6.2-sol:xhigh
+task:
+  agentModelOverrides:
+    planner: '@planner'
+    reviewer: openai-codex/gpt-6.2-sol:xhigh
+    security-reviewer: openai-codex/gpt-6.2-sol:xhigh
+    scout: openai-codex/gpt-6.2-sol:high
+    verifier: openai-codex/gpt-6.2-sol:xhigh
+retry:
+  modelFallback: false
+advisor:
+  enabled: false

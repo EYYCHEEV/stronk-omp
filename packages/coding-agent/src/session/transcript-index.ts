@@ -30,6 +30,7 @@ import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import { matchingExcerpt, type WordQuery } from "./search-query";
 import { listSessionFiles } from "./session-listing";
 import type { TimeWindow } from "./time-window";
+import { projectJournalFile } from "./journal-replay";
 
 const TRANSCRIPT_INDEX_DDL = `
 PRAGMA journal_mode=WAL;
@@ -299,6 +300,37 @@ RETURNING id`);
 				.slice(offset, Math.min(size, offset + span))
 				.bytes();
 			const end = bytes.lastIndexOf(NEWLINE) + 1;
+			// Ordinary appended entries still index incrementally. A control frame
+			// can change an already indexed text, so replace this file's derived rows.
+			const complete = Buffer.from(bytes.buffer, bytes.byteOffset, end);
+			if (complete.includes('"stronk_tx"') || complete.includes('"stronk_begin"')) {
+				const projected = await projectJournalFile(file);
+				if (projected) {
+					const header = projected.entries[0];
+					if (header.type !== "session") return 0;
+					return this.#db.transaction(() => {
+						const row = this.#upsertFile.get(file, header.id, header.cwd, projected.sourceSize, 0) as {
+							id: number;
+						};
+						this.#clearFile.run(row.id);
+						let messages = 0,
+							inserted = 0;
+						for (const entry of projected.entries) {
+							if (entry.type !== "message") continue;
+							messages++;
+							const message = entry.message;
+							if (message.role !== "user" && message.role !== "assistant") continue;
+							const text = textContent(message.content, "\n").trim();
+							if (text) {
+								this.#insertMessage.run(row.id, message.role, Date.parse(entry.timestamp) || 0, text);
+								inserted++;
+							}
+						}
+						this.#advanceFile.run(projected.sourceSize, messages, row.id);
+						return inserted;
+					})();
+				}
+			}
 			if (end === 0) {
 				// An unterminated last line waits for its newline; a longer line widens the step.
 				if (offset + bytes.length >= size) break;

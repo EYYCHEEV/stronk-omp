@@ -1,0 +1,806 @@
+import { lstat, open, readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+
+export interface LaneInput {
+	briefPath?: string;
+	hqDir?: string;
+	workerRulesPath?: string;
+	rulingsPath?: string;
+	optionalPaths?: string[];
+	ompConfigPath?: string;
+	skillDirs?: string[];
+	ignoredSkills?: string[];
+	env?: Record<string, string | undefined>;
+}
+
+export interface LanePart {
+	name: string;
+	path?: string;
+	status: "loaded" | "absent";
+	bytes: number;
+	tokens: number;
+}
+
+export type LaneLoad =
+	| { ok: true; text: string; tokens: number; budget: 7500; overBudget: boolean; parts: LanePart[] }
+	| { ok: false; reason: string };
+
+interface StandingRuling {
+	id: string;
+	name: string;
+	line: string;
+}
+
+interface SkillEntry {
+	name: string;
+	description: string;
+}
+
+interface ParsedOmpSkillsConfig {
+	customDirectories: string[];
+	ignoredSkills: Set<string>;
+}
+
+type ReadRequiredResult = { ok: true; text: string } | { ok: false; reason: string };
+type ReadOptionalResult =
+	| { ok: true; status: "absent" }
+	| { ok: true; status: "loaded"; text: string }
+	| { ok: false; reason: string };
+type SelectorResult = { ok: true; ids: string[] } | { ok: false; reason: string };
+
+const FRONT_MATTER_MAX_BYTES = 8192;
+const STARTUP_TOKEN_BUDGET = 7500 as const;
+const CONTEXT_MESSAGE_TYPE = "omp-lane-loader";
+const REFUSAL_MESSAGE_TYPE = "omp-lane-loader-refusal";
+const RUNTIME_REQUIREMENT_ID = "omp.lane-loader";
+const RUNTIME_REQUIREMENT_VERSION = 1;
+
+function estimateTokens(text: string): number {
+	const bytes = Buffer.byteLength(text, "utf8");
+	return Math.floor((bytes + 2) / 3);
+}
+
+function hasErrno(error: unknown, code: string): boolean {
+	return typeof error === "object" && error !== null && "code" in error && error.code === code;
+}
+
+function expandHome(pathValue: string, home: string): string {
+	if (pathValue === "~") return home;
+	if (pathValue.startsWith("~/")) return join(home, pathValue.slice(2));
+	return pathValue;
+}
+
+function resolveHqDir(input: LaneInput, briefPath: string, env: Record<string, string | undefined>): string | undefined {
+	if (input.hqDir && input.hqDir.trim().length > 0) return input.hqDir.trim();
+	if (env.OMP_LANE_HQ && env.OMP_LANE_HQ.trim().length > 0) return env.OMP_LANE_HQ.trim();
+	const laneDir = dirname(briefPath);
+	if (basename(dirname(laneDir)) === "tabs") return join(laneDir, "..", "..", "hq");
+	return undefined;
+}
+
+function isInsideDir(parentRealDir: string, candidatePath: string): boolean {
+	const rel = relative(parentRealDir, candidatePath);
+	return rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel);
+}
+
+async function validateBriefInsideLane(briefPath: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+	if (briefPath.split(/[\\/]/).includes("..")) {
+		return { ok: false, reason: `lane brief points outside the lane: ${briefPath}` };
+	}
+	const laneDir = dirname(briefPath);
+	let entry;
+	try {
+		entry = await lstat(briefPath);
+	} catch (error) {
+		if (hasErrno(error, "ENOENT")) return { ok: false, reason: `lane brief is missing: ${briefPath}` };
+		return { ok: false, reason: `lane brief is unreadable: ${briefPath}` };
+	}
+	let laneRealDir: string;
+	try {
+		laneRealDir = await realpath(laneDir);
+	} catch (error) {
+		if (hasErrno(error, "ENOENT")) return { ok: false, reason: `lane brief is missing: ${briefPath}` };
+		return { ok: false, reason: `lane brief is unreadable: ${briefPath}` };
+	}
+	try {
+		const briefRealPath = await realpath(briefPath);
+		if (!isInsideDir(laneRealDir, briefRealPath)) {
+			return { ok: false, reason: `lane brief points outside the lane: ${briefPath}` };
+		}
+		return { ok: true };
+	} catch (error) {
+		if (entry.isSymbolicLink()) {
+			try {
+				const linkTarget = await readlink(briefPath);
+				const resolvedTarget = resolve(laneRealDir, linkTarget);
+				if (!isInsideDir(laneRealDir, resolvedTarget)) {
+					return { ok: false, reason: `lane brief points outside the lane: ${briefPath}` };
+				}
+			} catch {
+				return { ok: false, reason: `lane brief is unreadable: ${briefPath}` };
+			}
+		}
+		if (hasErrno(error, "ENOENT")) return { ok: false, reason: `lane brief is missing: ${briefPath}` };
+		return { ok: false, reason: `lane brief is unreadable: ${briefPath}` };
+	}
+}
+
+async function readRequiredText(filePath: string, label: string): Promise<ReadRequiredResult> {
+	try {
+		const info = await stat(filePath);
+		if (!info.isFile()) return { ok: false, reason: `${label} is not a regular file: ${filePath}` };
+		const text = await readFile(filePath, "utf8");
+		return { ok: true, text };
+	} catch (error) {
+		if (hasErrno(error, "ENOENT")) return { ok: false, reason: `${label} is missing: ${filePath}` };
+		return { ok: false, reason: `${label} is unreadable: ${filePath}` };
+	}
+}
+
+async function readOptionalText(filePath: string, label: string): Promise<ReadOptionalResult> {
+	try {
+		const info = await stat(filePath);
+		if (!info.isFile()) return { ok: false, reason: `${label} is not a regular file: ${filePath}` };
+		const text = await readFile(filePath, "utf8");
+		return { ok: true, status: "loaded", text };
+	} catch (error) {
+		if (hasErrno(error, "ENOENT")) return { ok: true, status: "absent" };
+		return { ok: false, reason: `${label} is unreadable: ${filePath}` };
+	}
+}
+
+function parseRulingsSelector(briefText: string): SelectorResult {
+	const lines = briefText.split(/\r?\n/);
+	let fenceChar = "";
+	let fenceLen = 0;
+	let sawNone = false;
+	const ids: string[] = [];
+	const seen = new Set<string>();
+
+	for (const line of lines) {
+		const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+		if (fenceMatch) {
+			const marker = fenceMatch[1];
+			const rest = fenceMatch[2];
+			if (!fenceChar) {
+				if (marker.startsWith("~") || !rest.includes("`")) {
+					fenceChar = marker[0];
+					fenceLen = marker.length;
+					continue;
+				}
+			} else if (marker[0] === fenceChar && marker.length >= fenceLen && rest.trim().length === 0) {
+				fenceChar = "";
+				fenceLen = 0;
+				continue;
+			}
+		}
+		if (fenceChar) continue;
+
+		const match = /^Rulings:[ \t]*(.*)$/.exec(line);
+		if (!match) continue;
+		const raw = match[1].trim();
+		if (raw.length === 0) return { ok: false, reason: "brief has an empty Rulings selector" };
+
+		const items = raw.split(",").map(item => item.trim());
+		if (items.some(item => item.length === 0)) {
+			return { ok: false, reason: "brief has a malformed Rulings selector" };
+		}
+		if (items.length === 1 && items[0].toLowerCase() === "none") {
+			sawNone = true;
+			continue;
+		}
+		if (items.some(item => item.toLowerCase() === "none")) {
+			return { ok: false, reason: "brief mixes none with ruling ids in Rulings selector" };
+		}
+		for (const item of items) {
+			if (!seen.has(item)) {
+				seen.add(item);
+				ids.push(item);
+			}
+		}
+	}
+
+	if (sawNone && ids.length > 0) {
+		return { ok: false, reason: "brief mixes none with ruling ids in Rulings selector" };
+	}
+	return { ok: true, ids };
+}
+
+function parseStandingRulingsJson(
+	raw: string,
+	rulingsPath: string,
+): { ok: true; map: Map<string, StandingRuling> } | { ok: false; reason: string } {
+	let doc: unknown;
+	try {
+		doc = JSON.parse(raw);
+	} catch {
+		return { ok: false, reason: `standing rulings file is invalid JSON: ${rulingsPath}` };
+	}
+	if (typeof doc !== "object" || doc === null || !("rulings" in doc) || !Array.isArray(doc.rulings)) {
+		return { ok: false, reason: `standing rulings file is missing a rulings list: ${rulingsPath}` };
+	}
+	const map = new Map<string, StandingRuling>();
+	for (const item of doc.rulings) {
+		if (typeof item !== "object" || item === null) {
+			return { ok: false, reason: `standing rulings file contains a malformed entry: ${rulingsPath}` };
+		}
+		const id = Reflect.get(item, "id");
+		const name = Reflect.get(item, "name");
+		const line = Reflect.get(item, "line");
+		if (typeof id !== "string" || typeof name !== "string" || typeof line !== "string" || id.length === 0) {
+			return { ok: false, reason: `standing rulings file entry is missing id, name, or line: ${rulingsPath}` };
+		}
+		map.set(id, { id, name, line });
+	}
+	return { ok: true, map };
+}
+
+function unquoteYamlScalar(raw: string): string {
+	const trimmed = raw.trim();
+	if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+		try {
+			const parsed: unknown = JSON.parse(trimmed);
+			if (typeof parsed === "string") return parsed;
+		} catch {
+			return trimmed.slice(1, -1);
+		}
+	}
+	if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+		return trimmed.slice(1, -1).replace(/''/g, "'");
+	}
+	return trimmed;
+}
+
+function parseInlineYamlList(raw: string): string[] | undefined {
+	const trimmed = raw.trim();
+	if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return undefined;
+	const inner = trimmed.slice(1, -1).trim();
+	if (inner.length === 0) return [];
+	return inner
+		.split(",")
+		.map(part => unquoteYamlScalar(part))
+		.filter(part => part.length > 0);
+}
+
+function parseOmpConfigText(raw: string, home: string): ParsedOmpSkillsConfig {
+	const customDirectories: string[] = [];
+	const ignoredSkills = new Set<string>();
+	const lines = raw.split(/\r?\n/);
+
+	let topKey = "";
+	let subKey = "";
+
+	for (const line of lines) {
+		if (line.trim().length === 0 || /^\s*#/.test(line)) continue;
+		const indent = line.length - line.trimStart().length;
+		const content = line.trim();
+
+		if (indent === 0) {
+			const keyMatch = /^([A-Za-z0-9_-]+):(.*)$/.exec(content);
+			if (keyMatch) {
+				topKey = keyMatch[1];
+				subKey = "";
+				if (topKey === "disabledExtensions") {
+					const inline = parseInlineYamlList(keyMatch[2]);
+					if (inline) {
+						for (const entry of inline) {
+							if (entry.startsWith("skill:")) ignoredSkills.add(entry.slice("skill:".length));
+						}
+					}
+				}
+			} else {
+				topKey = "";
+				subKey = "";
+			}
+			continue;
+		}
+
+		if (topKey === "disabledExtensions" && content.startsWith("- ")) {
+			const entry = unquoteYamlScalar(content.slice(2));
+			if (entry.startsWith("skill:")) ignoredSkills.add(entry.slice("skill:".length));
+			continue;
+		}
+
+		if (topKey !== "skills") continue;
+
+		if (indent >= 2 && content.startsWith("- ")) {
+			const item = unquoteYamlScalar(content.slice(2));
+			if (item.length === 0) continue;
+			if (subKey === "customDirectories") customDirectories.push(expandHome(item, home));
+			else if (subKey === "ignoredSkills") ignoredSkills.add(item);
+			continue;
+		}
+
+		if (indent === 2) {
+			const subMatch = /^([A-Za-z0-9_-]+):(.*)$/.exec(content);
+			if (subMatch) {
+				subKey = subMatch[1];
+				const inline = parseInlineYamlList(subMatch[2]);
+				if (inline) {
+					if (subKey === "customDirectories") {
+						for (const dir of inline) customDirectories.push(expandHome(dir, home));
+					} else if (subKey === "ignoredSkills") {
+						for (const name of inline) ignoredSkills.add(name);
+					}
+				}
+			}
+		}
+	}
+
+	return { customDirectories, ignoredSkills };
+}
+
+async function loadOmpSkillsConfig(
+	ompConfigPath: string,
+	home: string,
+): Promise<{ ok: true; config: ParsedOmpSkillsConfig } | { ok: false; reason: string }> {
+	const result = await readOptionalText(ompConfigPath, "omp config");
+	if (!result.ok) return result;
+	if (result.status === "absent") {
+		return { ok: true, config: { customDirectories: [], ignoredSkills: new Set() } };
+	}
+	return { ok: true, config: parseOmpConfigText(result.text, home) };
+}
+
+async function readSkillFrontMatter(skillMdPath: string, fallbackName: string): Promise<SkillEntry | undefined> {
+	let handle;
+	try {
+		const info = await stat(skillMdPath);
+		if (!info.isFile()) return undefined;
+		handle = await open(skillMdPath, "r");
+		const buffer = Buffer.allocUnsafe(FRONT_MATTER_MAX_BYTES);
+		const { bytesRead } = await handle.read(buffer, 0, FRONT_MATTER_MAX_BYTES, 0);
+		const chunk = buffer.subarray(0, bytesRead).toString("utf8").replace(/^\uFEFF/, "");
+		const lines = chunk.split(/\r?\n/);
+		if (lines.length < 3 || lines[0].trim() !== "---") return undefined;
+
+		const fmLines: string[] = [];
+		let closed = false;
+		for (let i = 1; i < lines.length; i += 1) {
+			const trimmed = lines[i].trim();
+			if (trimmed === "---" || trimmed === "...") {
+				closed = true;
+				break;
+			}
+			fmLines.push(lines[i]);
+		}
+		if (!closed) return undefined;
+
+		let name = "";
+		let description = "";
+		let index = 0;
+
+		while (index < fmLines.length) {
+			const line = fmLines[index];
+			const keyMatch = /^(name|description):[ \t]*(.*)$/.exec(line);
+			if (!keyMatch) {
+				index += 1;
+				continue;
+			}
+			const key = keyMatch[1];
+			const rawValue = keyMatch[2].trim();
+			if (/^[>|][+-]?$/.test(rawValue)) {
+				const blockParts: string[] = [];
+				index += 1;
+				while (index < fmLines.length) {
+					const nextLine = fmLines[index];
+					if (nextLine.trim().length > 0 && nextLine.length === nextLine.trimStart().length) break;
+					if (nextLine.trim().length > 0) blockParts.push(nextLine.trim());
+					index += 1;
+				}
+				const value = blockParts.join(" ").replace(/\s+/g, " ").trim();
+				if (key === "name") name = value;
+				else description = value;
+			} else {
+				let value = rawValue;
+				const isQuoted =
+					(value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+					(value.startsWith("'") && value.endsWith("'") && value.length >= 2);
+				index += 1;
+				if (!isQuoted) {
+					const contParts = value.length > 0 ? [value] : [];
+					while (index < fmLines.length) {
+						const nextLine = fmLines[index];
+						if (nextLine.trim().length === 0) break;
+						if (nextLine.length === nextLine.trimStart().length) break;
+						contParts.push(nextLine.trim());
+						index += 1;
+					}
+					value = contParts.join(" ");
+				}
+				const normalized = unquoteYamlScalar(value).replace(/\s+/g, " ").trim();
+				if (key === "name") name = normalized;
+				else description = normalized;
+			}
+		}
+
+		const resolvedName = name.length > 0 ? name : fallbackName;
+		if (resolvedName.length === 0 || description.length === 0) return undefined;
+		return { name: resolvedName, description };
+	} catch {
+		return undefined;
+	} finally {
+		if (handle !== undefined) await handle.close().catch(() => undefined);
+	}
+}
+
+async function buildSkillIndex(skillDirs: string[], ignoredSkills: Set<string>): Promise<string> {
+	const entriesByName = new Map<string, SkillEntry>();
+
+	for (const dir of skillDirs) {
+		let items;
+		try {
+			items = await readdir(dir, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		items.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+		for (const item of items) {
+			if (!item.isDirectory() && !item.isSymbolicLink()) continue;
+			if (ignoredSkills.has(item.name)) continue;
+			const skill = await readSkillFrontMatter(join(dir, item.name, "SKILL.md"), item.name);
+			if (!skill) continue;
+			if (ignoredSkills.has(skill.name)) continue;
+			if (!entriesByName.has(skill.name)) entriesByName.set(skill.name, skill);
+		}
+	}
+
+	const sorted = [...entriesByName.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+	return sorted.map(entry => `- ${entry.name}: ${entry.description}`).join("\n");
+}
+
+function makeLoadedPart(name: string, text: string, filePath?: string): LanePart {
+	const bytes = Buffer.byteLength(text, "utf8");
+	return {
+		name,
+		...(filePath !== undefined ? { path: filePath } : {}),
+		status: "loaded",
+		bytes,
+		tokens: Math.floor((bytes + 2) / 3),
+	};
+}
+
+function makeAbsentPart(name: string, filePath?: string): LanePart {
+	return {
+		name,
+		...(filePath !== undefined ? { path: filePath } : {}),
+		status: "absent",
+		bytes: 0,
+		tokens: 0,
+	};
+}
+
+function branchHasLaneContext(ctx: ExtensionContext, expectedText: string): boolean {
+	try {
+		const branch = ctx.sessionManager?.getBranch?.();
+		if (!Array.isArray(branch)) return false;
+		for (let i = branch.length - 1; i >= 0; i -= 1) {
+			const entry = branch[i];
+			if (!entry || typeof entry !== "object") continue;
+			const entryType = "type" in entry ? String(entry.type) : "";
+			if (entryType.includes("reset")) return false;
+			if (
+				entryType === "custom_message" &&
+				"customType" in entry &&
+				entry.customType === CONTEXT_MESSAGE_TYPE &&
+				"content" in entry &&
+				entry.content === expectedText
+			) {
+				return true;
+			}
+		}
+	} catch {
+		return false;
+	}
+	return false;
+}
+
+async function sendCustom(
+	pi: ExtensionAPI,
+	payload: { customType: string; content: string; display: boolean; attribution: "agent" },
+): Promise<void> {
+	if (typeof pi.sendMessageWithReceipt === "function") {
+		await pi.sendMessageWithReceipt(payload, { triggerTurn: false });
+		return;
+	}
+	if (typeof pi.sendMessage === "function") {
+		pi.sendMessage(payload, { triggerTurn: false });
+	}
+}
+
+export async function loadLane(input: LaneInput = {}): Promise<LaneLoad> {
+	try {
+		const env = input.env ?? process.env;
+		const home = env.HOME || homedir();
+		const briefRaw = input.briefPath !== undefined ? input.briefPath : env.OMP_LANE_BRIEF;
+		const briefPath = briefRaw?.trim();
+		if (!briefPath) {
+			return { ok: false, reason: "lane brief path is missing (OMP_LANE_BRIEF is unset)" };
+		}
+		if (!isAbsolute(briefPath)) {
+			return { ok: false, reason: `OMP_LANE_BRIEF must be an absolute path: ${briefPath}` };
+		}
+		if (briefPath.split(/[\\/]/).includes("..")) {
+			return { ok: false, reason: `lane brief points outside the lane: ${briefPath}` };
+		}
+
+		const hqDir = resolveHqDir(input, briefPath, env);
+		const workerRulesPath = input.workerRulesPath ?? (hqDir ? join(hqDir, "WORKER-RULES.md") : undefined);
+		const rulingsPath = input.rulingsPath ?? (hqDir ? join(hqDir, "STANDING-RULINGS.json") : undefined);
+		if (!rulingsPath) {
+			return { ok: false, reason: `standing rulings path is missing (OMP_LANE_HQ is unset) for brief: ${briefPath}` };
+		}
+		if (!workerRulesPath) {
+			return { ok: false, reason: `worker rules path is missing (OMP_LANE_HQ is unset) for brief: ${briefPath}` };
+		}
+
+		const optionalPaths = input.optionalPaths ?? (hqDir ? [join(hqDir, "BRIEF-STATE.md")] : []);
+		const agentDirEnv = env.PI_CODING_AGENT_DIR?.trim();
+		const ompConfigPath =
+			input.ompConfigPath ??
+			(env.OMP_LANE_CONFIG?.trim() || undefined) ??
+			(agentDirEnv ? join(agentDirEnv, "config.yml") : join(home, ".omp", "agent", "config.yml"));
+
+		const briefBoundary = await validateBriefInsideLane(briefPath);
+		if (!briefBoundary.ok) return briefBoundary;
+
+		const briefRead = await readRequiredText(briefPath, "lane brief");
+		if (!briefRead.ok) return briefRead;
+		if (briefRead.text.trim().length === 0) {
+			return { ok: false, reason: `lane brief is empty: ${briefPath}` };
+		}
+
+		const selector = parseRulingsSelector(briefRead.text);
+		if (!selector.ok) return selector;
+
+		const rulingsRead = await readRequiredText(rulingsPath, "standing rulings");
+		if (!rulingsRead.ok) return rulingsRead;
+
+		const parsedRulings = parseStandingRulingsJson(rulingsRead.text, rulingsPath);
+		if (!parsedRulings.ok) return parsedRulings;
+
+		const rulingLines: string[] = [`Full standing rulings: ${rulingsPath}`];
+		for (const id of selector.ids) {
+			const ruling = parsedRulings.map.get(id);
+			if (!ruling) return { ok: false, reason: `unknown standing ruling id: ${id}` };
+			rulingLines.push(`- ${ruling.id} (${ruling.name}): ${ruling.line}`);
+		}
+		const rulingsText = rulingLines.join("\n");
+
+		const workerRulesRead = await readRequiredText(workerRulesPath, "worker rules");
+		if (!workerRulesRead.ok) return workerRulesRead;
+
+		const ignoredSkills = new Set<string>(input.ignoredSkills ?? []);
+		let skillDirs: string[];
+		if (input.skillDirs !== undefined) {
+			skillDirs = input.skillDirs.map(dir => expandHome(dir, home));
+			if (input.ompConfigPath !== undefined) {
+				const cfg = await loadOmpSkillsConfig(ompConfigPath, home);
+				if (!cfg.ok) return cfg;
+				for (const name of cfg.config.ignoredSkills) ignoredSkills.add(name);
+			}
+		} else {
+			const cfg = await loadOmpSkillsConfig(ompConfigPath, home);
+			if (!cfg.ok) return cfg;
+			skillDirs = cfg.config.customDirectories;
+			for (const name of cfg.config.ignoredSkills) ignoredSkills.add(name);
+		}
+
+		const skillIndexText = await buildSkillIndex(skillDirs, ignoredSkills);
+
+		const parts: LanePart[] = [
+			makeLoadedPart("brief", briefRead.text, briefPath),
+			makeLoadedPart("standing-rulings", rulingsText, rulingsPath),
+			skillIndexText.length > 0 ? makeLoadedPart("skill-index", skillIndexText) : makeAbsentPart("skill-index"),
+			makeLoadedPart("worker-rules", workerRulesRead.text, workerRulesPath),
+		];
+
+		const sections: string[] = [
+			`# Lane Brief\n${briefRead.text}`,
+			`# Standing Rulings\n${rulingsText}`,
+		];
+		if (skillIndexText.length > 0) {
+			sections.push(`# Skill Index\n${skillIndexText}`);
+		}
+		sections.push(`# Worker Rules\n${workerRulesRead.text}`);
+
+		for (const optPath of optionalPaths) {
+			const optName = basename(optPath);
+			const optRead = await readOptionalText(optPath, optName);
+			if (!optRead.ok) return optRead;
+			if (optRead.status === "absent") {
+				parts.push(makeAbsentPart(optName, optPath));
+			} else {
+				parts.push(makeLoadedPart(optName, optRead.text, optPath));
+				sections.push(`# ${optName}\n${optRead.text}`);
+			}
+		}
+
+		const text = sections.join("\n\n");
+		const tokens = estimateTokens(text);
+		const overBudget = tokens > STARTUP_TOKEN_BUDGET;
+		if (overBudget) {
+			console.error(
+				`[omp-lane-loader] OVER BUDGET: ${tokens} > ${STARTUP_TOKEN_BUDGET} estimated tokens; starting lane anyway (${briefPath})`,
+			);
+		}
+		return { ok: true, text, tokens, budget: STARTUP_TOKEN_BUDGET, overBudget, parts };
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		return { ok: false, reason: `lane load failed: ${message}` };
+	}
+}
+
+export default function laneLoaderExtension(pi: ExtensionAPI): void {
+	if (typeof pi.registerMessageRenderer === "function") {
+		pi.registerMessageRenderer(REFUSAL_MESSAGE_TYPE, () => undefined);
+	}
+
+	let refusedReason: string | undefined;
+	let refusedMessage: string | undefined;
+	let loadedText: string | undefined;
+	let appliedSessionKey: string | undefined;
+	let loggedInactive = false;
+
+	const armForSession = async (
+		ctx: ExtensionContext,
+		explicitSessionId?: string,
+	): Promise<{ active: boolean }> => {
+		const briefEnv = process.env.OMP_LANE_BRIEF?.trim();
+		if (!briefEnv) {
+			refusedReason = undefined;
+			refusedMessage = undefined;
+			loadedText = undefined;
+			appliedSessionKey = undefined;
+			if (!loggedInactive) {
+				loggedInactive = true;
+				pi.logger?.debug?.("[omp-lane-loader] OMP_LANE_BRIEF unset; inactive");
+			}
+			return { active: false };
+		}
+
+		const sessionKey = explicitSessionId ?? ctx.sessionManager?.getSessionId?.() ?? "__initial__";
+		if (appliedSessionKey !== undefined) {
+			if (appliedSessionKey === sessionKey) return { active: true };
+			if (appliedSessionKey === "__initial__" && sessionKey !== "__initial__") {
+				appliedSessionKey = sessionKey;
+				return { active: true };
+			}
+		}
+
+		appliedSessionKey = sessionKey;
+		const result = await loadLane({ env: process.env });
+		if (result.ok) {
+			refusedReason = undefined;
+			refusedMessage = undefined;
+			loadedText = result.text;
+			const loadedMessage = `[omp-lane-loader] LOADED: ${briefEnv} (${result.tokens} tokens)`;
+			pi.logger?.info?.(loadedMessage, {
+				tokens: result.tokens,
+				budget: result.budget,
+				overBudget: result.overBudget,
+				briefPath: briefEnv,
+			});
+			ctx.ui?.notify?.(loadedMessage, "info");
+			if (result.overBudget) {
+				pi.logger?.warn?.("[omp-lane-loader] lane over startup token budget; starting anyway", {
+					tokens: result.tokens,
+					budget: result.budget,
+					briefPath: briefEnv,
+				});
+			}
+			if (!branchHasLaneContext(ctx, result.text)) {
+				await sendCustom(pi, {
+					customType: CONTEXT_MESSAGE_TYPE,
+					content: result.text,
+					display: false,
+					attribution: "agent",
+				});
+			}
+			return { active: true };
+		}
+
+		loadedText = undefined;
+		refusedReason = result.reason;
+		refusedMessage = `[omp-lane-loader] REFUSED: ${result.reason}. Session cannot take work until the lane configuration is fixed.`;
+		console.error(refusedMessage);
+		pi.logger?.error?.(refusedMessage);
+		ctx.ui?.notify?.(refusedMessage, "error");
+		await sendCustom(pi, {
+			customType: REFUSAL_MESSAGE_TYPE,
+			content: refusedMessage,
+			display: true,
+			attribution: "agent",
+		});
+		return { active: true };
+	};
+
+	pi.on("session_start", async (_event, ctx) => {
+		await armForSession(ctx);
+	});
+
+	pi.on("session_ready", async (event, ctx) => {
+		const status = await armForSession(ctx, event.sessionId);
+		if (!status.active || refusedReason === undefined) return;
+		if (typeof pi.requireRuntime !== "function") return;
+		let registering = true;
+		try {
+			await pi.requireRuntime({
+				sessionId: event.sessionId,
+				id: RUNTIME_REQUIREMENT_ID,
+				version: RUNTIME_REQUIREMENT_VERSION,
+				recoveryHint: `Lane load refused: ${refusedReason}`,
+				check: () => {
+					if (registering) {
+						registering = false;
+						return true;
+					}
+					return false;
+				},
+			});
+		} catch (error) {
+			pi.logger?.error?.("[omp-lane-loader] failed to attach runtime refusal requirement", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		} finally {
+			registering = false;
+		}
+	});
+
+	pi.on("session_clear", async (_event, ctx) => {
+		if (refusedReason !== undefined || loadedText === undefined) return;
+		if (!branchHasLaneContext(ctx, loadedText)) {
+			await sendCustom(pi, {
+				customType: CONTEXT_MESSAGE_TYPE,
+				content: loadedText,
+				display: false,
+				attribution: "agent",
+			});
+		}
+	});
+
+	pi.on("tool_call", () => {
+		if (refusedMessage !== undefined) {
+			return { block: true, reason: refusedMessage };
+		}
+		return undefined;
+	});
+
+	pi.on("user_bash", () => {
+		if (refusedMessage !== undefined) {
+			return {
+				result: {
+					output: refusedMessage,
+					exitCode: 1,
+					cancelled: true,
+					truncated: false,
+				},
+			};
+		}
+		return undefined;
+	});
+
+	pi.on("user_python", () => {
+		if (refusedMessage !== undefined) {
+			return {
+				result: {
+					output: refusedMessage,
+					exitCode: 1,
+					cancelled: true,
+					truncated: false,
+				},
+			};
+		}
+		return undefined;
+	});
+
+	pi.on("before_subagent_spawn", () => {
+		if (refusedMessage !== undefined) {
+			return { block: true, reason: refusedMessage };
+		}
+		return undefined;
+	});
+}

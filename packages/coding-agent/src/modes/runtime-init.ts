@@ -71,40 +71,42 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		wrapSessionChange = change => change(),
 	} = options;
 	const shutdown = onShutdown ?? (() => {});
+	const observeMessage = (sendTask: Promise<boolean>, sendOptions?: { triggerTurn?: boolean; deliverAs?: string }) => {
+		trackExtensionSend?.(sendTask);
+		if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
+			// sendCustomMessage resolves `false` for outcomes that provably start no turn
+			// (streaming queue, idle plan-mode fold, deferred ACP turn) — only a `true`
+			// result should mark this send as agent-invoking, so downstream trackers (RPC's
+			// hasAgentMessageTask) don't wait on agent events that will never arrive.
+			const invokingTask = sendTask.then(started => {
+				if (!started) throw new Error("send did not invoke the agent");
+			});
+			// A send that starts no turn (idle steer superseded by a concurrent turn,
+			// plan-mode fold, deferred ACP turn) is a normal outcome, not a process error.
+			// `trackAgentInvokingMessage` only attaches a handler while a prompt scope is
+			// active (RpcExtensionUserMessageTracker); outside that window this rejection
+			// would otherwise be unobserved and fatal the process. Mark it handled up front.
+			invokingTask.catch(() => {});
+			if (trackAgentInvokingMessage) {
+				trackAgentInvokingMessage(invokingTask);
+			} else {
+				invokingTask.then(
+					() => markAgentInvokingMessage?.(),
+					() => {},
+				);
+			}
+		}
+		sendTask.catch(e => {
+			reportSendError("extension_send", toError(e));
+		});
+	};
 
 	runner.initialize(
 		// ExtensionActions
 		{
-			sendMessage: (message, sendOptions) => {
-				const sendTask = session.sendCustomMessage(message, sendOptions);
-				trackExtensionSend?.(sendTask);
-				if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
-					// sendCustomMessage resolves `false` for outcomes that provably start no turn
-					// (streaming queue, idle plan-mode fold, deferred ACP turn) — only a `true`
-					// result should mark this send as agent-invoking, so downstream trackers (RPC's
-					// hasAgentMessageTask) don't wait on agent events that will never arrive.
-					const invokingTask = sendTask.then(started => {
-						if (!started) throw new Error("send did not invoke the agent");
-					});
-					// A send that starts no turn (idle steer superseded by a concurrent turn,
-					// plan-mode fold, deferred ACP turn) is a normal outcome, not a process error.
-					// `trackAgentInvokingMessage` only attaches a handler while a prompt scope is
-					// active (RpcExtensionUserMessageTracker); outside that window this rejection
-					// would otherwise be unobserved and fatal the process. Mark it handled up front.
-					invokingTask.catch(() => {});
-					if (trackAgentInvokingMessage) {
-						trackAgentInvokingMessage(invokingTask);
-					} else {
-						invokingTask.then(
-							() => markAgentInvokingMessage?.(),
-							() => {},
-						);
-					}
-				}
-				sendTask.catch(e => {
-					reportSendError("extension_send", toError(e));
-				});
-			},
+			bindRuntimeRequirement: (extension, declaration) => session.requireRuntime(extension, declaration),
+			sendMessage: (message, options) => observeMessage(session.sendCustomMessage(message, options), options),
+			sendMessageWithReceipt: (message, options) => session.sendCustomMessageWithReceipt(message, options, task => observeMessage(task, options)),
 			sendUserMessage: (content, sendOptions) => {
 				const sendTask = session.sendUserMessage(content, sendOptions);
 				trackExtensionSend?.(sendTask);
@@ -214,4 +216,5 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 
 	runner.onError(reportRuntimeError);
 	await runner.emit({ type: "session_start" });
+	await runner.emit({ type: "session_ready", sessionId: session.sessionId });
 }

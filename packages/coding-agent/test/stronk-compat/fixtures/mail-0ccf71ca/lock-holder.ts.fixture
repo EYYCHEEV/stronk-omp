@@ -1,0 +1,8 @@
+process.stdout.write("locked\n");
+
+const reader = Bun.stdin.stream().getReader();
+let finished = false;
+while (!finished) {
+  finished = (await reader.read()).done;
+}
+process.exit(0);

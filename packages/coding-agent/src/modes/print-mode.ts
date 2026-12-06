@@ -22,7 +22,7 @@ import { isSilentAbort } from "../session/messages";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
-import { SPOTLIGHT_NOTICE_SOURCE } from "../spotlight/session";
+import { SPOTLIGHT_NOTICE_SOURCE } from "../spotlight/notices";
 import { reconnectMcpManagerServer } from "../mcp/oauth-reauth";
 import {
 	formatPersistenceDurabilityFailure,

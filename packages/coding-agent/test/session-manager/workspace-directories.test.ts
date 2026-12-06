@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
 	additionalWorkspaceDirectories,
 	normalizeSessionWorkspace,
@@ -17,7 +18,9 @@ async function makeDurable(session: SessionManager): Promise<string> {
 }
 
 function readHeader(file: string): { additionalDirectories?: string[] } {
-	return JSON.parse(fs.readFileSync(file, "utf8").split("\n")[1]!);
+	const header = parseSessionContent(fs.readFileSync(file, "utf8")).entries[0];
+	if (header?.type !== "session") throw new Error("Missing session header");
+	return header;
 }
 
 describe("normalizeSessionWorkspace / additionalWorkspaceDirectories", () => {
@@ -80,7 +83,7 @@ describe("SessionManager workspace directories", () => {
 		expect(forked.getAdditionalDirectories()).toEqual(expected);
 	});
 
-	it("rewrites the header on a durable session, clearing the field when the last root is removed", async () => {
+	it("updates the logical header on a durable session, clearing the field when the last root is removed", async () => {
 		using tempDir = TempDir.createSync("@pi-session-workspace-resume-");
 		const root = tempDir.path();
 		const session = SessionManager.create(root, root);

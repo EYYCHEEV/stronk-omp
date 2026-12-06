@@ -1,0 +1,168 @@
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+
+type AgentActivity = {
+	runId: string;
+	state: "running" | "waiting_for_human" | "settled";
+	outcome?: "completed" | "interrupted" | "error";
+};
+
+type TimerHandle = ReturnType<typeof setTimeout>;
+
+type TimerDependencies<Handle = TimerHandle> = {
+	hasUI: boolean;
+	now: () => number;
+	schedule: (callback: () => void, delayMs: number) => Handle;
+	cancel: (handle: Handle) => void;
+	requestRender: () => void;
+};
+
+export function formatElapsed(elapsedMs: number): string {
+	const seconds = Math.max(0, Math.floor(elapsedMs / 1_000));
+	if (seconds < 60) return `${seconds}s`;
+	const minutes = Math.floor(seconds / 60);
+	const remainingSeconds = seconds % 60;
+	if (minutes < 60) return `${minutes}m ${remainingSeconds.toString().padStart(2, "0")}s`;
+	const hours = Math.floor(minutes / 60);
+	return `${hours}h ${(minutes % 60).toString().padStart(2, "0")}m ${remainingSeconds.toString().padStart(2, "0")}s`;
+}
+
+export function createAgentTurnTimer<Handle>(dependencies: TimerDependencies<Handle>) {
+	let runId: string | undefined;
+	let state: "idle" | "running" | "paused" | "settled" = "idle";
+	let accumulatedMs = 0;
+	let startedAt = 0;
+	let displayedSecond = 0;
+	let scheduled: Handle | undefined;
+	let generation = 0;
+	let disposed = false;
+
+	const elapsed = (): number => accumulatedMs + (state === "running" ? dependencies.now() - startedAt : 0);
+
+	const stopScheduling = (): void => {
+		generation++;
+		if (scheduled !== undefined) {
+			dependencies.cancel(scheduled);
+			scheduled = undefined;
+		}
+	};
+
+	const invalidateChangedSecond = (): void => {
+		const nextSecond = Math.floor(elapsed() / 1_000);
+		if (nextSecond === displayedSecond) return;
+		displayedSecond = nextSecond;
+		dependencies.requestRender();
+	};
+
+	const arm = (): void => {
+		if (!dependencies.hasUI || disposed || state !== "running" || scheduled !== undefined) return;
+		const currentElapsed = elapsed();
+		const delay = Math.max(1, (Math.floor(currentElapsed / 1_000) + 1) * 1_000 - currentElapsed);
+		const token = generation;
+		scheduled = dependencies.schedule(() => {
+			if (disposed || token !== generation || state !== "running") return;
+			scheduled = undefined;
+			invalidateChangedSecond();
+			arm();
+		}, delay);
+	};
+
+	const resume = (): void => {
+		if (disposed || !dependencies.hasUI || state !== "paused") return;
+		state = "running";
+		startedAt = dependencies.now();
+		dependencies.requestRender();
+		arm();
+	};
+
+	const activity = (event: AgentActivity): void => {
+		if (disposed || !dependencies.hasUI) return;
+		if (event.state === "running" && event.runId !== runId) {
+			stopScheduling();
+			runId = event.runId;
+			state = "running";
+			accumulatedMs = 0;
+			startedAt = dependencies.now();
+			displayedSecond = 0;
+			dependencies.requestRender();
+			arm();
+			return;
+		}
+		if (event.runId !== runId) return;
+		if (event.state === "waiting_for_human" && state === "running") {
+			accumulatedMs = elapsed();
+			state = "paused";
+			invalidateChangedSecond();
+			stopScheduling();
+			return;
+		}
+		if (event.state === "running" && state === "paused") {
+			resume();
+			return;
+		}
+		if (event.state === "settled" && (state === "running" || state === "paused")) {
+			if (state === "running") accumulatedMs = elapsed();
+			state = "settled";
+			invalidateChangedSecond();
+			stopScheduling();
+		}
+	};
+
+	const reset = (): void => {
+		if (disposed) return;
+		const wasVisible = state !== "idle";
+		stopScheduling();
+		runId = undefined;
+		state = "idle";
+		accumulatedMs = 0;
+		displayedSecond = 0;
+		if (wasVisible && dependencies.hasUI) dependencies.requestRender();
+	};
+
+	const dispose = (): void => {
+		if (disposed) return;
+		disposed = true;
+		stopScheduling();
+	};
+
+	return {
+		activity,
+		resume,
+		reset,
+		render: (): string => dependencies.hasUI && state !== "idle" ? formatElapsed(elapsed()) : "",
+		dispose,
+	};
+}
+
+export default function (pi: ExtensionAPI): void {
+	let timer: ReturnType<typeof createAgentTurnTimer<TimerHandle>> | undefined;
+	let disposed = false;
+	const disposeSegment = pi.registerStatusSegment({
+		id: "agent-turn-timer",
+		placement: { afterBuiltin: "cost", fallback: "anchor-side-end-else-right" },
+		color: "statusLineOutput",
+		render: () => timer?.render() ?? "",
+	});
+
+	pi.on("agent_activity_state", (event: AgentActivity, ctx: { hasUI: boolean }) => {
+		if (disposed || !ctx.hasUI) return;
+		timer ??= createAgentTurnTimer({
+			hasUI: true,
+			now: () => performance.now(),
+			schedule: (callback, delayMs) => setTimeout(callback, delayMs),
+			cancel: handle => clearTimeout(handle),
+			requestRender: () => pi.requestStatusLineRender(),
+		});
+		timer.activity(event);
+	});
+
+	pi.on("turn_end", () => timer?.resume());
+
+	const cleanup = (): void => {
+		if (disposed) return;
+		disposed = true;
+		timer?.dispose();
+		disposeSegment();
+	};
+	pi.on("session_switch", () => timer?.reset());
+	pi.on("session_shutdown", cleanup);
+}

@@ -1219,7 +1219,9 @@ export class TurnRecovery {
 			});
 		}
 		if (retryErrors.length > 0) {
-			await this.#host.sessionManager.rewriteEntries();
+			await this.#host.sessionManager.rewriteEntries(
+				retryErrors.map(({ entryId }) => ({ id: entryId, field: "message.retryRecovery" })),
+			);
 		}
 		return retryErrors;
 	}

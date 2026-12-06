@@ -1,0 +1,893 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { extractPrintableText, matchesKey, SelectList } from "@oh-my-pi/pi-tui";
+import type { Component, SelectItem, SelectListTheme, SymbolTheme } from "@oh-my-pi/pi-tui";
+import type {
+	BeforeAgentStartEvent,
+	BeforeAgentStartEventResult,
+	ExtensionAPI,
+	ExtensionContext,
+	InputEvent,
+	InputEventResult,
+	SlashCommandInfo,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+
+type SkillSource = "omp-active" | "catalog";
+
+type SkillRecord = {
+	name: string;
+	description: string;
+	filePath: string | undefined;
+	realPath: string | undefined;
+	source: SkillSource;
+	allowImplicitInvocation: boolean | undefined;
+};
+type SkillReference = {
+	relativePath: string;
+	content: string;
+};
+
+type SkillInventory = {
+	skills: SkillRecord[];
+	byName: Map<string, SkillRecord[]>;
+	byRealPath: Map<string, SkillRecord>;
+};
+
+type ThemeLike = {
+	fg?: (color: string, text: string) => string;
+	bg?: (color: string, text: string) => string;
+	bold?: (text: string) => string;
+	nav?: { cursor?: string };
+	boxRound?: Partial<SymbolTheme["boxRound"]>;
+	boxSharp?: Partial<SymbolTheme["boxSharp"]>;
+	md?: { quoteBorder?: string; hrChar?: string; colorSwatch?: string };
+	getSpinnerFrames?: (type: string) => string[];
+};
+
+const MENTION_RE = /(^|[^\\$A-Za-z0-9_:-])\$([A-Za-z0-9_][A-Za-z0-9_:-]*)/g;
+const LINKED_MENTION_RE = /\[\$([A-Za-z0-9_][A-Za-z0-9_:-]*)\]\((skill:\/\/[^)\s]+|\/[^)\s]*SKILL\.md)\)/g;
+const SKILL_READ_LIMIT_BYTES = 256 * 1024;
+const SKILL_METADATA_READ_LIMIT_BYTES = 64 * 1024;
+const SKILL_POLICY_READ_LIMIT_BYTES = 16 * 1024;
+const SKILL_REFERENCE_READ_LIMIT_BYTES = 64 * 1024;
+const SKILL_REFERENCE_FILE_LIMIT = 12;
+const SKILL_CATALOG_CONTEXT_LIMIT = 250;
+const MAX_PROJECT_ROOT_ASCENT = 12;
+const ENV_VAR_SUPPRESSIONS = new Set([
+	"PATH",
+	"HOME",
+	"USER",
+	"SHELL",
+	"PWD",
+	"TMPDIR",
+	"TEMP",
+	"TMP",
+	"LANG",
+	"TERM",
+	"XDG_CONFIG_HOME",
+]);
+
+export default function dollarSkillTrigger(api: ExtensionAPI): void {
+	let unsubscribe: (() => void) | undefined;
+	let selectorOpen = false;
+	let currentCwd = process.cwd();
+
+	const armTerminalInput = (ctx: ExtensionContext): void => {
+		unsubscribe?.();
+		unsubscribe = undefined;
+		currentCwd = ctx.cwd || currentCwd;
+
+		if (!ctx.hasUI) {
+			return;
+		}
+
+		unsubscribe = ctx.ui.onTerminalInput(data => {
+			if (extractPrintableText(data) !== "$" || selectorOpen) {
+				return undefined;
+			}
+
+			selectorOpen = true;
+			void openSkillPicker(api, ctx, currentCwd).finally(() => {
+				selectorOpen = false;
+			});
+			return { consume: true };
+		});
+	};
+
+	api.on("session_start", (_event, ctx) => {
+		armTerminalInput(ctx);
+	});
+
+	api.on("session_switch", (_event, ctx) => {
+		armTerminalInput(ctx);
+	});
+
+	api.on("session_shutdown", () => {
+		unsubscribe?.();
+		unsubscribe = undefined;
+	});
+
+	api.on("input", event => rewriteLeadingNativeSkillCommand(api, event, currentCwd));
+
+	api.on("before_agent_start", event => injectDollarSkillContext(api, event, currentCwd));
+}
+
+async function openSkillPicker(api: ExtensionAPI, ctx: ExtensionContext, cwd: string): Promise<void> {
+	const inventory = buildInventory(api, cwd);
+	const items = inventory.skills
+		.map(skill => toPickerItem(skill, inventory))
+		.filter((item): item is SelectItem => item !== undefined)
+		.sort((a, b) => a.label.localeCompare(b.label) || a.value.localeCompare(b.value));
+
+	if (items.length === 0) {
+		ctx.ui.pasteToEditor("$");
+		ctx.ui.notify("No OMP skills are loaded or discoverable.", "warning");
+		return;
+	}
+
+	const selected = await selectSkillMention(ctx, items);
+	if (!selected) {
+		ctx.ui.pasteToEditor("$");
+		return;
+	}
+
+	ctx.ui.pasteToEditor(`${selected} `);
+}
+
+async function selectSkillMention(ctx: ExtensionContext, items: SelectItem[]): Promise<string | undefined> {
+	return ctx.ui.custom<string | undefined>(
+		(_tui, theme, _keybindings, done) => {
+			const list = new SelectList(items, Math.min(Math.max(items.length, 1), 14), createSelectListTheme(theme), {
+				minPrimaryColumnWidth: 22,
+				maxPrimaryColumnWidth: 34,
+				wrapDescription: true,
+			});
+			return new TabConfirmingSkillPicker(list, done, theme);
+		},
+		{ overlay: true },
+	);
+}
+
+class TabConfirmingSkillPicker implements Component {
+	#finished = false;
+
+	constructor(
+		private readonly list: SelectList,
+		private readonly done: (result: string | undefined) => void,
+		private readonly theme: ThemeLike,
+	) {
+		this.list.onSelect = item => this.finish(item.value);
+		this.list.onCancel = () => this.finish(undefined);
+	}
+
+	render(width: number): readonly string[] {
+		const dim = (text: string): string => styleFg(this.theme, "muted", text);
+		const title = styleBold(this.theme, "Skill");
+		return [
+			title,
+			...this.list.render(width),
+			dim("Enter/Tab inserts the skill mention; Esc keeps a literal $. Type to search."),
+		];
+	}
+
+	handleInput(data: string): void {
+		if (data === "\t" || matchesKey(data, "tab")) {
+			const item = this.list.getSelectedItem();
+			this.finish(item?.value);
+			return;
+		}
+
+		this.list.handleInput(data);
+	}
+
+	invalidate(): void {
+		this.list.invalidate();
+	}
+
+	private finish(result: string | undefined): void {
+		if (this.#finished) {
+			return;
+		}
+		this.#finished = true;
+		this.done(result);
+	}
+}
+
+function rewriteLeadingNativeSkillCommand(
+	api: ExtensionAPI,
+	event: InputEvent,
+	cwd: string,
+): InputEventResult | undefined {
+	const inventory = buildInventory(api, cwd);
+	const match = /^(\s*)\$([A-Za-z0-9_][A-Za-z0-9_:-]*)(?=\s|$)/.exec(event.text);
+	if (!match) {
+		return undefined;
+	}
+
+	const skillName = match[2];
+	const skill = resolvePlainSkill(inventory, skillName);
+	if (!skill || skill.filePath) {
+		return undefined;
+	}
+
+	const suffix = event.text.slice(match[0].length);
+	return {
+		text: `${match[1]}/skill:${skill.name}${suffix}`,
+		images: event.images,
+	};
+}
+
+function injectDollarSkillContext(
+	api: ExtensionAPI,
+	event: BeforeAgentStartEvent,
+	cwd: string,
+): BeforeAgentStartEventResult | undefined {
+	if (event.prompt.trimStart().startsWith("/skill:")) {
+		return undefined;
+	}
+
+	const inventory = buildInventory(api, cwd);
+	const selected = resolveMentions(event.prompt, inventory);
+	if (selected.length === 0) {
+		return undefined;
+	}
+
+	const blocks = selected.flatMap(buildSkillContextBlocks);
+
+	const catalogBlock = selected.some(skill => skill.name === "skill-loadout")
+		? buildSkillLoadoutCatalogBlock(inventory)
+		: undefined;
+
+	if (blocks.length === 0 && !catalogBlock) {
+		return undefined;
+	}
+
+	return {
+		message: {
+			customType: "dollar-skill-context",
+			attribution: "user",
+			display: false,
+			details: {
+				skills: selected.map(skill => ({
+					name: skill.name,
+					path: skill.filePath,
+					source: skill.source,
+					allowImplicitInvocation: skill.allowImplicitInvocation,
+				})),
+				includesSkillCatalog: catalogBlock !== undefined,
+			},
+			content: [
+				"The user referenced the following skills with dollar-prefixed skill mentions.",
+				"Treat these as active skill instructions for this turn.",
+				"",
+				...blocks,
+				...(catalogBlock ? ["", catalogBlock] : []),
+			].join("\n"),
+		},
+	};
+}
+
+function buildSkillContextBlocks(skill: SkillRecord): string[] {
+	if (!skill.filePath) {
+		return [];
+	}
+	const content = readBoundedTextFile(skill.filePath, SKILL_READ_LIMIT_BYTES);
+	if (!content) {
+		return [];
+	}
+
+	const lines = [
+		"<skill>",
+		`<name>${escapeXml(skill.name)}</name>`,
+		`<path>${escapeXml(skill.filePath)}</path>`,
+		"<content>",
+		content,
+		"</content>",
+	];
+
+	const references = readSkillReferences(skill.filePath);
+	if (references.length > 0) {
+		lines.push("<references>");
+		for (const reference of references) {
+			lines.push(
+				"<reference>",
+				`<path>${escapeXml(reference.relativePath)}</path>`,
+				"<content>",
+				reference.content,
+				"</content>",
+				"</reference>",
+			);
+		}
+		lines.push("</references>");
+	}
+
+	lines.push("</skill>");
+	return [lines.join("\n")];
+}
+
+function readSkillReferences(skillFilePath: string): SkillReference[] {
+	const skillRoot = safeRealDirectoryPath(path.dirname(skillFilePath));
+	if (!skillRoot) {
+		return [];
+	}
+	const referencesRoot = safeRealDirectoryPath(path.join(skillRoot, "references"));
+	if (!referencesRoot || !isWithinDirectory(skillRoot, referencesRoot)) {
+		return [];
+	}
+
+	let entries: fs.Dirent[];
+	try {
+		entries = fs.readdirSync(referencesRoot, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+
+	return entries
+		.filter(entry => entry.isFile() && path.extname(entry.name).toLowerCase() === ".md")
+		.sort((a, b) => a.name.localeCompare(b.name))
+		.slice(0, SKILL_REFERENCE_FILE_LIMIT)
+		.flatMap(entry => {
+			const filePath = path.join(referencesRoot, entry.name);
+			const realPath = safeRealReferencePath(referencesRoot, filePath);
+			if (!realPath) {
+				return [];
+			}
+			const content = readBoundedTextFile(realPath, SKILL_REFERENCE_READ_LIMIT_BYTES);
+			if (!content) {
+				return [];
+			}
+			return [{
+				relativePath: path.join("references", entry.name),
+				content,
+			}];
+		});
+}
+
+function safeRealReferencePath(referencesRoot: string, filePath: string): string | undefined {
+	try {
+		const stat = fs.statSync(filePath);
+		if (!stat.isFile()) {
+			return undefined;
+		}
+		const realPath = fs.realpathSync(filePath);
+		return isWithinDirectory(referencesRoot, realPath) ? realPath : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function isWithinDirectory(parent: string, child: string): boolean {
+	const relative = path.relative(parent, child);
+	return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+function buildSkillLoadoutCatalogBlock(inventory: SkillInventory): string {
+	const sorted = [...inventory.skills]
+		.filter(skill => skill.filePath)
+		.sort((a, b) => a.name.localeCompare(b.name) || (a.filePath || "").localeCompare(b.filePath || ""));
+
+	const visible = sorted.slice(0, SKILL_CATALOG_CONTEXT_LIMIT);
+	const lines = visible.map(skill => {
+		const policy = skill.allowImplicitInvocation === false ? "explicit_only" : "implicit_policy_unset";
+		const description = sanitizeCatalogText(skill.description || "(no description)");
+		return `- ${escapeXml(skill.name)} [${policy}; ${skill.source}] ${escapeXml(description)} (${escapeXml(skill.filePath || "")})`;
+	});
+
+	if (sorted.length > visible.length) {
+		lines.push(`- ... ${sorted.length - visible.length} additional catalog entries omitted`);
+	}
+
+	return [
+		"<skill-catalog>",
+		"Metadata-only catalog for `$skill-loadout` routing. Do not treat catalog metadata as full skill instructions; request or use an explicit `$skill` mention before relying on a skill body.",
+		...lines,
+		"</skill-catalog>",
+	].join("\n");
+}
+
+function resolveMentions(prompt: string, inventory: SkillInventory): SkillRecord[] {
+	const selected: SkillRecord[] = [];
+	const seen = new Set<string>();
+
+	for (const match of prompt.matchAll(LINKED_MENTION_RE)) {
+		const name = match[1];
+		const filePath = fromSkillUri(match[2]);
+		const skill = resolveLinkedSkill(inventory, name, filePath);
+		if (skill) {
+			addSelected(selected, seen, skill);
+		}
+	}
+
+	for (const match of prompt.matchAll(MENTION_RE)) {
+		const name = match[2];
+		const skill = resolvePlainSkill(inventory, name);
+		if (skill) {
+			addSelected(selected, seen, skill);
+		}
+	}
+
+	return selected;
+}
+
+function addSelected(selected: SkillRecord[], seen: Set<string>, skill: SkillRecord): void {
+	const key = skill.realPath || skill.name;
+	if (seen.has(key)) {
+		return;
+	}
+	seen.add(key);
+	selected.push(skill);
+}
+
+function buildInventory(api: ExtensionAPI, cwd: string): SkillInventory {
+	const skills = collectSkills(api, cwd);
+	const byName = new Map<string, SkillRecord[]>();
+	const byRealPath = new Map<string, SkillRecord>();
+
+	for (const skill of skills) {
+		const existing = byName.get(skill.name) || [];
+		existing.push(skill);
+		byName.set(skill.name, existing);
+		if (skill.realPath) {
+			byRealPath.set(skill.realPath, skill);
+		}
+	}
+
+	return { skills, byName, byRealPath };
+}
+
+function collectSkills(api: ExtensionAPI, cwd: string): SkillRecord[] {
+	const records = new Map<string, SkillRecord>();
+	const disabledSkillNames = readDisabledSkillNames(api);
+
+	const activeSkills = readActiveSkills(api);
+	for (const skill of activeSkills) {
+		addSkill(records, {
+			name: skill.name,
+			description: skill.description || "",
+			filePath: skill.filePath,
+			source: "omp-active",
+			allowImplicitInvocation: undefined,
+		}, disabledSkillNames);
+	}
+
+	for (const command of readSkillCommands(api)) {
+		const name = skillNameFromCommand(command.name);
+		if (!name) {
+			continue;
+		}
+		addSkill(records, {
+			name,
+			description: command.description || "",
+			filePath: command.path,
+			source: "omp-active",
+			allowImplicitInvocation: undefined,
+		}, disabledSkillNames);
+	}
+
+	for (const skill of discoverCatalogSkills(cwd, disabledSkillNames)) {
+		addSkill(records, skill, disabledSkillNames);
+	}
+
+	return [...records.values()];
+}
+
+function discoverCatalogSkills(cwd: string, disabledSkillNames: Set<string>): SkillRecord[] {
+	const skills: SkillRecord[] = [];
+	for (const root of discoverSkillRoots(cwd)) {
+		const rootRealPath = safeRealDirectoryPath(root);
+		if (!rootRealPath) {
+			continue;
+		}
+		let entries: fs.Dirent[];
+		try {
+			entries = fs.readdirSync(rootRealPath, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+
+		for (const entry of entries) {
+			if (!entry.isDirectory() && !entry.isSymbolicLink()) {
+				continue;
+			}
+			const skillDir = path.join(rootRealPath, entry.name);
+			const skillFile = path.join(skillDir, "SKILL.md");
+			const metadata = readSkillMetadata(skillFile);
+			if (!metadata) {
+				continue;
+			}
+			if (disabledSkillNames.has(metadata.name)) {
+				continue;
+			}
+			skills.push({
+				...metadata,
+				filePath: skillFile,
+				realPath: safeRealSkillPath(skillFile),
+				source: "catalog",
+			});
+		}
+	}
+	return skills;
+}
+
+function discoverSkillRoots(cwd: string): string[] {
+	const roots: string[] = [path.join(os.homedir(), ".agents", "skills")];
+	const seen = new Set<string>();
+	let current = path.resolve(cwd || process.cwd());
+
+	for (let depth = 0; depth < MAX_PROJECT_ROOT_ASCENT; depth++) {
+		roots.push(path.join(current, ".agents", "skills"));
+		if (fs.existsSync(path.join(current, ".git"))) {
+			break;
+		}
+		const parent = path.dirname(current);
+		if (parent === current) {
+			break;
+		}
+		current = parent;
+	}
+
+	return roots.filter(root => {
+		const realPath = safeRealDirectoryPath(root);
+		if (!realPath || seen.has(realPath)) {
+			return false;
+		}
+		seen.add(realPath);
+		return true;
+	});
+}
+
+function readSkillMetadata(
+	skillFile: string,
+): Pick<SkillRecord, "name" | "description" | "allowImplicitInvocation"> | undefined {
+	const content = readBoundedTextFile(skillFile, SKILL_METADATA_READ_LIMIT_BYTES);
+	if (!content) {
+		return undefined;
+	}
+
+	const frontmatter = extractFrontmatter(content);
+	const skillDirName = path.basename(path.dirname(skillFile));
+	const name = readYamlScalar(frontmatter, "name") || skillDirName;
+	if (!name || ENV_VAR_SUPPRESSIONS.has(name)) {
+		return undefined;
+	}
+
+	const description = readYamlScalar(frontmatter, "description") || "";
+	const frontmatterDisablesImplicit = readYamlBoolean(frontmatter, "disable-model-invocation") === true;
+	const policy = readOpenAiPolicy(path.join(path.dirname(skillFile), "agents", "openai.yaml"));
+	return {
+		name,
+		description,
+		allowImplicitInvocation: frontmatterDisablesImplicit ? false : policy.allowImplicitInvocation,
+	};
+}
+
+function readOpenAiPolicy(openaiYamlPath: string): { allowImplicitInvocation: boolean | undefined } {
+	const content = readBoundedTextFile(openaiYamlPath, SKILL_POLICY_READ_LIMIT_BYTES);
+	if (!content) {
+		return { allowImplicitInvocation: undefined };
+	}
+	return {
+		allowImplicitInvocation: readYamlBoolean(content, "allow_implicit_invocation"),
+	};
+}
+
+function readActiveSkills(api: ExtensionAPI): Array<{ name: string; description?: string; filePath?: string }> {
+	try {
+		const getter = api.pi.getActiveSkills;
+		return typeof getter === "function" ? [...getter()] : [];
+	} catch {
+		return [];
+	}
+}
+
+function readDisabledSkillNames(api: ExtensionAPI): Set<string> {
+	const names = new Set<string>();
+	const settings = api.pi.settings;
+	if (!settings || typeof settings.get !== "function") {
+		return names;
+	}
+	// constraint: OMP 16.1 settings.get (https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/config/settings.ts): keep separate try/catch lookups for disabledExtensions and skills.disabledExtensions because OMP 16.1 throws on the nested key.
+	try {
+		const entries = settings.get("disabledExtensions");
+		if (Array.isArray(entries)) {
+			for (const id of entries) {
+				if (typeof id === "string" && id.startsWith("skill:")) {
+					names.add(id.slice("skill:".length));
+				}
+			}
+		}
+	} catch {
+	}
+	try {
+		const entries = settings.get("skills.disabledExtensions");
+		if (Array.isArray(entries)) {
+			for (const id of entries) {
+				if (typeof id === "string" && id.startsWith("skill:")) {
+					names.add(id.slice("skill:".length));
+				}
+			}
+		}
+	} catch {
+	}
+	return names;
+}
+
+function readSkillCommands(api: ExtensionAPI): SlashCommandInfo[] {
+	try {
+		return api.getCommands().filter(command => command.source === "skill");
+	} catch {
+		return [];
+	}
+}
+
+function addSkill(
+	records: Map<string, SkillRecord>,
+	input: {
+		name: string;
+		description: string;
+		filePath?: string;
+		source: SkillSource;
+		allowImplicitInvocation: boolean | undefined;
+	},
+	disabledSkillNames: Set<string>,
+): void {
+	if (!input.name || ENV_VAR_SUPPRESSIONS.has(input.name)) {
+		return;
+	}
+	if (disabledSkillNames.has(input.name)) {
+		return;
+	}
+
+	const realPath = safeRealSkillPath(input.filePath);
+	const key = realPath || `name:${input.name}`;
+	const existing = records.get(key);
+	if (existing) {
+		if (!existing.description && input.description) {
+			existing.description = input.description;
+		}
+		if (input.source === "omp-active") {
+			existing.source = "omp-active";
+		}
+		if (input.allowImplicitInvocation === false || existing.allowImplicitInvocation === undefined) {
+			existing.allowImplicitInvocation = input.allowImplicitInvocation;
+		}
+		return;
+	}
+
+	records.set(key, {
+		name: input.name,
+		description: input.description,
+		filePath: realPath || input.filePath,
+		realPath,
+		source: input.source,
+		allowImplicitInvocation: input.allowImplicitInvocation,
+	});
+}
+
+function toPickerItem(skill: SkillRecord, inventory: SkillInventory): SelectItem | undefined {
+	const value = mentionForSkill(skill, inventory);
+	if (!value) {
+		return undefined;
+	}
+
+	const policyPrefix = skill.allowImplicitInvocation === false ? "explicit-only; " : "";
+	const source = skill.source === "omp-active" ? "loaded" : "catalog";
+	return {
+		label: `$${skill.name}`,
+		value,
+		description: `${policyPrefix}${source}${skill.description ? ` - ${skill.description}` : ""}`,
+	};
+}
+
+function mentionForSkill(skill: SkillRecord, inventory: SkillInventory): string | undefined {
+	const plainSkill = resolvePlainSkill(inventory, skill.name);
+	if (plainSkill === skill) {
+		return `$${skill.name}`;
+	}
+	if (skill.filePath) {
+		return `[$${skill.name}](${toSkillUri(skill.filePath)})`;
+	}
+	return undefined;
+}
+
+function resolvePlainSkill(inventory: SkillInventory, name: string): SkillRecord | undefined {
+	if (ENV_VAR_SUPPRESSIONS.has(name)) {
+		return undefined;
+	}
+	const matches = inventory.byName.get(name) || [];
+	return matches.length === 1 ? matches[0] : undefined;
+}
+
+function resolveLinkedSkill(
+	inventory: SkillInventory,
+	name: string,
+	filePath: string | undefined,
+): SkillRecord | undefined {
+	if (!filePath) {
+		return undefined;
+	}
+	const realPath = safeRealSkillPath(filePath);
+	if (!realPath) {
+		return undefined;
+	}
+	const skill = inventory.byRealPath.get(realPath);
+	if (!skill || skill.name !== name) {
+		return undefined;
+	}
+	return skill;
+}
+
+function skillNameFromCommand(commandName: string): string | undefined {
+	if (commandName.startsWith("skill:")) {
+		return commandName.slice("skill:".length);
+	}
+	return commandName || undefined;
+}
+
+function safeRealSkillPath(filePath: string | undefined): string | undefined {
+	if (!filePath || path.basename(filePath) !== "SKILL.md") {
+		return undefined;
+	}
+	try {
+		const stat = fs.statSync(filePath);
+		if (!stat.isFile()) {
+			return undefined;
+		}
+		return fs.realpathSync(filePath);
+	} catch {
+		return undefined;
+	}
+}
+
+function safeRealDirectoryPath(dirPath: string): string | undefined {
+	try {
+		const stat = fs.statSync(dirPath);
+		if (!stat.isDirectory()) {
+			return undefined;
+		}
+		return fs.realpathSync(dirPath);
+	} catch {
+		return undefined;
+	}
+}
+
+function readBoundedTextFile(filePath: string, maxBytes: number): string | undefined {
+	try {
+		const stat = fs.statSync(filePath);
+		if (!stat.isFile() || stat.size > maxBytes) {
+			return undefined;
+		}
+		return fs.readFileSync(filePath, "utf8");
+	} catch {
+		return undefined;
+	}
+}
+
+function extractFrontmatter(content: string): string {
+	const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content);
+	return match?.[1] || "";
+}
+
+function readYamlScalar(yaml: string, key: string): string | undefined {
+	const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const match = new RegExp(`^\\s*${escapedKey}:\\s*(.*?)\\s*$`, "m").exec(yaml);
+	if (!match) {
+		return undefined;
+	}
+	const value = match[1].trim();
+	if (value === "" || value === "|" || value === ">") {
+		return undefined;
+	}
+	if (
+		(value.startsWith('"') && value.endsWith('"')) ||
+		(value.startsWith("'") && value.endsWith("'"))
+	) {
+		return value.slice(1, -1).trim();
+	}
+	return value;
+}
+
+function readYamlBoolean(yaml: string, key: string): boolean | undefined {
+	const value = readYamlScalar(yaml, key);
+	if (value === undefined) {
+		return undefined;
+	}
+	if (/^true$/i.test(value)) {
+		return true;
+	}
+	if (/^false$/i.test(value)) {
+		return false;
+	}
+	return undefined;
+}
+
+function toSkillUri(filePath: string): string {
+	return `skill://${encodeURI(filePath)}`;
+}
+
+function fromSkillUri(value: string): string | undefined {
+	if (value.startsWith("skill://")) {
+		return decodeURI(value.slice("skill://".length));
+	}
+	return value;
+}
+
+function createSelectListTheme(theme: ThemeLike): SelectListTheme {
+	return {
+		selectedPrefix: text => styleFg(theme, "accent", text),
+		selectedText: text => styleFg(theme, "accent", text),
+		description: text => styleFg(theme, "muted", text),
+		scrollInfo: text => styleFg(theme, "muted", text),
+		noMatch: text => styleFg(theme, "muted", text),
+		symbols: createSymbolTheme(theme),
+		hovered: text => (typeof theme.bg === "function" ? theme.bg("selectedBg", text) : text),
+	};
+}
+
+function createSymbolTheme(theme: ThemeLike): SymbolTheme {
+	const boxRound = normalizeBox(theme.boxRound, "+", "-", "|");
+	const boxSharp = normalizeSharpBox(theme.boxSharp, "+", "-", "|");
+	return {
+		cursor: theme.nav?.cursor || ">",
+		inputCursor: "|",
+		boxRound,
+		boxSharp,
+		table: boxSharp,
+		quoteBorder: theme.md?.quoteBorder || "|",
+		hrChar: theme.md?.hrChar || "-",
+		colorSwatch: theme.md?.colorSwatch || "[]",
+		spinnerFrames: typeof theme.getSpinnerFrames === "function" ? theme.getSpinnerFrames("activity") : ["-", "\\", "|", "/"],
+	};
+}
+
+function normalizeBox(
+	input: Partial<SymbolTheme["boxRound"]> | undefined,
+	corner: string,
+	horizontal: string,
+	vertical: string,
+): SymbolTheme["boxRound"] {
+	return {
+		topLeft: input?.topLeft || corner,
+		topRight: input?.topRight || corner,
+		bottomLeft: input?.bottomLeft || corner,
+		bottomRight: input?.bottomRight || corner,
+		horizontal: input?.horizontal || horizontal,
+		vertical: input?.vertical || vertical,
+	};
+}
+
+function normalizeSharpBox(
+	input: Partial<SymbolTheme["boxSharp"]> | undefined,
+	corner: string,
+	horizontal: string,
+	vertical: string,
+): SymbolTheme["boxSharp"] {
+	return {
+		...normalizeBox(input, corner, horizontal, vertical),
+		teeDown: input?.teeDown || corner,
+		teeUp: input?.teeUp || corner,
+		teeLeft: input?.teeLeft || corner,
+		teeRight: input?.teeRight || corner,
+		cross: input?.cross || corner,
+	};
+}
+
+function styleFg(theme: ThemeLike, color: string, text: string): string {
+	return typeof theme.fg === "function" ? theme.fg(color, text) : text;
+}
+
+function styleBold(theme: ThemeLike, text: string): string {
+	return typeof theme.bold === "function" ? theme.bold(text) : text;
+}
+
+function sanitizeCatalogText(value: string): string {
+	return value.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 280);
+}
+
+function escapeXml(value: string): string {
+	return value
+		.replace(/&/g, "&amp;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;");
+}

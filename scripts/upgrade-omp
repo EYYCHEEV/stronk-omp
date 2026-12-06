@@ -1,0 +1,656 @@
+#!/usr/bin/python3 -IB
+"""Build a pinned upgrade candidate in scratch. This command never promotes it."""
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SUITE = "packages/coding-agent/test/stronk-compat"
+PATCH = "patches/stronk/"
+MANIFEST = "fork-boundary.json"
+DOC = "FORK-BOUNDARY.md"
+DRIVER = "scripts/upgrade-omp"
+HELPER = "scripts/upgrade-omp-runtime.ts"
+ARTIFACT = "packages/coding-agent/dist/omp"
+NATIVE = "packages/natives/native"
+BUILD = ["bun", "--cwd=packages/coding-agent", "run", "build"]
+TEST = ["bun", "test", "./" + SUITE]
+FILES = {n + ".test.ts" for n in ("messdeck", "quarterdeck-wake", "herdr-bridge", "python-eval", "computer-prelude", "workstation-extensions", "profiles")}
+BUN_SHA = "10702245766b225e70bbf6235fd6b47214fd94b4760d00ffaed8ab0df57ac235"
+FIXTURE_SHA = "caf28021f493e9d358851c7d00bf3a72f2437ea3f6d2bf1766aa153199af8145"
+UPSTREAM = "https://github.com/can1357/oh-my-pi.git"
+DEFAULT_RUNS = "/data/poweruser/scratch/hail-mary-omp/runs"
+OID = r"[a-f0-9]{40}"
+SHA = r"[a-f0-9]{64}"
+ID = r"[a-z0-9]+(?:-[a-z0-9]+)*"
+TAG = r"v[0-9]+\.[0-9]+\.[0-9]+"
+USAGE = """scripts/upgrade-omp --target <tag> [--bun <absolute-path-to-bun>] [--dry-run]
+scripts/upgrade-omp --target v18.22.2 --replay v18.20.0 [--bun <absolute-path-to-bun>] [--dry-run]
+scripts/upgrade-omp --help"""
+SAFE = dict(PATH="/usr/bin:/bin", HOME="/nonexistent", LC_ALL="C", GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL="/dev/null", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1",
+            GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_ALLOW_PROTOCOL="file")
+GIT = ["/usr/bin/git", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+       "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "credential.helper=", "-c", "http.followRedirects=false"]
+
+
+class Refusal(Exception):
+    """Only messages safe for the operator belong here; never forward raw subprocess output."""
+
+
+def need(condition, message):
+    if not condition:
+        raise Refusal(message)
+
+
+def arguments(argv):
+    if argv == ["--help"]:
+        print(USAGE)
+        sys.exit(0)
+    options = {}
+    it = iter(argv)
+    for key in it:
+        need(key in {"--target", "--replay", "--bun", "--dry-run"} and key not in options, "unknown or duplicate option")
+        val = True if key == "--dry-run" else next(it, "")
+        need(val is True or (val and not val.startswith("--")), "missing option value")
+        options[key] = val
+    need(re.fullmatch(TAG, options.get("--target", "")), "an exact target tag is required")
+    need("--replay" not in options or re.fullmatch(TAG, options["--replay"]), "invalid replay tag")
+    need("--bun" not in options or Path(options["--bun"]).is_absolute(), "--bun requires an absolute path")
+    return options
+
+
+def unique(items, what):
+    need(len(items) == len(set(items)), "duplicate " + what)
+
+
+def parse(data):
+    def pairs(rows):
+        unique([k for k, _ in rows], "JSON key")
+        return dict(rows)
+    return json.loads(data, object_pairs_hook=pairs, parse_constant=lambda _: fail("non-finite JSON number"))
+
+
+def fail(message):
+    raise Refusal(message)
+
+
+def keys(obj, names):
+    need(isinstance(obj, dict) and obj.keys() == set(names.split()), "wrong manifest fields (missing or unknown key)")
+
+
+def pattern(value, regex, what):
+    need(isinstance(value, str) and re.fullmatch(regex, value), "invalid " + what)
+
+
+def array(value, what):
+    need(isinstance(value, list), "expected array: " + what)
+    return value
+
+
+def rel(value):
+    need(isinstance(value, str) and value and not value.startswith("/") and "\\" not in value
+         and all(re.fullmatch(r"[a-zA-Z0-9_@.+-]+", s) and s not in {".", "..", ".git"} for s in value.split("/")), "unsafe relative path")
+    return value
+
+
+def safe_path(root, name):
+    p = root / rel(name)
+    need(p.resolve() == p, "symlink in input/output path: " + name)
+    return p
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def filesha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def disk(paths, reserve=0):
+    for path in {Path("/"), Path("/data"), *paths}:
+        while not path.exists():
+            path = path.parent
+        need(shutil.disk_usage(path).free >= 20 * 1024**3 + reserve, "insufficient space to preserve the 20 GiB floor")
+
+
+def run(cmd, *, cwd=ROOT, env=SAFE, data=None, seconds=60, codes=(0,), watch=()):
+    """Do not leak Git/build output. Preserve status, wall time and stage at the caller."""
+    started = time.monotonic()
+    if watch:
+        disk(watch, reserve=1024**3)
+    with subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as p:
+        try:
+            while True:
+                left = seconds - (time.monotonic() - started)
+                need(left > 0, "stage command exceeded its deadline")
+                try:
+                    out, err = p.communicate(data, timeout=min(left, 1) if watch else left)
+                    break
+                except subprocess.TimeoutExpired:
+                    data = None
+                    if watch:
+                        disk(watch, reserve=1024**3)
+        except BaseException:
+            # A launcher can exit while a grandchild still holds its output pipes.
+            # Signal our group even then, and never wait on inherited pipes again.
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+    if watch:
+        disk(watch)
+    need(p.returncode in codes, f"command failed (exit {p.returncode})")
+    return p.returncode, out, err
+
+
+def git(cwd, *args, **kwargs):
+    return run([*GIT, *args], cwd=cwd, **kwargs)
+
+
+def text(cwd, *args, **kwargs):
+    return git(cwd, *args, **kwargs)[1].decode().strip()
+
+
+def rev(cwd, ref):
+    return text(cwd, "rev-parse", "--verify", ref)
+
+
+def local_tag(tag, required=True):
+    ref = "refs/tags/" + tag["tag"]
+    exists = git(ROOT, "show-ref", "--verify", "--quiet", ref, codes=(0, 1))[0] == 0
+    if exists:
+        need(rev(ROOT, ref + "^{commit}") == tag["commit"], "local tag disagrees with pin: " + tag["tag"])
+    else:
+        need(not required, "missing local tag: " + tag["tag"])
+    return exists
+
+
+def tree_entries(cwd, tree, *paths):
+    result = {}
+    for row in git(cwd, "ls-tree", "-rz", tree, "--", *paths)[1].split(b"\0"):
+        if row:
+            info, name = row.decode().split("\t", 1)
+            mode, kind, oid = info.split()
+            result[name] = {"mode": mode, "blob": oid}
+    return result
+
+
+def snapshot(head):
+    roots = [DRIVER, HELPER, MANIFEST, DOC, PATCH.rstrip("/"), SUITE]
+    entries = tree_entries(ROOT, head, *roots)
+    need(all(n in entries for n in roots[:4]), "driver, helper and boundary must be committed in HEAD")
+    need(git(ROOT, "diff", "--cached", "--quiet", "--no-ext-diff", head, "--", *roots, codes=(0, 1))[0] == 0, "driver inputs have staged changes")
+    actual = set(roots[:4])
+    for folder in roots[4:]:
+        for p in safe_path(ROOT, folder).rglob("*"):
+            need(not p.is_symlink(), "symlink in driver inputs")
+            if not p.is_dir():
+                actual.add(str(p.relative_to(ROOT)))
+    need(actual == set(entries), "uncommitted or missing patch/test inputs")
+    inputs = {}
+    for name, item in entries.items():
+        p = safe_path(ROOT, name)
+        need(item["mode"] in {"100644", "100755"} and p.is_file() and bool(p.stat().st_mode & 0o111) == (item["mode"] == "100755"), "driver file mode mismatch: " + name)
+        data = p.read_bytes()
+        # Pin bytes to the committed object, not git status/stat-cache heuristics.
+        oid = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+        need(oid == item["blob"], "dirty committed input: " + name)
+        inputs[name] = data
+    return inputs
+
+
+def side(x):
+    if x is not None:
+        keys(x, "mode blob")
+        need(x["mode"] in {"100644", "100755", "120000"}, "invalid resolution mode")
+        pattern(x["blob"], OID, "resolution blob")
+
+
+def boundary(m, inputs):
+    keys(m, "schemaVersion release auditHead upstreamUrl base targets contracts patches verification replay")
+    need(type(m["schemaVersion"]) is int and m["schemaVersion"] == 2 and m["upstreamUrl"] == UPSTREAM, "unsupported manifest version/upstream")
+    release = m["release"]
+    keys(release, "version disabledPatch reason")
+    pattern(release["version"], r"[0-9]+\.[0-9]+\.[0-9]+-stronk\.[1-9][0-9]*", "release version")
+    pattern(release["disabledPatch"], ID, "disabled patch")
+    need(release["reason"] and release["disabledPatch"] not in {p["id"] for p in m["patches"]}, "disabled patch in active queue or missing reason")
+    pattern(m["auditHead"], OID, "audit head")
+    r = m["replay"]
+    keys(r, "from to startCommit referenceMerge referenceTree conflictStagesSha256 resolutions nonConflictOverlay compatPatches")
+    tags = [m["base"], *array(m["targets"], "targets"), r["from"]]
+    for x in tags:
+        keys(x, "tag commit"); pattern(x["tag"], TAG, "tag"); pattern(x["commit"], OID, "tag commit")
+    unique([x["tag"] for x in tags], "tag")
+    need(m["targets"] and r["to"] == m["base"], "invalid targets or replay pair")
+    for k in ("startCommit", "referenceMerge", "referenceTree"):
+        pattern(r[k], OID, k)
+    pattern(r["conflictStagesSha256"], SHA, "stage digest")
+    resolved = array(r["resolutions"], "resolutions")
+    need(resolved and [x['path'] for x in resolved] == sorted({x['path'] for x in resolved}), "unordered or duplicate resolutions")
+    encoded = bytearray()
+    for x in resolved:
+        keys(x, "path base ours theirs resolved"); rel(x["path"])
+        for i,k in enumerate(("base","ours","theirs","resolved"), 1):
+            s = x[k]; side(s)
+            if s and i < 4:
+                encoded.extend(f"{s['mode']} {s['blob']} {i}\t{x['path']}\0".encode())
+    need(sha(encoded) == r["conflictStagesSha256"], "manifest conflict stages disagree with digest")
+    ids, owned, test_paths = [], [], set()
+    for c in array(m["contracts"], "contracts"):
+        keys(c, "id disposition owner paths tests"); pattern(c["id"], ID, "contract id"); pattern(c["owner"], ID, "contract owner")
+        ids.append(c["id"]); need(c["disposition"] in {"extension","patch","core","retired"}, "invalid disposition")
+        paths = array(c["paths"], "paths"); need(paths, "empty contract paths"); owned.extend(paths)
+        tests = array(c["tests"], "tests"); unique(tests, "contract test"); test_paths.update(tests)
+        for p in paths + tests:
+            need(safe_path(ROOT,p).is_file(), "missing contract path: " + p)
+    unique(owned, "contract-owned path"); need(test_paths == {SUITE + "/" + n for n in FILES}, "contract test set mismatch")
+    source_paths = [p for p in owned if not p.startswith(SUITE + '/')]
+    if source_paths:
+        source_entries = tree_entries(ROOT, m['auditHead'], *source_paths)
+        need(set(source_entries) == set(source_paths) and all(x['mode'] in {'100644','100755'} for x in source_entries.values()), 'contract points outside audited sources')
+    contract_ids = set(ids)
+    overlay = r["nonConflictOverlay"]; keys(overlay, "file sha256")
+    need(overlay["file"] == PATCH + "replay/non-conflict-overlay.patch", "invalid historical overlay path")
+    patches = [overlay]
+    for queue, prefix in ((m["patches"],PATCH),(r["compatPatches"],PATCH+"replay/")):
+        need(array(queue, "patches"), "empty patch series")
+        for x in queue:
+            keys(x, "id file sha256 contracts"); pattern(x["id"], ID, "patch id"); ids.append(x["id"])
+            need(x["file"] == prefix + x["id"] + ".patch", "invalid patch path")
+            cids = array(x["contracts"], "patch contracts"); unique(cids, "patch contract"); need(cids and set(cids) <= contract_ids, "dangling patch contract")
+            patches.append(x)
+    unique(ids, "manifest id"); unique([x["file"] for x in patches], "patch path")
+    need({p for p in inputs if p.startswith(PATCH)} == {x["file"] for x in patches}, "incomplete patch queue")
+    for x in patches:
+        need(sha(inputs[x["file"]]) == x["sha256"], "patch digest mismatch: " + x["file"])
+    v = m["verification"]; keys(v, "bunVersion bunSha256 buildArgv artifact testArgv fixtureSetSha256")
+    need((v['bunVersion'],v['bunSha256'],v['buildArgv'],v['artifact'],v['testArgv'],v['fixtureSetSha256']) ==
+         ('1.4.4',BUN_SHA,BUILD,ARTIFACT,TEST,FIXTURE_SHA), "unrecognized verification pins or commands")
+    components = []; allowed = {SUITE + "/" + n for n in FILES | {"harness.ts"}}
+    for d in ("fixtures", "fixtures-l1b"):
+        prefix = SUITE + "/" + d + "/"; name = prefix + "manifest.json"; allowed.add(name)
+        raw = inputs[name]; f = parse(raw); keys(f, "pins sha256" if d == "fixtures" else "sha256")
+        components.append(f"{sha(raw)}  {d}/manifest.json\n")
+        for path,h in f["sha256"].items():
+            n = prefix + rel(path) + (".fixture" if path.endswith(".ts") else "")
+            need(n in inputs and sha(inputs[n]) == h, "fixture missing or digest mismatch: " + n); allowed.add(n)
+    need(sha("".join(sorted(components,key=lambda s:s.split("  ",1)[1])).encode()) == FIXTURE_SHA, "fixture bundle digest mismatch")
+    need(allowed == {p for p in inputs if p.startswith(SUITE + "/")}, "unexpected test or overlay input")
+    md = inputs[DOC].decode()
+    need(re.findall(r"^## (.+)$",md,re.M) == ["Baseline and scope","Contracts","Patch order and conflict rule","Upgrade and proof"], "boundary headings drift")
+    headers = ('| Contract ID |', '| Patch ID (apply in this order) |', '| Replay compatibility ID (apply in this order) |')
+    table_lines = [line.strip() for line in md.splitlines() if line.lstrip().startswith('|')]
+    need([i for line in table_lines for i,h in enumerate(headers) if line.startswith(h)] == [0,1,2], 'boundary table headers differ')
+    rows = [[cell.strip() for cell in line[1:-1].split('|')] for line in table_lines
+            if not line.startswith(headers) and not re.fullmatch(r'[|: -]+',line)]
+    expected = [[[c['id']],[c['disposition']],[c['owner']],c['paths'],None,c['tests']] for c in m['contracts']]
+    expected += [[[p['id']],[p['file']],p['contracts']] for p in m['patches']]
+    expected += [[[p['id']],[p['file']],None,p['contracts']] for p in r['compatPatches']]
+    def matches(row, want):
+        if len(row) != len(want):
+            return False
+        for cell, values in zip(row,want):
+            if values is None:
+                if not cell:
+                    return False
+            elif cell != ('<br>'.join('`'+v+'`' for v in values) or 'None in L1'):
+                return False
+        return True
+    need(len(rows) == len(expected) and all(matches(row,want) for row,want in zip(rows,expected)), 'Markdown/JSON contract or patch order drift')
+
+
+def exact_boundary(m, inputs, target, head):
+    """Reconstruct normal sources from the upstream pin, not from the release checkout."""
+    need(not text(ROOT, "status", "--porcelain=v1", "--untracked-files=normal"), "release checkout has local changes")
+    need(text(ROOT, "show", "-s", "--format=%P", head) == target["commit"], "unexpected release parent")
+    need(rev(ROOT, head + ":" + SUITE) == "0fa45ac25f703996e52d04df4202050081b6e575", "frozen compatibility suite differs")
+    source_objects = text(ROOT, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+    with tempfile.TemporaryDirectory(prefix="stronk-boundary-") as tmp:
+        objects = Path(tmp) / "objects"
+        objects.mkdir()
+        env = {**SAFE, "GIT_INDEX_FILE": str(Path(tmp) / "index"), "GIT_OBJECT_DIRECTORY": str(objects),
+               "GIT_ALTERNATE_OBJECT_DIRECTORIES": source_objects}
+        git(ROOT, "read-tree", target["commit"], env=env)
+        for p in m["patches"]:
+            rc, _, _ = git(ROOT, "apply", "--cached", "-", data=inputs[p["file"]], env=env, codes=(0, 1, 128))
+            need(rc == 0, "exact replay failed: " + p["id"])
+        conflicts = len(git(ROOT, "ls-files", "--unmerged", "-z", env=env)[1].split(b"\0")) - 1
+        need(not conflicts, "unresolved patch conflicts")
+        source_tree = text(ROOT, "write-tree", env=env)
+        # The only differences from the full release are the committed driver,
+        # boundary, queues and frozen test overlay already validated by snapshot/boundary.
+        rows = git(ROOT, "diff-tree", "-r", "--no-renames", "--name-status", "-z", source_tree, head, env=env)[1].split(b"\0")[:-1]
+        deltas = set(zip(rows[::2], rows[1::2])) ^ {(b"A", p.encode()) for p in inputs}
+        need(not deltas, f"exact boundary failed: {len(deltas)} unknown or missing deltas")
+        return dict(result="PASS", unknown_deltas=len(deltas), conflicts=conflicts, source_tree=source_tree)
+
+
+def preflight(opts):
+    need(Path(text(ROOT,"rev-parse","--show-toplevel")) == ROOT, "not at the driver checkout")
+    head = rev(ROOT,"HEAD^{commit}")
+    # Selection uses published pins. Trust none of the working bytes to execute a stage.
+    data = safe_path(ROOT,MANIFEST).read_bytes(); m = parse(data)
+    replay = "--replay" in opts
+    if replay:
+        r = m["replay"]; target = r["to"]
+        need((opts['--replay'],opts['--target']) == (r['from']['tag'],target['tag']), "unsupported replay pair")
+    else:
+        target = next((x for x in m["targets"] if x["tag"] == opts["--target"]),None)
+        need(target, "target is not an allowed normal upgrade tag")
+    inputs = snapshot(head)
+    need(inputs[MANIFEST] == data, "manifest changed during preflight"); boundary(m,inputs)
+    need(rev(ROOT,m["auditHead"]+"^{commit}") == m["auditHead"], "missing audit head")
+    local_tag(m["base"]); present = local_tag(target, required=replay)
+    if replay:
+        local_tag(r["from"])
+        need(text(ROOT,"merge-base",r['startCommit'],target['commit']) == r['from']['commit'], "historical merge base differs")
+        need(text(ROOT,"show","-s","--format=%P",r['referenceMerge']).split() == [r['startCommit'],target['commit']], "historical parents differ")
+        need(rev(ROOT,r['referenceMerge']+'^{tree}') == r['referenceTree'], "reference tree differs")
+        reviewed = tree_entries(ROOT,r['referenceTree'],*[x['path'] for x in r['resolutions']]); objects = set()
+        for x in r['resolutions']:
+            need(reviewed.get(x['path']) == x['resolved'], "resolution differs from historical tree: " + x['path'])
+            objects.update(s['blob'] for k,s in x.items() if k != 'path' and s)
+        check = git(ROOT,"cat-file","--batch-check=%(objecttype)",data=("\n".join(sorted(objects))+"\n").encode())[1]
+        need(check.splitlines() == [b"blob"]*len(objects), "replay is missing pinned blob objects")
+    path = opts.get('--bun') or shutil.which('bun'); need(path, "Bun is not available")
+    bun = Path(path).resolve(strict=True)
+    need(bun.is_file() and os.access(bun,os.X_OK) and filesha(bun)==BUN_SHA, "Bun executable digest mismatch")
+    need(run([bun,"--version"],cwd="/",seconds=10)[1].strip()==b"1.4.4", "Bun version mismatch")
+    scratch = Path(os.environ.get('OMP_UPGRADE_SCRATCH_ROOT',DEFAULT_RUNS))
+    need(scratch.is_absolute() and scratch.resolve()==scratch and not scratch.is_relative_to(ROOT), "unsafe scratch root")
+    ancestor = scratch
+    while not ancestor.exists(): ancestor = ancestor.parent
+    need(ancestor.is_dir() and os.access(ancestor,os.W_OK|os.X_OK), "scratch root unavailable")
+    disk([scratch])
+    need(all(os.access(p,os.X_OK) for p in ('/usr/bin/bwrap','/usr/bin/rsync')), "sandbox or dependency copier unavailable")
+    deps = safe_path(ROOT,'node_modules'); need(deps.is_dir(), "missing staged node_modules")
+    addons = sorted(safe_path(ROOT,NATIVE).glob('pi_natives.linux-x64*.node'))
+    need(addons and all(p.is_file() and p.resolve()==p for p in addons), "missing or unsafe staged Linux x64 native addon")
+    series = r['compatPatches'] if replay else m['patches']
+    plan = dict(mode='replay' if replay else 'normal',target=target,driver_revision=head,
+                acquisition='local pinned objects' if present else 'pending explicit upstream tag fetch',
+                patch_ids=[p['id'] for p in series],toolchain=dict(version='1.4.4',sha256=BUN_SHA),
+                planned_stages=['acquire','historical-merge','historical-resolve','reference-overlay'] if replay else ['acquire'])
+    plan['planned_stages'] += ['patches','prerequisites','build','smoke','compatibility','source-integrity']
+    if not replay:
+        need(m["release"]["version"].split("-", 1)[0] == target["tag"][1:], "release version does not match upstream target")
+        plan["release_version"] = m["release"]["version"]
+        plan["disabled_patch"] = m["release"]["disabledPatch"]
+        plan["exact_boundary"] = exact_boundary(m, inputs, target, head)
+    if replay:
+        plan['replay'] = {key:r[key] for key in ('from','startCommit','referenceMerge','referenceTree','nonConflictOverlay')}
+    return m, inputs, plan, bun, scratch, addons, present
+
+
+def patch(cwd, item, inputs):
+    raw = inputs[item['file']]; label = item.get('id','non-conflict-overlay')
+    status, metadata, _ = git(cwd,'apply','--numstat','-z','-',data=raw,codes=(0,1,128))
+    need(status == 0, "invalid patch (paths unreadable): " + label)
+    names = [row.split(b'\t',2)[2].decode() for row in metadata.split(b'\0') if row]
+    need(names and all(rel(n) for n in names), "invalid paths in patch: "+label)
+    for flags in (['--check','--index'], ['--index']):
+        rc,_,err = git(cwd,'apply',*flags,'-',data=raw,codes=(0,1,128))
+        if rc:
+            paths = [n for n in names if n.encode() in err] or names
+            fail(f"patch {label} failed on: " + ", ".join(paths))
+
+
+def private_env(run_dir, bun):
+    env = {**SAFE, 'PATH':str(bun.parent)+':/usr/bin:/bin','HOME':str(run_dir/'home'),
+           'TMPDIR':str(run_dir/'tmp'),'BUN_COMPILE_EXECUTABLE_PATH':str(bun),'BUN_CONFIG_NO_INSTALL':'1',
+           'BUN_INSTALL_CACHE_DIR':str(run_dir/'cache/bun'),'NO_COLOR':'1','DO_NOT_TRACK':'1'}
+    for key,dirname in [('XDG_CONFIG_HOME','config'),('XDG_DATA_HOME','data'),('XDG_STATE_HOME','state'),('XDG_CACHE_HOME','cache'),('XDG_RUNTIME_DIR','runtime'),('PI_CODING_AGENT_DIR','agent')]:
+        env[key]=str(run_dir/dirname)
+    for key in ('HOME','TMPDIR','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_STATE_HOME','XDG_CACHE_HOME','XDG_RUNTIME_DIR','PI_CODING_AGENT_DIR'):
+        Path(env[key]).mkdir(mode=0o700)
+    return env
+
+
+def acquire(db, work, m, plan, present, run_dir):
+    target = plan['target']; ref = 'refs/tags/'+target['tag']; dest='refs/stronk/targets/'+target['tag']
+    git(run_dir,'init','--bare','--template=',str(db))
+    # Local upload-pack transfers objects into an independent database, never alternates or hard links.
+    if plan['mode']=='replay':
+        r=m['replay']; src=str(ROOT); ref=r['referenceMerge']; dest='refs/stronk/replay/reference'; start=r['startCommit']
+    else:
+        src=str(ROOT) if present else UPSTREAM; start=target['commit']
+    git(db,'fetch','--no-tags','--no-write-fetch-head','--no-recurse-submodules','--no-auto-maintenance',
+        src,ref+':'+dest,env={**SAFE,'GIT_ALLOW_PROTOCOL':'file' if src!=UPSTREAM else 'https'},seconds=900,watch=[run_dir])
+    expected=m['replay']['referenceMerge'] if plan['mode']=='replay' else start
+    need(rev(db,dest+'^{commit}')==expected, "acquired ref does not match manifest pin")
+    need(not (db/'objects/info/alternates').exists(), "scratch object store is not independent")
+    git(db,'worktree','add','--quiet','--detach',str(work),start,seconds=180,watch=[run_dir]);need(rev(work,'HEAD')==start,"detached checkout identity differs")
+    need(git(work,'symbolic-ref','-q','HEAD',codes=(0,1))[0]==1,"candidate HEAD is not detached")
+
+
+def require_source(work, tree):
+    # Generators may restore identical bytes but with a new timestamp. Refresh scratch stat data
+    # before comparing; never stage working bytes or replace the recorded source tree.
+    git(work,'update-index','-q','--refresh',codes=(0,1))
+    need(text(work,'write-tree') == tree and git(work,'diff-files','--quiet','--no-ext-diff','--',codes=(0,1))[0]==0,
+         'candidate tracked content or index changed')
+
+
+def prep_dependencies(work, run_dir, addons):
+    dest=safe_path(work,'node_modules'); need(not dest.exists(),"candidate owns node_modules")
+    # Only stage the dependency graph, never HOME, dot-env, Git metadata or the caller's caches.
+    dest.mkdir(); src=ROOT/'node_modules'
+    exclusions = ('.git', '.cache', '.env', '.env.*', '.npmrc', '.bunfig.toml')
+    run(['/usr/bin/rsync','-rlpt',*['--exclude='+n for n in exclusions],
+         '--include=/.bin','--include=/.bun','--exclude=/.*','--',str(src)+'/',str(dest)+'/'],
+        seconds=600,watch=[run_dir])
+    for folder, dirs, files in os.walk(dest, followlinks=False):
+        for name in dirs+files:
+            p=Path(folder)/name
+            if p.is_symlink():
+                need(not os.path.isabs(os.readlink(p)) and p.resolve().is_relative_to(work),"unsafe staged dependency link")
+            else:
+                st=p.stat();need(stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode),"special file in staged dependencies")
+                p.chmod(st.st_mode & ~0o222)
+    dest.chmod(0o555)
+    for p in addons:
+        d=safe_path(work,NATIVE+'/'+p.name);need(not d.exists(),"native addon collides with candidate input")
+        shutil.copyfile(p,d);d.chmod(0o444)
+
+
+def sandbox(work,bun,helper,argv,*,writable=False,seconds=60,watch=()):
+    # No host HOME, network route, service sockets, or accessible caller Git database.
+    args=['/usr/bin/bwrap','--die-with-parent','--new-session','--unshare-all','--ro-bind','/usr','/usr',
+          '--symlink','usr/bin','/bin','--symlink','usr/lib','/lib','--symlink','usr/lib64','/lib64',
+          '--proc','/proc','--dev','/dev','--tmpfs','/tmp','--dir','/tmp/home',
+          '--bind' if writable else '--ro-bind',str(work),'/src','--ro-bind',str(work/'node_modules'),'/src/node_modules',
+          '--ro-bind',str(work/'.git'),'/src/.git','--ro-bind',str(helper),'/driver/check.ts',
+          '--ro-bind',str(bun),'/pinned/bin/bun','--chdir','/src','--clearenv']
+    for addon in (work/NATIVE).glob('pi_natives.linux-x64*.node'):
+        args.extend(['--ro-bind',str(addon),'/src/'+NATIVE+'/'+addon.name])
+    for k,v in dict(HOME='/tmp/home',PATH='/pinned/bin:/usr/bin:/bin',TMPDIR='/tmp',XDG_CACHE_HOME='/tmp/cache',
+                    XDG_CONFIG_HOME='/tmp/config',XDG_DATA_HOME='/tmp/data',XDG_STATE_HOME='/tmp/state',PI_CODING_AGENT_DIR='/tmp/agent',
+                    LANG='C.UTF-8',NO_COLOR='1',BUN_CONFIG_NO_INSTALL='1',BUN_COMPILE_EXECUTABLE_PATH='/pinned/bin/bun').items():
+        args.extend(['--setenv',k,v])
+    return run([*args,'--',*argv],cwd=work,seconds=seconds,watch=watch)
+
+
+def suite_result(rc, output, duration):
+    need(duration < 30, "compatibility suite reached the 30s limit")
+    stream=output.decode(errors='replace'); lines=stream.splitlines()
+    headers=re.findall(r'^'+re.escape(SUITE)+r'/([\w-]+\.test\.ts):$',stream,re.M)
+    if rc or '(fail)' in stream:
+        # Report reviewed test paths and the specific planted-break signal, not unsanitized program output.
+        failed=[]; current=None
+        for line in lines:
+            if line.startswith(SUITE+'/') and line.endswith('.test.ts:'):
+                current=Path(line[:-1]).name
+            if line.startswith('(fail)') and current in FILES and current not in failed: failed.append(current)
+        why = ': active eval is missing its enabled computer prelude' if 'error: active eval is missing its enabled computer prelude' in stream else ''
+        fail('compatibility suite failed: '+(', '.join(failed) or 'runner error')+why)
+    need(len(headers)==7 and set(headers)==FILES,"compatibility file set differs")
+    # Require a passing test in each file, not seven passes redistributed across fewer cases.
+    chunks=re.split(r'(?m)^'+re.escape(SUITE)+r'/[\w-]+\.test\.ts:$',stream)[1:]
+    need(all(re.search(r'^\(pass\) ',chunk,re.M) for chunk in chunks),"file without a passing test")
+    need(re.search(r'(?m)^\s*7 pass\s*\n\s*0 fail\s*\n(?:\s*\d+ expect\(\) calls\s*\n)?Ran 7 tests across 7 files\.',stream)
+         and not re.search(r'(?m)^\((?:skip|todo)\)|^\s*[1-9]\d* (?:skip|todo)',stream), "non-green or incomplete test summary")
+    return dict(files=sorted(FILES),passed=7,failed=0,skipped=0,wall_time_sec=round(duration,6))
+
+
+def check_coordinator(work, inputs):
+    # The committed seven tests use Bun only as a coordinator. Each body enters the L1 harness's
+    # private bwrap filesystem/PID/network namespace before importing candidate runtime modules.
+    # Don't nest bwrap (unprivileged nested user namespaces need not be permitted), or fake its sentinel.
+    # Reject startup overrides which could load candidate code into that outer coordinator instead.
+    import tomllib
+    config = safe_path(work,'bunfig.toml')
+    if config.exists():
+        cfg=tomllib.loads(config.read_text()); test=cfg.get('test',{})
+        need(set(cfg) <= {'telemetry','install','loader','test','run'} and set(test) <= {'pathIgnorePatterns'}, 'unreviewed Bun coordinator startup configuration')
+        need(set(cfg.get('loader',{})).isdisjoint({'.ts','.json','.js','.tsx'}), 'unexpected Bun test loader')
+    for p in ((work/SUITE), *(work/SUITE).parents):
+        if not p.is_relative_to(work):
+            break
+        need(not any((p/n).exists() for n in ('.env','.env.local','.env.test','.env.test.local')), 'unreviewed test environment file')
+        if p != work:
+            need(not (p/'bunfig.toml').exists(), 'unexpected nested Bun test configuration')
+    suite_root=safe_path(work,SUITE);need(not suite_root.exists(), 'candidate already contains the test overlay')
+    for p,data in inputs.items():
+        if p.startswith(SUITE+'/'):
+            dest=safe_path(work,p);dest.parent.mkdir(parents=True,exist_ok=True)
+            with dest.open('xb') as f: f.write(data)
+            dest.chmod(0o444)
+
+
+def pristine(work, tree, inputs, overlay):
+    require_source(work,tree)
+    names = {p.decode() for p in git(work,'ls-files','--others','--exclude-standard','-z')[1].split(b'\0') if p}
+    expected = {n for n in inputs if n.startswith(SUITE+'/')} if overlay else set()
+    need(not names-expected, "unexpected untracked candidate source")
+    if overlay:
+        suite = safe_path(work,SUITE)
+        actual = {p.relative_to(work).as_posix() for p in suite.rglob('*') if not p.is_dir() or p.is_symlink()}
+        need(actual == expected and all(safe_path(work,n).read_bytes()==inputs[n] for n in expected), "compatibility overlay changed")
+
+
+@contextmanager
+def stage(receipt, name):
+    start=time.monotonic(); info={'stage':name,'passed':False}; receipt['stage_outcomes'].append(info)
+    print('upgrade-omp: '+name, file=sys.stderr, flush=True)
+    try:
+        yield
+        info['passed']=True
+    finally:
+        info['elapsed_sec']=round(time.monotonic()-start,6)
+
+
+def execute(pre, run_dir, receipt):
+    m,inputs,plan,selected_bun,_,addons,present=pre
+    work=run_dir/'candidate'; db=run_dir/'objects.git'; target=plan['target']; r=m['replay']; replay=plan['mode']=='replay'
+    with stage(receipt,'acquire'):
+        driver=run_dir/'driver'
+        for n,data in inputs.items():
+            dst=driver/n; dst.parent.mkdir(parents=True,exist_ok=True);dst.write_bytes(data);dst.chmod(0o444)
+        bindir=run_dir/'bin'; bindir.mkdir(); bun=bindir/'bun';shutil.copyfile(selected_bun,bun);bun.chmod(0o555)
+        need(filesha(bun)==BUN_SHA,"copied toolchain differs from pin")
+        env=private_env(run_dir,bun);acquire(db,work,m,plan,present,run_dir)
+    if replay:
+        ours,theirs=r['startCommit'],target['commit']
+        with stage(receipt,'historical-merge'):
+            need(text(db,'merge-base',ours,theirs)==r['from']['commit'] and text(db,'show','-s','--format=%P',r['referenceMerge']).split()==[ours,theirs], 'scratch historical ancestry mismatch')
+            # The pinned stage rows came from merge-tree in a bare repository without
+            # checkout attributes. Otherwise six CHANGELOG conflicts auto-union away.
+            empty_tree = git(db,'hash-object','-w','-t','tree','--stdin',data=b'')[1].decode().strip()
+            status=git(work,'-c','user.name=Offline replay','-c','user.email=replay@invalid.example',
+                       '-c','rerere.enabled=false','merge','--no-ff','--no-commit',theirs,
+                       env={**SAFE,'GIT_ATTR_SOURCE':empty_tree},codes=(0,1),seconds=180,watch=[run_dir])[0]
+            raw=git(work,'ls-files','--unmerged','-z')[1]; actual={}
+            for row in raw.split(b'\0'):
+                if not row: continue
+                left,p=row.decode().split('\t',1); mode,oid,n=left.split(); side_name={'1':'base','2':'ours','3':'theirs'}[n]
+                actual.setdefault(p,{'base':None,'ours':None,'theirs':None})[side_name]={'mode':mode,'blob':oid}
+            receipt['conflict_count']=len(actual)
+            need(status==1 and sha(raw)==r['conflictStagesSha256'] and rev(work,'MERGE_HEAD')==theirs, 'historical conflict stages differ')
+            need(actual=={x['path']:{k:x[k] for k in ('base','ours','theirs')} for x in r['resolutions']}, 'unexpected or missing conflict path/mode/blob')
+        with stage(receipt,'historical-resolve'):
+            paths=b''.join(p.encode()+b'\0' for p in actual)
+            git(work,'restore','--source='+r['referenceTree'],'--staged','--worktree','--pathspec-from-file=-','--pathspec-file-nul',data=paths)
+            need(not git(work,'ls-files','--unmerged','-z')[1], 'unresolved replay index stages')
+        with stage(receipt,'reference-overlay'):
+            patch(work,r['nonConflictOverlay'],inputs)
+            historical=text(work,'write-tree');need(historical==r['referenceTree'], 'historical reference tree mismatch');receipt['historical_tree']=historical
+    with stage(receipt,'patches'):
+        queue=r['compatPatches'] if replay else m['patches']
+        for p in queue:
+            patch(work,p,inputs);receipt['applied_patch_ids'].append(p['id'])
+        tree=text(work,'write-tree');receipt['candidate_tree']=tree
+        if replay: receipt['adapted_tree']=tree
+        pristine(work,tree,inputs,False)
+    with stage(receipt,'prerequisites'):
+        prep_dependencies(work,run_dir,addons)
+        helper=driver/HELPER
+        sandbox(work,bun,helper,['/pinned/bin/bun','/driver/check.ts'],watch=[run_dir])
+        artifact=safe_path(work,ARTIFACT);need(not artifact.exists(),'artifact already exists before build')
+    with stage(receipt,'build'):
+        sandbox(work,bun,helper,m['verification']['buildArgv'],writable=True,seconds=900,watch=[run_dir])
+        artifact=safe_path(work,ARTIFACT)
+        need(artifact.is_file() and artifact.stat().st_nlink==1 and os.access(artifact,os.X_OK) and artifact.stat().st_size>0, 'fresh executable artifact missing')
+        receipt['artifact_sha256']=filesha(artifact);pristine(work,tree,inputs,False)
+    with stage(receipt,'smoke'):
+        exe='/src/'+ARTIFACT
+        ver=sandbox(work,bun,helper,[exe,'--version'],seconds=30)[1].decode().strip()
+        expected = target['tag'][1:] if replay else plan['release_version']
+        need(ver in (expected, 'omp/'+expected), 'built binary version does not match the selected release')
+        help_text=sandbox(work,bun,helper,[exe,'--help'],seconds=30)[1].lower()
+        need(b'usage' in help_text and len(help_text)>100,'built binary produced unusable help')
+        receipt['version']=expected
+    with stage(receipt,'compatibility'):
+        check_coordinator(work,inputs)
+        pristine(work,tree,inputs,True)
+        start=time.monotonic();rc,out,err=run(m['verification']['testArgv'],cwd=work,env=env,seconds=30,codes=range(256),watch=[run_dir]);elapsed=time.monotonic()-start
+        receipt['compatibility']=suite_result(rc,out+b'\n'+err,elapsed)
+    with stage(receipt,'source-integrity'):
+        pristine(work,tree,inputs,True)
+        need(filesha(safe_path(work,ARTIFACT))==receipt['artifact_sha256'],'built artifact changed during smoke/tests')
+        need(rev(work,'HEAD')==(r['startCommit'] if replay else target['commit']), 'candidate HEAD changed')
+
+
+def main():
+    started=time.monotonic(); run_dir=None; attempted=False
+    receipt={'result':'FAILED','stage_outcomes':[],'elapsed_sec':0,'conflict_count':0,'toolchain_sha256':None,'artifact_sha256':None,'candidate_tree':None,'applied_patch_ids':[]}
+    try:
+        opts=arguments(sys.argv[1:]); pre=preflight(opts);plan=pre[2]
+        if opts.get('--dry-run'):
+            result = 'PASS' if 'exact_boundary' in plan else 'PLAN'
+            print(json.dumps({'result':result,**plan},indent=2));return 0
+        receipt.update(mode=plan['mode'],target=plan['target'],driver_revision=plan['driver_revision'],toolchain_sha256=BUN_SHA)
+        attempted=True; os.umask(0o077); scratch=pre[4];scratch.mkdir(mode=0o700,parents=True,exist_ok=True)
+        run_dir=Path(tempfile.mkdtemp(dir=scratch,prefix='upgrade-')); receipt['run_id']=run_dir.name
+        execute(pre,run_dir,receipt); receipt['result']='VERIFIED';code=0
+    except Refusal as e:
+        receipt['error']=str(e);code=1 if attempted else 2
+    except (Exception, KeyboardInterrupt) as e:
+        receipt['error']='invalid input or unavailable prerequisite: '+type(e).__name__;code=1 if attempted else 2
+    receipt['elapsed_sec']=round(time.monotonic()-started,6)
+    if run_dir:
+        try:
+            pending = run_dir/'receipt.tmp'
+            pending.write_text(json.dumps(receipt,indent=2)+'\n')
+            pending.replace(run_dir/'receipt.json')
+        except OSError:
+            receipt.update(result='FAILED',error='could not persist run receipt');code=1
+    print(json.dumps(receipt,indent=2));return code
+
+
+if __name__=='__main__':
+    sys.exit(main())
