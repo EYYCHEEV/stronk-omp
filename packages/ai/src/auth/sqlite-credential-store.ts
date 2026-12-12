@@ -513,6 +513,8 @@ export interface SqliteAuthCredentialStoreOptions {
  */
 export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#db: Database;
+	/** Durable OAuth row ids belong to one database, not just a provider name. */
+	readonly accountStoreIdentity: string | object;
 	readonly #borrowConnection: boolean;
 	readonly #statements: Statement[] = [];
 	#cipher: CredentialCipher | undefined;
@@ -562,6 +564,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	constructor(db: Database, options: SqliteAuthCredentialStoreOptions = {}) {
 		this.#db = db;
+		this.accountStoreIdentity = db.filename && db.filename !== ":memory:" ? path.resolve(db.filename) : db;
 		this.#borrowConnection = options.borrowConnection === true;
 		this.#cipher = options.cipher;
 		this.#encrypt = options.encrypt === true && options.cipher !== undefined;

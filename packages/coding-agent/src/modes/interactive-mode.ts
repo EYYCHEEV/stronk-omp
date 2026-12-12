@@ -50,6 +50,7 @@ import { CollabController } from "../collab/controller";
 import type { CollabHost } from "../collab/host";
 import {
 	formatModelStringWithRouting,
+	modelSelectorProviderHint,
 	type ResolvedModelRoleValue,
 	resolveExactModelIdentity,
 	resolveModelRoleValue,
@@ -156,7 +157,7 @@ import type { SessionWorktree } from "../worktree/backend";
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { formatCoarseDuration } from "./view-model/chrome/format";
-import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
+import type { DictationTarget, MicCursor, SttCallbacks, STTController, SttState } from "../stt";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
 
 import {
@@ -172,8 +173,7 @@ import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/p
 import { resolveToCwd } from "../tools/path-utils";
 import type { StreamFrameSource } from "../stream/paint-encoder";
 import { StreamPublisher } from "../stream/publisher";
-import { newRecordingPath, SessionRecorder } from "../stream/recording";
-import { StreamRedactor } from "../stream/redactor";
+import type { SessionRecorder } from "../stream/recording";
 import {
 	type ConfiguredThinkingLevel,
 	shortenEmbeddedPaths,
@@ -186,7 +186,6 @@ import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../
 import { createTodoHudStateData, getTodoHudVisibility, TODO_HUD_STATE_CUSTOM_TYPE } from "../tools/todo";
 import { isClosedTodo, type TodoItem, type TodoPhase } from "../tools/details/todo";
 import type { SpotlightDetails } from "../tools/details/spotlight";
-import { readArtifactText } from "../spotlight/sink";
 import { hasSpotlightOriginal } from "./view-model/overlays/spotlight-sheet";
 import { vocalizer } from "../tts/vocalizer";
 
@@ -231,13 +230,11 @@ import {
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleStateEnabled,
 } from "../utils/title-generator";
-import {
-	aggregateVibeWorkerTokensPerSecond,
-	type VibeOwnerScope,
-	type VibeParentSession,
-	VibeSessionRegistry,
-} from "../vibe/runtime";
 
+import type { VibeOwnerScope, VibeParentSession } from "../vibe/runtime";
+import { vibeRegistry as getVibeRegistry, currentVibeRegistry } from "../vibe/registry-access";
+import { VIBE_LIFECYCLE_CUSTOM_TYPE } from "../vibe/lifecycle";
+import type { LinkReply } from "../ui/overlays/pickers/link-browser";
 import type { VersionUpdate } from "./view-model/prompt/welcome";
 import type { HookSelectorSlider } from "./view-model/overlays/hook-selector";
 import type { RewindOpen } from "./view-model/overlays/rewind-selector";
@@ -479,17 +476,9 @@ import {
 	type WorkingSpec,
 } from "../ui/dock";
 import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
-import { CodexResetFireworks, FIREWORKS_SHEET } from "../ui/overlays/panels/codex-reset-fireworks";
 import { ErrorBanner, type ErrorBannerAction } from "../ui/overlays/panels/error-banner";
-import { PlanReview, planReviewSheet } from "../ui/overlays/panels/plan-review";
-import { SpotlightSheet, spotlightOverlay } from "../ui/overlays/panels/spotlight-sheet";
 import { renderAssistantText } from "../ui/transcript/messages/assistant-message";
 import { setActiveTodoDescriptions } from "../ui/tools/todo";
-import { PlanReviewModel } from "../ui/overlays/panels/plan-review-model";
-import { PLAN_SAVE_SHEET, PlanSave } from "../ui/overlays/panels/plan-save";
-import { SESSION_INFO_SHEET, SessionInfo } from "../ui/overlays/panels/session-info";
-import { JOBS_SHEET, JobsPanel } from "../ui/overlays/pickers/jobs-panel";
-import { hasExtensionLinks, LinkBrowser, type LinkReply } from "../ui/overlays/pickers/link-browser";
 import { showSheet } from "../ui/overlays/sheet";
 import {
 	type BlockOptions,
@@ -1426,7 +1415,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#pendingModelSwitch: { model: Model; thinkingLevel?: ConfiguredThinkingLevel } | undefined;
 	#pendingPlanModelSwitch = false;
 	#planModeHasEntered = false;
-	#planReview: PlanReviewModel | undefined;
+	#planReview: import("../ui/overlays/panels/plan-review-model").PlanReviewModel | undefined;
 	#planReviewOverlayHandle: OverlayHandle | undefined;
 	#sessionInfoOverlayHandle: OverlayHandle | undefined;
 	#spotlightSheetHandle: OverlayHandle | undefined;
@@ -1769,9 +1758,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.statusLine.onResetExpiryNotice = notice => this.showWarning(notice);
 		this.statusLine.setAutoCompactEnabled(session.autoCompactionEnabled);
 		this.statusLine.setModes({
-			vibeWorkerTokenRate: () => aggregateVibeWorkerTokensPerSecond(this.session.getAgentId() ?? MAIN_AGENT_ID),
+			vibeWorkerTokenRate: () => currentVibeRegistry ? (require("../vibe/runtime") as typeof import("../vibe/runtime")).aggregateVibeWorkerTokensPerSecond(this.session.getAgentId() ?? MAIN_AGENT_ID) : null,
 		});
 		this.statusLine.onCodexResetFireworks = event => {
+			const { CodexResetFireworks, FIREWORKS_SHEET } = (require("../ui/overlays/panels/codex-reset-fireworks") as typeof import("../ui/overlays/panels/codex-reset-fireworks"));
 			if (this.#fireworks) return;
 			const startedAt = Date.now();
 			this.#fireworks = showSheet(
@@ -2085,11 +2075,19 @@ export class InteractiveMode implements InteractiveModeContext {
 			getModelRole: (role: string) =>
 				this.settings.getProjectModelRole(role) ?? this.settings.getGlobalModelRole(role),
 		};
-		const role = resolveModelRoleValue(roles.getModelRole("default"), this.session.modelRegistry.getAvailable(), {
+		const roleValue = roles.getModelRole("default");
+		if (!roleValue) return;
+		const registry = this.session.modelRegistry;
+		const provider = modelSelectorProviderHint(roleValue);
+		// Prepaint is a hint. Never force a global search or cache a fuzzy provider-local winner.
+		const available = registry.hasComposedCatalog ? registry.getAvailable() : provider ? registry.getAvailableForProviders(new Set([provider])) : undefined;
+		if (!available) return;
+		const role = resolveModelRoleValue(roleValue, available, {
 			settings: this.settings,
 			roleLookup: roles,
 		});
 		const model = role.model;
+		if (!registry.hasComposedCatalog && model && formatModelStringWithRouting(model) !== roleValue) return;
 		// Without a resolvable default the next launch picks a fallback: keep the previous prediction.
 		if (!model) return;
 		const project = getProjectDir();
@@ -2555,7 +2553,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				sessionId: this.sessionManager.getSessionId(),
 				title: path.basename(streamCwd),
 				frames: this.#frameSource(),
-				loadRedactor: () => StreamRedactor.load(streamCwd, cfgStreamRedactPatterns.get(this.settings)),
+				loadRedactor: async () => (await import("../stream/redactor")).StreamRedactor.load(streamCwd, cfgStreamRedactPatterns.get(this.settings)),
 				onStatus: status => this.statusLine.setModes({ stream: status ?? undefined }),
 				onChat: message => {
 					const chat = truncateToWidth(
@@ -2571,7 +2569,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#eventBusUnsubscribers.push(
 				cfgStreamRedactPatterns.listen(this.settings, async patterns => {
 					const load = ++redactorLoads;
-					const redactor = await StreamRedactor.load(streamCwd, patterns);
+					const redactor = await (await import("../stream/redactor")).StreamRedactor.load(streamCwd, patterns);
 					if (load === redactorLoads) this.#streamPublisher?.setRedactor(redactor);
 				}),
 			);
@@ -2738,9 +2736,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.composer.warmAutocomplete();
 			this.session.prewarmModelConnection();
 			if (!$env.PI_NO_TITLE && !this.sessionManager.getSessionName()) this.#inputController.prewarmTinyTitleModel();
-			this.#selectorController
-				.warmModelPicker(this.#dialogLifetime.signal)
-				.catch(error => logger.warn("Model picker prewarm failed", { error: String(error) }));
 		};
 		this.#cancelStartupBackground = cancel;
 		timer = setTimeout(run, STARTUP_BACKGROUND_QUIET_MS).unref();
@@ -3973,6 +3968,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#linkBrowser || this.#linkSchemes.length === 0) return false;
 		const runner = this.viewSession.extensionRunner;
 		const replies = signal<readonly LinkReply[]>(this.#linkReplies());
+		const { hasExtensionLinks, LinkBrowser } = (require("../ui/overlays/pickers/link-browser") as typeof import("../ui/overlays/pickers/link-browser"));
 		if (!hasExtensionLinks(replies.peek(), this.#linkSchemes)) return false;
 		const schemes = this.#linkSchemes;
 		const handle = this.shell.overlays.show(
@@ -4429,7 +4425,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	async #quiesceVibeForSessionSwitch(): Promise<void> {
 		const ownerScope = this.#vibeModeOwnerScope;
 		if (!this.vibeModeEnabled || !ownerScope) return;
-		await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
+		await getVibeRegistry().suspendScope(ownerScope, this.session.asyncJobManager);
 		this.#vibeScopeSuspendedForSwitch = true;
 	}
 
@@ -4594,7 +4590,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#vibeModePreviousTools = undefined;
 			this.#vibeModeOwnerScope = undefined;
 			if (ownerScope && !options?.vibeScopeAlreadySuspended) {
-				await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
+				await getVibeRegistry().suspendScope(ownerScope, this.session.asyncJobManager);
 			}
 			this.#updateVibeModeStatus();
 		}
@@ -4609,9 +4605,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#guidedGoalInterviewActive = false;
 		const sessionContext = this.sessionManager.buildSessionContext();
 		const vibeSession = this.#vibeParentSession();
-		const targetVibeScope = VibeSessionRegistry.global().ownerScope(vibeSession);
+		const targetVibeScope = this.vibeModeEnabled ? getVibeRegistry().ownerScope(vibeSession) : undefined;
 		const preserveVibe =
-			this.vibeModeEnabled &&
+			targetVibeScope !== undefined &&
 			sessionContext.mode === "vibe" &&
 			this.#vibeModeOwnerScope?.ownerId === targetVibeScope.ownerId &&
 			this.#vibeModeOwnerScope.parentSessionId === targetVibeScope.parentSessionId &&
@@ -4624,7 +4620,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			vibeScopeAlreadySuspended,
 			restorePlanModel: Object.keys(sessionContext.models).length === 0,
 		});
-		await VibeSessionRegistry.global().rehydrate(vibeSession);
+		if (currentVibeRegistry || (vibeSession.getSessionFile() && this.sessionManager.getEntries().some(
+			entry => entry.type === "custom" && entry.customType === VIBE_LIFECYCLE_CUSTOM_TYPE,
+		))) {
+			await getVibeRegistry().rehydrate(vibeSession);
+		}
 		if (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused") {
 			if (!cfgGoalEnabled.get(this.session.settings)) {
 				this.session.goalRuntime.clearAccounting();
@@ -5016,6 +5016,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const onClose = dialogOptions?.onClose;
 		this.#planReviewOnHide = onClose ? () => onClose(picked) : undefined;
 		const externalEditorKey = this.keybindings.keysFor("app.editor.external")[0];
+		const { PlanReviewModel } = (require("../ui/overlays/panels/plan-review-model") as typeof import("../ui/overlays/panels/plan-review-model"));
 		const model = new PlanReviewModel(
 			planContent,
 			{
@@ -5045,6 +5046,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			{ theme: currentTheme, size: () => this.shell.size() },
 		);
 		this.#planReview = model;
+		const { PlanReview, planReviewSheet } = (require("../ui/overlays/panels/plan-review") as typeof import("../ui/overlays/panels/plan-review"));
 		this.#planReviewOverlayHandle = showSheet(this.shell, planReviewSheet(model), () => jsx(PlanReview, { model }), {
 			mouse: "any",
 		});
@@ -5268,6 +5270,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		const { promise, resolve } = Promise.withResolvers<PlanSaveOverlayResult | undefined>();
 		let result: PlanSaveOverlayResult | undefined;
+		const { PLAN_SAVE_SHEET, PlanSave } = (require("../ui/overlays/panels/plan-save") as typeof import("../ui/overlays/panels/plan-save"));
 		const handle = showSheet(
 			this.shell,
 			PLAN_SAVE_SHEET,
@@ -5679,7 +5682,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.planModeEnabled) return this.showWarning("Exit plan mode first.");
 		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
 
-		const vibeRegistry = VibeSessionRegistry.global();
+		const vibeRegistry = getVibeRegistry();
 		const ownerScope = vibeRegistry.ownerScope(this.#vibeParentSession());
 		vibeRegistry.activateScope(ownerScope);
 		// A vibe -> vibe switch passes the target's recorded pre-vibe toolset (the live one is already reduced).
@@ -5715,7 +5718,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		let killed = 0;
 		await this.session.withQueueDrainPaused(async () => {
 			if (this.session.isStreaming) await this.session.abort();
-			killed = await VibeSessionRegistry.global().killAll(this.#vibeParentSession(), this.#vibeModeOwnerScope);
+			killed = await getVibeRegistry().killAll(this.#vibeParentSession(), this.#vibeModeOwnerScope);
 			await this.session.deactivateVibeTools(this.#vibeModePreviousTools ?? []);
 			this.session.setVibeModeState(undefined);
 		});
@@ -7058,6 +7061,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	async #showSpotlightSheet(spotlight: SpotlightDetails, reduced: string): Promise<void> {
 		if (this.#spotlightSheetHandle || !hasSpotlightOriginal(spotlight)) return;
 		const sessionManager = this.viewSession.sessionManager;
+		const { SpotlightSheet, spotlightOverlay } = await import("../ui/overlays/panels/spotlight-sheet");
+		const { readArtifactText } = await import("../spotlight/sink");
 		const original = await readArtifactText(sessionManager, spotlight.original.url);
 		if (original === null) {
 			this.showWarning(`The original of this result is gone (${spotlight.original.url}).`);
@@ -7084,6 +7089,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showSessionInfo(info: string, context?: ContextUsage): void {
 		this.#hideSessionInfo();
+		const { SESSION_INFO_SHEET, SessionInfo } = (require("../ui/overlays/panels/session-info") as typeof import("../ui/overlays/panels/session-info"));
 		this.#sessionInfoOverlayHandle = showSheet(
 			this.shell,
 			SESSION_INFO_SHEET,
@@ -7145,6 +7151,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		// Output tails and pids change without events: the sheet reads the session again on this tick.
 		const tick = signal(0);
+		const { JOBS_SHEET, JobsPanel } = (require("../ui/overlays/pickers/jobs-panel") as typeof import("../ui/overlays/pickers/jobs-panel"));
 		this.#jobsSheetTimer = setInterval(() => tick.set(tick.peek() + 1), JOBS_SHEET_REFRESH_MS);
 		this.#jobsSheetHandle = showSheet(
 			this.shell,
@@ -7621,7 +7628,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showWarning("Speech-to-text is disabled. Enable it in settings: stt.enabled");
 			return undefined;
 		}
-		this.#sttController ??= new STTController({
+		this.#sttController ??= new (require("../stt/stt-controller") as typeof import("../stt/stt-controller")).STTController({
 			settings: this.settings,
 			registry: this.session.modelRegistry,
 			getSessionId: () => this.session.sessionId,
@@ -7647,7 +7654,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				if (this.#frame.dictation.peek() !== undefined) this.#frame.dictation.set(state);
 				if (state === "recording") {
 					this.#micCursor?.dispose();
-					this.#micCursor = new MicCursor(target);
+					this.#micCursor = new (require("../stt/push-to-talk") as typeof import("../stt/push-to-talk")).MicCursor(target);
 				} else if (state === "transcribing") {
 					this.#micCursor?.showTranscribing();
 				} else {
@@ -7675,6 +7682,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#recorderStarting = true;
 		const cwd = this.sessionManager.getCwd();
 		try {
+			const { SessionRecorder, newRecordingPath } = await import("../stream/recording");
+			const { StreamRedactor } = await import("../stream/redactor");
 			this.#recorder = await SessionRecorder.start({
 				frames: this.#frameSource(),
 				redactor: await StreamRedactor.load(cwd, cfgStreamRedactPatterns.get(this.settings)),

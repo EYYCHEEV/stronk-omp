@@ -478,6 +478,110 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(registry.find(provider, "fallback-model")).toBeDefined();
 	});
 
+	test("idle discovery includes configured, authenticated and late-registered providers but not untouched catalogs", async () => {
+		const local = "http://127.0.0.1:4893";
+		fs.writeFileSync(
+			modelsJsonPath,
+			JSON.stringify({
+				providers: {
+					"local-fixture": {
+						baseUrl: local,
+						api: "openai-completions",
+						auth: "none",
+						discovery: { type: "openai-models-list" },
+					},
+				},
+			}),
+		);
+		const fetch = vi.fn(async (input: Parameters<FetchImpl>[0]) => {
+			if (String(input) === `${local}/v1/models`)
+				return Response.json({ data: [{ id: "local-only", context_length: 32_768 }] });
+			throw new Error("offline fixture");
+		});
+		const settings = Settings.isolated({
+			modelRoles: { smol: "groq/role-model" },
+			"retry.fallbackChains": { smol: ["openai/fallback"] },
+		});
+		const target = new ModelRegistry(authStorage, modelsJsonPath, {
+			settings,
+			fetch,
+			cacheDbPath: path.join(tempDir, "scope.db"),
+		});
+		authStorage.keys.setRuntime("mistral", "test");
+		const offline = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<ReadonlySet<string> | undefined>();
+		const start = target.prepareInteractiveDiscovery(
+			() => "active-fixture",
+			async scope => {
+				entered.resolve(scope);
+				await offline.promise;
+			},
+		);
+		start();
+		try {
+			const scope = await entered.promise;
+			for (const id of ["active-fixture", "local-fixture", "ollama", "mistral", "groq", "openai"])
+				expect(scope?.has(id)).toBe(true);
+			for (const id of ["factory-droid", "web", "local", "cerebras"]) expect(scope?.has(id)).toBe(false);
+			await authStorage.credentials.set("cerebras", { type: "api_key", key: "test" });
+			register(
+				"late-extension",
+				runtime({ fetchDynamicModels: async () => [spec("extension-only")] }),
+				undefined,
+				target,
+			);
+		} finally {
+			offline.resolve();
+		}
+		await target.awaitInitialBackgroundRefresh();
+		expect(target.find("local-fixture", "local-only")?.contextWindow).toBe(32_768);
+		expect(target.find("late-extension", "extension-only")?.id).toBe("extension-only");
+		expect(fetch.mock.calls.some(([url]) => String(url).includes("cerebras"))).toBe(true);
+	});
+
+	test("a failed full catch-up can be retried without another idle replay", async () => {
+		const target = new ModelRegistry(authStorage, modelsJsonPath, {
+			settings: Settings.isolated(),
+			fetch: offlineFetch,
+			cacheDbPath: path.join(tempDir, "retry.db"),
+		});
+		const replay = vi.fn(async () => {});
+		target.prepareInteractiveDiscovery(() => "active-fixture", replay)();
+		await target.awaitInitialBackgroundRefresh();
+		const refresh = vi.spyOn(target, "refresh").mockRejectedValueOnce(new Error("fixture: full pass interrupted"));
+		await target.refreshIfStale();
+		await target.refreshIfStale();
+		expect(refresh).toHaveBeenCalledTimes(2);
+		expect(replay).toHaveBeenCalledTimes(1);
+		expect(await target.refreshIfStale()).toBe(false);
+	});
+
+	test("concurrent picker opens start idle work once, wait for it, and catch up the whole catalog once", async () => {
+		const target = new ModelRegistry(authStorage, modelsJsonPath, {
+			settings: Settings.isolated(),
+			fetch: offlineFetch,
+			cacheDbPath: path.join(tempDir, "picker.db"),
+		});
+		const gate = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const replay = vi.fn(async () => {
+			entered.resolve();
+			await gate.promise;
+		});
+		const start = target.prepareInteractiveDiscovery(() => "cerebras", replay);
+		const refresh = vi.spyOn(target, "refresh");
+		const early = target.refreshIfStale();
+		await entered.promise;
+		const during = target.refreshIfStale();
+		start();
+		gate.resolve();
+		expect(await Promise.all([early, during])).toEqual([true, true]);
+		expect(replay).toHaveBeenCalledTimes(1);
+		expect(refresh).toHaveBeenCalledTimes(1);
+		expect(await target.refreshIfStale()).toBe(false);
+		expect(target.getProviderDiscoveryState("factory-droid")).toBeDefined();
+	});
+
 	test("configured discovery suppresses extension fetchDynamicModels for the same provider", async () => {
 		const provider = "runtime-configured-provider";
 		const configured = withConfig(

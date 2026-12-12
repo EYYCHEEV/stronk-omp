@@ -14,6 +14,7 @@ import {
 	assertArchivePathString,
 	formatArchivePathForError,
 	normalizeArchiveEntryPath,
+	rejectUnsafeMemberPath,
 	normalizeArchiveLookupPath,
 } from "./paths";
 import type { ByteSource } from "./source";
@@ -460,6 +461,7 @@ function renameOldGnuEntries(
 }
 
 function applyOldGnuNameRecords(
+	strict: boolean,
 	data: Uint8Array,
 	entries: Map<string, ArchiveIndexEntry>,
 	pendingLinks: Map<ArchiveIndexEntry, PendingTarLink>,
@@ -482,6 +484,7 @@ function applyOldGnuNameRecords(
 				"old-GNU target path",
 				limits,
 			);
+			if (strict) { rejectUnsafeMemberPath(source); rejectUnsafeMemberPath(target); }
 			renameOldGnuEntries(
 				entries,
 				pendingLinks,
@@ -656,7 +659,7 @@ async function readTarEntries(
 		}
 		if (typeFlag === "N") {
 			const data = await readTarMetadata(stream, size, limits, "old-GNU name metadata");
-			applyOldGnuNameRecords(data, entries, pendingLinks, limits);
+			applyOldGnuNameRecords(options.rejectUnsafePaths === true, data, entries, pendingLinks, limits);
 			continue;
 		}
 		if (typeFlag === "x" || typeFlag === "X") {
@@ -702,6 +705,7 @@ async function readTarEntries(
 		longLink = undefined;
 		localPax = undefined;
 
+		if (options.rejectUnsafePaths) rejectUnsafeMemberPath(name);
 		const isDirectory = typeFlag === "5" || name.endsWith("/");
 		const normalizedPath = normalizeArchiveEntryPath(name);
 		if (!normalizedPath) continue;

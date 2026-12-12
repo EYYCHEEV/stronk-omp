@@ -26,9 +26,9 @@ import {
 } from "../discovery/openai-compatible";
 import { Effort, THINKING_EFFORTS } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
-import { getBundledModelReferenceIndex } from "../identity/bundled";
+import { resolveBundledModelReference } from "../identity/bundled";
 import { bareModelId } from "../identity/id";
-import { costReference, resolveModelReference } from "../identity/reference";
+import { costReference } from "../identity/reference";
 import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
 import { datedCost } from "../pricing";
@@ -710,9 +710,10 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>({
 		options.mapModel = mapModel;
 		options.filterModel = filterModel;
 	} else {
-		const references = createBundledReferenceMap<TApi>(providerId);
-		options.mapModel = (entry, defaults) => mapModel(entry, defaults, references.get(defaults.id), references);
-		if (filterModel) options.filterModel = (entry, model) => filterModel(entry, model, references);
+		let references: Map<string, ModelSpec<TApi>> | undefined;
+		const refs = () => references ??= createBundledReferenceMap<TApi>(providerId);
+		options.mapModel = (entry, defaults) => mapModel(entry, defaults, refs().get(defaults.id), refs());
+		if (filterModel) options.filterModel = (entry, model) => filterModel(entry, model, refs());
 	}
 	const fetchModels = () =>
 		fetchOpenAICompatibleModels({
@@ -756,7 +757,7 @@ function createSimpleAnthropicProviderOptions(
 	const apiKey = config?.apiKey;
 	const baseUrl = normalizeAnthropicBaseUrl(config?.baseUrl, defaultBaseUrlFallback);
 	const discoveryBaseUrl = toAnthropicDiscoveryBaseUrl(baseUrl);
-	const references = createBundledReferenceMap<"anthropic-messages">(providerId);
+	let references: Map<string, ModelSpec<"anthropic-messages">> | undefined;
 	return {
 		providerId,
 		...(apiKey && {
@@ -767,7 +768,7 @@ function createSimpleAnthropicProviderOptions(
 					baseUrl: discoveryBaseUrl,
 					headers: buildAnthropicDiscoveryHeaders(apiKey, discoveryBaseUrl),
 					mapModel: (entry, defaults) => {
-						const reference = references.get(defaults.id);
+						const reference = (references ??= createBundledReferenceMap<"anthropic-messages">(providerId)).get(defaults.id);
 						const model = mapWithBundledReference(entry, defaults, reference);
 						return {
 							...model,
@@ -942,7 +943,7 @@ function mapWithCanonicalReference(
 	defaults: ModelSpec<"openai-completions">,
 	withThinking: boolean,
 ): ModelSpec<"openai-completions"> | undefined {
-	const canonical = resolveModelReference(defaults.id, getBundledModelReferenceIndex()) as
+	const canonical = resolveBundledModelReference(defaults.id) as
 		| ModelSpec<"openai-completions">
 		| undefined;
 	if (!canonical) return undefined;
@@ -1859,7 +1860,7 @@ function buildCuratedClinePassModel(
 
 /** A bundled reference pointing back at ClinePass encodes regen fallback constants, so it counts as none. */
 function resolveClinePassUpstreamReference(id: string): ModelSpec<Api> | undefined {
-	const reference = resolveModelReference(id, getBundledModelReferenceIndex());
+	const reference = resolveBundledModelReference(id);
 	return reference && reference.provider !== "cline-pass" ? reference : undefined;
 }
 

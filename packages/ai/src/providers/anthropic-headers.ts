@@ -1,3 +1,4 @@
+import { mergeHeaders } from "./anthropic-policy";
 import { isOfficialAnthropicApiUrl, resolveAnthropicApiVersion } from "@oh-my-pi/pi-catalog/compat/anthropic";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { $env, logger } from "@oh-my-pi/pi-utils";
@@ -430,21 +431,7 @@ export function resolveAnthropicCustomHeadersForBaseUrl(
  * Undefined sources are ignored. Differently cased duplicates are removed so the
  * Headers constructor cannot join competing values comma-separated on the wire.
  */
-export function mergeHeaders(...headerSources: (Record<string, string> | undefined)[]): Record<string, string> {
-	const merged: Record<string, string> = {};
-	const keyByLower = new Map<string, string>();
-	for (const headers of headerSources) {
-		if (!headers) continue;
-		for (const [key, value] of Object.entries(headers)) {
-			const lower = key.toLowerCase();
-			const existing = keyByLower.get(lower);
-			if (existing !== undefined && existing !== key) delete merged[existing];
-			keyByLower.set(lower, key);
-			merged[key] = value;
-		}
-	}
-	return merged;
-}
+export { mergeHeaders } from "./anthropic-policy";
 
 export function normalizeExtraBetas(betas?: string[] | string): string[] {
 	if (!betas) return [];

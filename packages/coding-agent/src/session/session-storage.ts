@@ -1004,6 +1004,75 @@ export class FileSessionStorage implements SessionStorage {
 		return Promise.resolve();
 	}
 
+	/**
+	 * Publish bytes without ever obtaining a replacement or truncate descriptor.
+	 * A short write is retried on the same fd. An ambiguous failure leaves the
+	 * physical prefix intact; the caller must establish its outcome before retry.
+	 */
+	appendJournal(
+		fpath: string,
+		sessionId: string,
+		expected: number | null,
+		identity: { dev: number; ino: number } | undefined,
+		text: string,
+	): fs.Stats {
+		const target = sessionPublishTarget(fpath);
+		if (expected === null) this.ensureDirSync(path.dirname(target));
+		let committed: fs.Stats | undefined;
+		this.#withPublishLock(target, () => {
+			const flags =
+				fs.constants.O_RDWR |
+				fs.constants.O_APPEND |
+				(expected === null ? fs.constants.O_CREAT | fs.constants.O_EXCL : 0);
+			const fd = fs.openSync(target, flags, 0o600);
+			try {
+				const prior = fs.fstatSync(fd);
+				if (
+					(identity && (prior.dev !== identity.dev || prior.ino !== identity.ino)) ||
+					prior.size !== (expected ?? 0)
+				)
+					throw new SessionWriteConflictError(target, expected, prior.size);
+				if (prior.size > 0 && readSessionHeaderIdSync(target) !== sessionId)
+					throw new Error("Session ownership changed before append");
+				const bytes = Buffer.from(text);
+				let n = 0;
+				let retried = false;
+				while (n < bytes.length) {
+					try {
+						const wrote = fs.writeSync(fd, bytes, n, bytes.length - n);
+						if (wrote <= 0) throw new Error("Short session journal write");
+						n += wrote;
+					} catch (error) {
+						// A write can land before its acknowledgement fails. Only resume
+						// an exact, nonempty prefix under the same lock and on the same fd.
+						const landed = fs.fstatSync(fd).size - prior.size;
+						if (retried || landed <= 0 || landed > bytes.length) throw error;
+						const check = Buffer.allocUnsafe(landed);
+						if (
+							fs.readSync(fd, check, 0, landed, prior.size) !== landed ||
+							!check.equals(bytes.subarray(0, landed))
+						)
+							throw error;
+						n = landed;
+						retried = true;
+					}
+				}
+				committed = fs.fstatSync(fd);
+				const named = fs.statSync(target);
+				if (
+					named.dev !== committed.dev ||
+					named.ino !== committed.ino ||
+					named.size !== prior.size + bytes.length
+				)
+					throw new Error("Journal changed during append");
+			} finally {
+				fs.closeSync(fd);
+			}
+		});
+		if (!committed) throw new Error("Session append did not commit");
+		return committed;
+	}
+
 	openWriter(fpath: string, options?: SessionWriterOptions): SessionStorageWriter {
 		const target = path.resolve(sessionPublishTarget(fpath));
 		const profile = this.profile ?? getSessionsDir();

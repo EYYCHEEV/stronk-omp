@@ -137,6 +137,22 @@ async function setup(
 }
 
 describe("createTerminalDriver", () => {
+	it.each([false, true])("preserves a partial shell line only for a current startup anchor (resized: %s)", async resized => {
+		const { driver, output } = await setup({}, {}, {}, (_, input) => {
+			Object.assign(input, {
+				async startWithCursor(ready: () => void) {
+					await input.start();
+					ready();
+					if (resized) input.resize(40, 10);
+					return { row: 2, col: 9 };
+				},
+				queryCursor() { throw new Error("duplicate startup cursor probe"); },
+			});
+		});
+		expect(output().includes("\r\n")).toBe(!resized);
+		await driver.stop();
+	});
+
 	it("routes the input half's bytes and frames through one sink, in order", async () => {
 		const { driver, input, output } = await setup();
 

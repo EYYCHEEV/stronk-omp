@@ -1,0 +1,34 @@
+enabledModels:
+- openai-codex/gpt-6-sol
+modelRoles:
+  default: openai-codex/gpt-6-sol:xhigh
+  smol: openai-codex/gpt-6-sol:high
+  slow: openai-codex/gpt-6-sol:xhigh
+  vision: openai-codex/gpt-6-sol:high
+  plan: openai-codex/gpt-6-sol:xhigh
+  planner: openai-codex/gpt-6-sol:xhigh
+  designer: openai-codex/gpt-6-sol:xhigh
+  commit: openai-codex/gpt-6-sol:high
+  tiny: openai-codex/gpt-6-sol:high
+  task: openai-codex/gpt-6-sol:xhigh
+  advisor: openai-codex/gpt-6-sol:xhigh
+  memory: openai-codex/gpt-6-sol:xhigh
+  widget: openai-codex/gpt-6-sol:xhigh
+  judge: openai-codex/gpt-6-sol:xhigh
+  web: openai-codex/gpt-6-sol:medium
+task:
+  agentModelOverrides:
+    planner: '@planner'
+    reviewer: '@slow'
+    security-reviewer: '@slow'
+    scout: '@smol'
+    task: '@task'
+    sonic: '@smol'
+    verifier: '@smol'
+retry:
+  modelFallback: false
+  fallbackChains:
+    default: []
+    web: []
+advisor:
+  enabled: false

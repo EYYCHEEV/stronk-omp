@@ -72,7 +72,11 @@ export function parseSessionOrigin(value: unknown): SessionOrigin | undefined {
 }
 
 export interface SessionHeader {
+	/** Preserve unknown or invalid data: it must refuse work, not disappear at resume. */
+	runtimeRequirements?: unknown;
 	type: "session";
+	/** Physical append-only journal; omitted on legacy and non-file backends. */
+	stronkJournal?: 1;
 	version?: number; // v1 sessions don't have this
 	id: string;
 	title?: string; // Auto-generated title from first message

@@ -17,7 +17,7 @@ import {
 	type CredentialBlocks,
 } from "./blocks";
 import type { AccountPolicies } from "./policy";
-import { authCredentialEquals, type CredentialPool } from "./pool";
+import { authCredentialEquals, launchBound, type CredentialPool, type StoredCredential } from "./pool";
 import {
 	orderUsageRankedCandidates,
 	planPriority,
@@ -38,7 +38,6 @@ import {
 	type AuthCredential,
 	type OAuthCredential,
 	oauthAccountKey,
-	type StoredAuthCredential,
 } from "./types";
 import type { UsageService } from "./usage";
 import {
@@ -967,7 +966,7 @@ export class CredentialSelector {
 			: undefined;
 		// Candidate IDs were captured before ranking. Their synchronous rebinds
 		// share one provider re-list; resyncs after refresh await re-read the store.
-		let preflightRows: StoredAuthCredential[] | undefined;
+		let preflightRows: StoredCredential[] | undefined;
 		await Promise.all(
 			candidates.map(async candidate => {
 				const force = forceRefreshIndex !== undefined && candidate.selection.index === forceRefreshIndex;
@@ -1146,6 +1145,7 @@ export class CredentialSelector {
 
 		let checkPoolExhaustion = this.#deps.affinity.isRestricted(provider, sessionId);
 		for (const pass of passes) {
+			if (pass.allowBlocked && launchBound(provider)) break;
 			if (pass.allowBlocked && checkPoolExhaustion) {
 				checkPoolExhaustion = false;
 				const reason = this.#deps.blocks.describeOrgPolicyPoolExhaustion(
@@ -1202,18 +1202,18 @@ export class CredentialSelector {
 	}
 
 	/** Re-list one provider's active rows and adopt them in the pool. */
-	#reloadProviderRows(provider: string): StoredAuthCredential[] {
+	#reloadProviderRows(provider: string): StoredCredential[] {
 		const latestRows = this.#deps.store.listAuthCredentials(provider);
 		this.#deps.pool.replace(
 			provider,
 			latestRows.map(row => ({ id: row.id, credential: row.credential })),
 		);
-		return latestRows;
+		return this.#deps.pool.entries(provider);
 	}
 
 	/** Point `selection` at row `credentialId` in `latestRows`; false when it is gone or no longer OAuth. */
 	#rebindOAuthSelection(
-		latestRows: readonly StoredAuthCredential[],
+		latestRows: readonly StoredCredential[],
 		selection: { credential: OAuthCredential; index: number },
 		credentialId: number,
 	): boolean {

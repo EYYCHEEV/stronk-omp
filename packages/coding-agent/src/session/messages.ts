@@ -1621,3 +1621,26 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 	});
 	return out;
 }
+
+export type MessageAdmission =
+	| { sessionId: string; admitted: true; location: "queue" | "context"; deliverAs: CustomMessageDelivery }
+	| {
+			sessionId: string;
+			admitted: false;
+			reason:
+				| "admission-failed"
+				| "runtime-requirement"
+				| "session-changed"
+				| "session-transition"
+				| "session-disposed"
+				| "turn-not-started";
+	  };
+
+export type CustomMessageDelivery = "steer" | "followUp" | "nextTurn" | "aside";
+
+export interface CustomMessageOptions {
+	triggerTurn?: boolean;
+	deliverAs?: CustomMessageDelivery;
+	queueChipText?: string;
+	acceptTerminalEmptyStop?: boolean;
+}

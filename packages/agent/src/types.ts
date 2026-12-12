@@ -1154,6 +1154,8 @@ export interface AgentTool<
 	loadMode?: ToolLoadMode;
 	/** Short one-line summary used for tool discovery indexes. */
 	summary?: string;
+	/** Short native-wire instructions when the built-in read help transport is advertised. */
+	readonly compactDescription?: string;
 	/**
 	 * Instructions a same-name extension replacement inherits in its description, because results it
 	 * obtains by delegating to this native tool through `ctx.invokeTool` follow this tool's contract.

@@ -15,7 +15,7 @@ import type { VibeScreenSnapshot, VibeToolDetails, VibeWaitOutcome } from "./det
 import type { Tool, ToolSession } from "./index";
 import { ToolError } from "./tool-errors";
 
-export const VIBE_TOOL_NAMES = ["vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list"] as const;
+export { VIBE_TOOL_NAMES } from "../vibe/registry-access";
 
 /**
  * The worker registry every vibe call goes through. Sessions that only advertise vibe tools

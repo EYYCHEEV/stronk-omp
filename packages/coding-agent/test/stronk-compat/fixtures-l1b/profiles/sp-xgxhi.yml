@@ -1,0 +1,27 @@
+enabledModels:
+- xai-oauth/grok-4.7
+modelRoles:
+  default: xai-oauth/grok-4.7:xhigh
+  smol: xai-oauth/grok-4.7:high
+  slow: xai-oauth/grok-4.7:xhigh
+  vision: xai-oauth/grok-4.7:xhigh
+  plan: xai-oauth/grok-4.7:xhigh
+  planner: xai-oauth/grok-4.7:xhigh
+  designer: xai-oauth/grok-4.7:xhigh
+  commit: xai-oauth/grok-4.7:high
+  tiny: xai-oauth/grok-4.7:high
+  task: xai-oauth/grok-4.7:xhigh
+  advisor: xai-oauth/grok-4.7:xhigh
+  memory: xai-oauth/grok-4.7:xhigh
+  widget: xai-oauth/grok-4.7:xhigh
+  judge: xai-oauth/grok-4.7:xhigh
+task:
+  agentModelOverrides:
+    planner: '@planner'
+    reviewer: xai-oauth/grok-4.7:xhigh
+    security-reviewer: xai-oauth/grok-4.7:xhigh
+    scout: xai-oauth/grok-4.7:high
+retry:
+  modelFallback: false
+advisor:
+  enabled: false

@@ -278,9 +278,15 @@ export async function packSession(sessionFile: string, outPath: string): Promise
 
 	const release = claimSessionOrRefuse(id, source, "pack");
 	try {
-		const journal = await fs.promises.readFile(source);
-		const journalText = journal.toString("utf8");
-		const header = parseSessionContent(journalText).entries[0];
+		let journal = await fs.promises.readFile(source);
+		let journalText = journal.toString("utf8");
+		const logical = parseSessionContent(journalText);
+		if (logical.journalTorn) throw new SessionTransferError("Cannot pack an unconfirmed journal tail");
+		const header = logical.entries[0];
+		if (header?.type === "session" && header.stronkJournal === 1) {
+			journalText = logical.entries.map(e => JSON.stringify(e)).join("\n") + "\n";
+			journal = Buffer.from(journalText);
+		}
 		if (header?.type !== "session") {
 			throw new SessionTransferError(`Not an omp session file (no session header): ${source}`);
 		}
@@ -305,9 +311,18 @@ export async function packSession(sessionFile: string, outPath: string): Promise
 		const artifactsDir = realSource.slice(0, -".jsonl".length);
 		if (realSource.endsWith(".jsonl")) {
 			for (const relative of await listFilesRecursive(artifactsDir)) {
-				const bytes = await fs.promises.readFile(path.join(artifactsDir, ...relative.split("/")));
+				let bytes = await fs.promises.readFile(path.join(artifactsDir, ...relative.split("/")));
+				if (relative.endsWith(".jsonl")) {
+					let text = bytes.toString("utf8");
+					const child = parseSessionContent(text);
+					if (child.journalTorn) throw new SessionTransferError("Cannot pack an unconfirmed child journal tail");
+					if (child.entries[0]?.type === "session" && child.entries[0].stronkJournal === 1) {
+						text = child.entries.map(e => JSON.stringify(e)).join("\n") + "\n";
+						bytes = Buffer.from(text);
+					}
+					collectBlobHashes(text, hashes);
+				}
 				members.push([`${ARTIFACTS_PREFIX}${relative}`, bytes]);
-				if (relative.endsWith(".jsonl")) collectBlobHashes(bytes.toString("utf8"), hashes);
 			}
 		}
 
@@ -419,6 +434,7 @@ async function readSessionArchive(archive: string): Promise<SessionArchiveConten
 
 	const parsed = parseSessionContent(TEXT_DECODER.decode(journal));
 	const header = parsed.entries[0];
+	if (parsed.journalTorn) throw new SessionTransferError("Cannot unpack an unconfirmed journal tail");
 	if (parsed.invalidHeader || header?.type !== "session") {
 		throw new SessionTransferError(`Bad session archive ${archive}: session.jsonl has no session header.`);
 	}

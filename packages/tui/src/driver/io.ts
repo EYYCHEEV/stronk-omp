@@ -76,6 +76,8 @@ export interface TerminalInput extends Pick<
 	setMouse(tracking: MouseTracking, reportFocus?: boolean): void;
 	/** Re-query the background color (OSC 11); the answer arrives through `onCapabilities`. */
 	refreshAppearance(): void;
+	/** Start with an anchor in the capability probe window. Signal capabilities independently for image readiness. */
+	startWithCursor?(capabilitiesReady: () => void): Promise<{ readonly row: number; readonly col: number } | null>;
 	/** Ask for the cursor position (CPR); null when the terminal does not answer in time. */
 	queryCursor(): Promise<{ readonly row: number; readonly col: number } | null>;
 	/** `sequence` wrapped so it reaches the outer terminal through the multiplexer. */

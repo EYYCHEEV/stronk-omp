@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
 	FileSessionStorage,
 	MemorySessionStorage,
@@ -104,19 +105,18 @@ describe("SessionManager JSONL software-crash durability", () => {
 		).toEqual(["user", "assistant", "user", ...TURN_KINDS]);
 	});
 
-	it("rewrites a malformed resumed tail before appending another entry", async () => {
+	it("exposes the confirmed prefix but refuses to write through a torn journal tail", async () => {
 		const { manager, sessionFile } = createFileSession();
 		manager.appendMessage(assistant("seed"));
 		await manager.close();
 
 		fs.appendFileSync(sessionFile, '{"type":"message","id":"torn","message":{"role":"user","content":"lost');
-		const resumed = await SessionManager.open(sessionFile);
-		resumed.appendMessage(user("after resume"));
-
-		const entries = readEntries(sessionFile);
-		expect(entries.map(entryKind)).toEqual(["session", "assistant", "user"]);
-		expect(entries[2]?.message?.content).toBe("after resume");
-		await resumed.close();
+		const original = fs.readFileSync(sessionFile);
+		await expect(SessionManager.open(sessionFile)).rejects.toThrow(/torn/i);
+		const loaded = await loadSessionFile(sessionFile);
+		expect(loaded.journalTorn).toBe(true);
+		expect(loaded.entries.map(e => entryKind(e as RawEntry))).toEqual(["session", "assistant"]);
+		expect(fs.readFileSync(sessionFile)).toEqual(original);
 	});
 
 	it("rejects a corrupt session header without overwriting recoverable transcript bytes", async () => {
@@ -194,35 +194,26 @@ describe("SessionManager JSONL software-crash durability", () => {
 		expect(await storedKinds()).toEqual(expected);
 	});
 
-	it("replaces a paused rewrite with a synchronous full write on file storage", async () => {
+	it("keeps a completed append durable across an outstanding file-journal confirmation", async () => {
 		// Stores that defer publishes (SQL, Redis) wait for the rewrite instead; sql-session-storage-manager.test.ts.
 		const storage = new FileSessionStorage();
 		const { manager, sessionFile } = createFileSession(storage);
 		manager.appendMessage(assistant("seed"));
 		await manager.flush();
 
-		const rewriteStarted = Promise.withResolvers<void>();
-		const allowRewrite = Promise.withResolvers<void>();
-		const writeLinesAtomic = storage.writeLinesAtomic.bind(storage);
-		storage.writeLinesAtomic = async (filePath, lines, options) => {
-			rewriteStarted.resolve();
-			await allowRewrite.promise;
-			return writeLinesAtomic(filePath, lines, options);
-		};
 		const syncWrite = spyOn(storage, "writeLinesSync");
 
 		const rewrite = manager.rewriteEntries();
-		await rewriteStarted.promise;
+		// An append cannot wait behind the prior confirmation to become visible.
 		manager.appendMessage(user("fenced-user"));
-		expect(syncWrite).toHaveBeenCalledTimes(1);
+		expect(syncWrite).not.toHaveBeenCalled();
 		expect(readKinds(sessionFile)).toEqual(["session", "assistant", "user"]);
-		allowRewrite.resolve();
 		await rewrite;
 		await manager.flush();
 		expect(readKinds(sessionFile)).toEqual(["session", "assistant", "user"]);
 	});
 
-	it("alerts once and retries all in-memory entries after a transient write failure", () => {
+	it("alerts once and retries all in-memory entries after a transient write failure", async () => {
 		const { manager, sessionFile } = createFileSession();
 		manager.appendMessage(assistant("seed"));
 		manager.appendMessage(user("ok-user"));
@@ -242,9 +233,9 @@ describe("SessionManager JSONL software-crash durability", () => {
 			writeSpy.mockRestore();
 		}
 
-		const users = readEntries(sessionFile)
-			.filter(entry => entry.message?.role === "user")
-			.map(entry => entry.message?.content);
+		const users = (await loadSessionFile(sessionFile)).entries.flatMap(e =>
+			e.type === "message" && e.message.role === "user" ? [e.message.content] : [],
+		);
 		expect(users).toEqual(["ok-user", "failed-user", "recovered-user"]);
 		expect(failures).toHaveLength(1);
 	});

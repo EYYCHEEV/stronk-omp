@@ -1,0 +1,249 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/index.ts b/packages/coding-agent/src/extensibility/extensions/index.ts
+index 5785b5b3f5a63ce9a27485893765f31851a8099e..f6a5052fd4239e829ab5fec283d1003225550452 100644
+--- a/packages/coding-agent/src/extensibility/extensions/index.ts
++++ b/packages/coding-agent/src/extensibility/extensions/index.ts
+@@ -9,6 +9,7 @@ export {
+ 	discoverExtensionPaths,
+ 	ExtensionRuntimeNotInitializedError,
+ 	extensionToolSourceInfo,
++	disposeLoadedExtensions,
+ 	loadExtensionFromFactory,
+ 	loadExtensions,
+ } from "./loader";
+diff --git a/packages/coding-agent/src/extensibility/shared-events.ts b/packages/coding-agent/src/extensibility/shared-events.ts
+index 05bd25fffdc3e0f64b5ab4c174cf454a25a52ada..9ef857b15fdf828e348769b64d98a42aaf29143b 100644
+--- a/packages/coding-agent/src/extensibility/shared-events.ts
++++ b/packages/coding-agent/src/extensibility/shared-events.ts
+@@ -32,6 +32,11 @@ import type { ReadToolDetails } from "../tools/details/read";
+ // ============================================================================
+ 
+ /** Fired on initial session load */
++export interface SessionReadyEvent {
++	type: "session_ready";
++	sessionId: string;
++}
++
+ export interface SessionStartEvent {
+ 	type: "session_start";
+ }
+@@ -180,6 +185,7 @@ export interface GoalUpdatedEvent {
+ }
+ 
+ export type SessionEvent =
++	| SessionReadyEvent
+ 	| SessionStartEvent
+ 	| SessionBeforeSwitchEvent
+ 	| SessionSwitchEvent
+@@ -248,6 +254,21 @@ export interface AgentStartEvent {
+ 	type: "agent_start";
+ }
+ 
++export type AgentActivityState = "running" | "waiting_for_human" | "settled";
++export type AgentActivityOutcome = "completed" | "interrupted" | "error";
++
++/**
++ * Fired for the user-visible lifecycle of one root prompt. Unlike the raw
++ * agent_start/agent_end pair, continuation and retry loops do not create new
++ * activity runs.
++ */
++export interface AgentActivityStateEvent {
++	type: "agent_activity_state";
++	runId: string;
++	state: AgentActivityState;
++	outcome?: AgentActivityOutcome;
++}
++
+ /** Fired when an agent loop ends */
+ export interface AgentEndEvent {
+ 	type: "agent_end";
+diff --git a/packages/coding-agent/src/modes/interactive/status-line.ts b/packages/coding-agent/src/modes/interactive/status-line.ts
+index 82bf12594c6fa595fe144c6544bd1427033fcdc7..5619eb11b461d6b9dfd4a7590d4cfcde97f775e6 100644
+--- a/packages/coding-agent/src/modes/interactive/status-line.ts
++++ b/packages/coding-agent/src/modes/interactive/status-line.ts
+@@ -19,6 +19,7 @@
+  * snapshot reads; {@link SessionStatusLine.refresh} does the same for changes
+  * that emit no event (a model switch through the API, a settings edit).
+  */
++import type { ExtensionStatusSegmentDefinition } from "../../extensibility/extensions/types";
+ import * as os from "node:os";
+ import * as path from "node:path";
+ import type { UsageReport } from "@oh-my-pi/pi-ai";
+@@ -128,6 +129,7 @@ export class SessionStatusLine implements StatusLineModel {
+ 	readonly #clock = signal(Date.now());
+ 	readonly #saved: Signal<StatusLineSettings>;
+ 	readonly #preview = signal<Partial<StatusLineSettings> | undefined>(undefined);
++	readonly #extensionSegments = new Map<string, ExtensionStatusSegmentDefinition>();
+ 	readonly #hooks = signal<ReadonlyMap<string, string>>(new Map());
+ 	readonly #awaiting = signal(false);
+ 	readonly #collab = signal<CollabStatus | null>(null);
+@@ -409,6 +411,14 @@ export class SessionStatusLine implements StatusLineModel {
+ 		return meter;
+ 	}
+ 
++	registerExtensionSegment(key: string, definition: ExtensionStatusSegmentDefinition): () => void {
++		this.#extensionSegments.set(key, definition);
++		this.refresh();
++		return () => {
++			if (this.#extensionSegments.get(key) === definition) { this.#extensionSegments.delete(key); this.refresh(); }
++		};
++	}
++
+ 	setHookStatus(key: string, text: string | undefined): void {
+ 		const next = new Map(this.#hooks.peek());
+ 		if (text === undefined) next.delete(key);
+@@ -730,6 +740,7 @@ export class SessionStatusLine implements StatusLineModel {
+ 			...(this.#awaiting() ? { awaitingAnswer: true } : {}),
+ 			...(this.#focusedAgentId === undefined ? { treePosition: this.#treePosition() } : {}),
+ 			...(this.#quota() ? { quota: this.#quota() } : {}),
++			...(this.#extensionSegments.size ? { extensionSegments: [...this.#extensionSegments.values()] } : {}),
+ 			hooks: [...this.#hooks()].sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text),
+ 		};
+ 	}
+diff --git a/packages/coding-agent/src/modes/types.ts b/packages/coding-agent/src/modes/types.ts
+index 901c44e294432584c6cd73bcca5fb37adb176ddd..fa3e1022d695c545432d639f55b60b0af6f0e16c 100644
+--- a/packages/coding-agent/src/modes/types.ts
++++ b/packages/coding-agent/src/modes/types.ts
+@@ -195,6 +195,7 @@ export interface StatusLineView {
+  * draw, recomputed from the viewed session, settings, git and quota reads.
+  */
+ export interface StatusLineModel extends StatusLineView {
++	registerExtensionSegment?(key: string, definition: import("../extensibility/extensions/types").ExtensionStatusSegmentDefinition): () => void;
+ 	/** Re-read session-derived facts now (usage, model, context, modes). Replaces `statusLine.invalidate()`. */
+ 	refresh(): void;
+ 	/** Re-read the git/jj facts too: a user `!`/`$` command may have moved HEAD or edited the tree. */
+diff --git a/packages/coding-agent/src/session/messages.ts b/packages/coding-agent/src/session/messages.ts
+index 9a35f9c551cc4c6ace1d752c1ab1ca9fccccbd9a..309f5639f250c0d0e5017fcf764e0454a2e0d738 100644
+--- a/packages/coding-agent/src/session/messages.ts
++++ b/packages/coding-agent/src/session/messages.ts
+@@ -1617,3 +1617,26 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
+ 	});
+ 	return out;
+ }
++
++export type MessageAdmission =
++	| { sessionId: string; admitted: true; location: "queue" | "context"; deliverAs: CustomMessageDelivery }
++	| {
++			sessionId: string;
++			admitted: false;
++			reason:
++				| "admission-failed"
++				| "runtime-requirement"
++				| "session-changed"
++				| "session-transition"
++				| "session-disposed"
++				| "turn-not-started";
++	  };
++
++export type CustomMessageDelivery = "steer" | "followUp" | "nextTurn" | "aside";
++
++export interface CustomMessageOptions {
++	triggerTurn?: boolean;
++	deliverAs?: CustomMessageDelivery;
++	queueChipText?: string;
++	acceptTerminalEmptyStop?: boolean;
++}
+diff --git a/packages/coding-agent/src/ui/status/facts.ts b/packages/coding-agent/src/ui/status/facts.ts
+index c2ddfbfcaea42e79cb2b2e3f9a330b34532c8be1..9222b840643d291572f5b59a602fea78471d8f09 100644
+--- a/packages/coding-agent/src/ui/status/facts.ts
++++ b/packages/coding-agent/src/ui/status/facts.ts
+@@ -196,6 +196,7 @@ export interface StatusFacts {
+ 	readonly quota?: StatusQuota;
+ 	readonly promptCache?: PromptCacheStatus;
+ 	/** Extension statuses, ordered by key. */
++	readonly extensionSegments?: readonly import("../../extensibility/extensions/types").ExtensionStatusSegmentDefinition[];
+ 	readonly hooks: readonly string[];
+ }
+ 
+diff --git a/packages/coding-agent/src/ui/status/status-line.tsx b/packages/coding-agent/src/ui/status/status-line.tsx
+index 004b919c984646caa1b1db6abfe3ea155c60b1de..4e880c5011b743f826320af1a69a5e866210f625 100644
+--- a/packages/coding-agent/src/ui/status/status-line.tsx
++++ b/packages/coding-agent/src/ui/status/status-line.tsx
+@@ -130,6 +130,17 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
+ 			...view,
+ 		});
+ 	});
++	for (const def of facts.extensionSegments ?? []) {
++		const text = sanitizeStatusText(def.render() ?? "");
++		if (!text) continue;
++		const anchor = def.placement.afterBuiltin;
++		const at = out.findLastIndex(seg => seg.key === anchor || seg.key.startsWith(`extension:${anchor}:`));
++		const side = out[at]?.side ?? (effective.leftSegments.some(id => id === anchor) ? "left" : "right");
++		const end = side === "left" ? out.findIndex(seg => seg.side === "right") : -1;
++		const piece = { t: text, s: def.color };
++		out.splice(at >= 0 ? at + 1 : end >= 0 ? end : out.length, 0,
++			{ key: `extension:${anchor}:${def.id}`, side, priority: out[at]?.priority ?? 0, spans: [piece], look: { pieces: [piece] } });
++	}
+ 	return out;
+ }
+ 
+diff --git a/packages/coding-agent/src/utils/event-bus.ts b/packages/coding-agent/src/utils/event-bus.ts
+index fbf6d6becf3b7513f43fa8fff4d885c2effe0d7c..8a9c580e51f9ffa65a75ccf75858cdf74151a164 100644
+--- a/packages/coding-agent/src/utils/event-bus.ts
++++ b/packages/coding-agent/src/utils/event-bus.ts
+@@ -1,3 +1,4 @@
++import { AsyncLocalStorage } from "node:async_hooks";
+ import { logger } from "@oh-my-pi/pi-utils";
+ 
+ /**
+@@ -7,6 +8,9 @@ import { logger } from "@oh-my-pi/pi-utils";
+  */
+ export class EventBus {
+ 	readonly #listeners = new Map<string, Set<(data: unknown) => void>>();
++	readonly #subscriptionOwner = new AsyncLocalStorage<object>();
++	readonly #ownedSubscriptions = new WeakMap<object, Set<() => void>>();
++	readonly #disposedSubscriptionOwners = new WeakSet<object>();
+ 	readonly #presenceWatchers = new Map<string, Set<(present: boolean) => void>>();
+ 
+ 	#notifyPresence(channel: string, present: boolean): void {
+@@ -36,21 +40,47 @@ export class EventBus {
+ 			handlers = new Set();
+ 			this.#listeners.set(channel, handlers);
+ 		}
++		const owner = this.#subscriptionOwner.getStore();
+ 		const safeHandler = async (data: unknown) => {
+ 			try {
+-				await handler(data);
++				if (owner) await this.#subscriptionOwner.run(owner, () => handler(data));
++				else await handler(data);
+ 			} catch (err) {
+ 				logger.error("Event handler error", { channel, error: String(err) });
+ 			}
+ 		};
+-		handlers.add(safeHandler);
+-		if (handlers.size === 1) this.#notifyPresence(channel, true);
+-		return () => {
++		if (owner && this.#disposedSubscriptionOwners.has(owner)) return () => {};
++		let active = true;
++		const dispose = (): boolean => {
++			if (!active) return false;
++			active = false;
+ 			const current = this.#listeners.get(channel);
+ 			const removed = current?.delete(safeHandler) === true;
+ 			if (removed && current?.size === 0) this.#notifyPresence(channel, false);
++			if (owner) this.#ownedSubscriptions.get(owner)?.delete(dispose);
+ 			return removed;
+ 		};
++		handlers.add(safeHandler);
++		if (handlers.size === 1) this.#notifyPresence(channel, true);
++		if (owner) {
++			let subscriptions = this.#ownedSubscriptions.get(owner);
++			if (!subscriptions) {
++				subscriptions = new Set();
++				this.#ownedSubscriptions.set(owner, subscriptions);
++			}
++			subscriptions.add(dispose);
++		}
++		return dispose;
++	};
++
++	runWithSubscriptionOwner = async <T>(owner: object, callback: () => T | Promise<T>): Promise<T> => {
++		return await this.#subscriptionOwner.run(owner, callback);
++	};
++
++	disposeSubscriptions = (owner: object): void => {
++		this.#disposedSubscriptionOwners.add(owner);
++		for (const dispose of this.#ownedSubscriptions.get(owner) ?? []) dispose();
++		this.#ownedSubscriptions.delete(owner);
+ 	};
+ 
+ 	/** Whether `channel` has at least one listener. */
