@@ -23,7 +23,7 @@ import { isSilentAbort, USER_INTERRUPT_LABEL } from "../session/messages";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
-import { SPOTLIGHT_NOTICE_SOURCE } from "../spotlight/session";
+import { SPOTLIGHT_NOTICE_SOURCE } from "../spotlight/notices";
 import { finalizeSubprocessOutput } from "../task/executor";
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { StructuredSubagentSchemaMode, YieldItem } from "../task/task-details";

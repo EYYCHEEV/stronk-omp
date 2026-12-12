@@ -1,7 +1,6 @@
 import { classifyModel } from "./compat/taxonomy";
 import { modelMatchesHost } from "./hosts";
-import { getCatalogProvider, getCatalogProviders, openModelCatalog } from "./model-catalog-format";
-import modelsData from "./models.json" with { type: "json" };
+import { bundledSource } from "./model-catalog-source";
 import { dueDatedCard, dueEffectiveRate } from "./pricing";
 import type {
 	Api,
@@ -22,14 +21,12 @@ import type {
  *
  * For runtime-aware resolution, use `createModelManager()` / `resolveProviderModels()`.
  */
-const catalog = openModelCatalog(modelsData);
-let bundledCatalogHash: string | undefined;
 
 /** Content identity of the generated catalog, independent of which providers have been decoded. */
 export function getBundledCatalogHash(): string {
-	return (bundledCatalogHash ??= Bun.hash(JSON.stringify(modelsData)).toString(36));
+	return bundledSource.catalogHash();
 }
-const bundledProviders: readonly GeneratedProvider[] = Object.freeze(getCatalogProviders(catalog));
+const bundledProviders: readonly GeneratedProvider[] = Object.freeze(bundledSource.providers);
 const bundledProviderSet = new Set<string>(bundledProviders);
 const modelRegistry = new Map<string, Map<string, Model<Api>>>();
 
@@ -37,7 +34,7 @@ const modelRegistry = new Map<string, Map<string, Model<Api>>>();
 function getProviderModels(provider: string): Map<string, Model<Api>> | undefined {
 	const cachedModels = modelRegistry.get(provider);
 	if (cachedModels !== undefined) return cachedModels;
-	const rawModels = getCatalogProvider(catalog, provider);
+	const rawModels = bundledSource.read(provider);
 	if (!rawModels) return undefined;
 
 	const providerModels = new Map<string, Model<Api>>();
@@ -119,16 +116,18 @@ export function isBundledModelSlice(models: readonly unknown[]): boolean {
 
 /** Digest of a nonempty bundled slice, without decoding its rows. Empty and legacy slices use the normal resolver. */
 export function getBundledProviderModelHash(provider: string): string | undefined {
-	const hash = catalog.data.providerHashes?.[provider];
-	return typeof hash === "string" && catalog.data.providers.find(row => row[0] === provider)?.[2].length
-		? hash
-		: undefined;
+	return bundledSource.hasRows(provider) ? bundledSource.hash(provider) : undefined;
 }
 
 /** Only unmodified generator-materialized slices have a precomputed content digest. */
 export function getBundledModelSliceHash(models: readonly unknown[]): string | undefined {
 	const provider = bundledSliceProvider(models);
-	return provider === undefined ? undefined : catalog.data.providerHashes?.[provider];
+	return provider === undefined ? undefined : bundledSource.hash(provider);
+}
+
+/** Test bundled API membership without opening a compiled provider frame. */
+export function bundledProviderHasApi(provider: string, admits: (api: Api) => boolean): boolean {
+	return bundledSource.hasApi(provider, admits);
 }
 
 /** Resolve display semantics without mistaking an absent rate card for a free model. */

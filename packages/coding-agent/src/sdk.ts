@@ -1,8 +1,9 @@
+import { denyEvaluationIngress } from "@oh-my-pi/pi-utils";
 import * as path from "node:path";
 import { ChangeJournal } from "./commit/selective/journal";
 import { createCommitPrelude } from "./commit/selective/prelude-definition";
 import { cfgDisasmBackend } from "./disasm/active";
-import { createDsmPrelude, releaseDsmReferences } from "./disasm/prelude-definition";
+import { DSM_REFERENCES } from "./disasm/reference-owner";
 import {
 	Agent,
 	type AgentEvent,
@@ -35,7 +36,7 @@ import { resolveApiKeyOnce, withRequestServiceTier } from "@oh-my-pi/pi-ai/auth-
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import { isJudgmentApi } from "@oh-my-pi/pi-ai/judgment";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
-import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic-policy";
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
@@ -146,6 +147,7 @@ import {
 	type ExtensionUIContext,
 	extensionToolSourceInfo,
 	type LoadExtensionsResult,
+	disposeLoadedExtensions,
 	loadExtensionFromFactory,
 	loadExtensions,
 	type PreparedExtension,
@@ -285,7 +287,6 @@ import { completionRecord, journalCompletion } from "./session/model-usage-journ
 import { SessionManager } from "./session/session-manager";
 import { customSessionStorage } from "./session/session-storage";
 import { cfgOffline } from "./config/auxiliary-model-policy";
-import { SHAPE_RULE } from "./spotlight/shape";
 import { buildCallContext } from "./spotlight/context";
 import { type CalledToolShaper, shapeCalledTool } from "./spotlight";
 import {
@@ -294,8 +295,8 @@ import {
 	SPOTLIGHT_INTENT_DESCRIPTION,
 	SPOTLIGHT_INTENT_GUIDANCE,
 	SPOTLIGHT_NOTICE_SOURCE,
-	startSpotlightExperiment,
-} from "./spotlight/session";
+} from "./spotlight/notices";
+import { cfgSpotlightExperimentEnabled } from "./spotlight/settings";
 import {
 	collectMountedMCPToolRoutes,
 	projectMountedMCPToolCommandGuidance,
@@ -407,7 +408,6 @@ import { wrapToolWithMetaNotice } from "./tools/output-meta";
 import { isFilesystemSourcePath } from "./tools/path-utils";
 import { isAutoQaEnabled } from "./tools/report-tool-issue";
 import { queueResolveHandler } from "./tools/resolve";
-import { ttsTool } from "./tools/tts";
 import type { ActiveRepoContext } from "./modes/view-model/status-line/host";
 import { resolveActiveRepoContext } from "./utils/active-repo-context";
 import { EventBus, emitSubagentFrame } from "./utils/event-bus";
@@ -416,7 +416,7 @@ import { ImageDescriptions, shouldDescribeImagesForTextModel } from "./utils/ima
 import { formatLocalCalendarDate } from "./utils/local-date";
 import { normalizePromptPath } from "./utils/prompt-path";
 import { buildNamedToolChoice } from "./utils/tool-choice";
-import { VibeSessionRegistry } from "./vibe/runtime";
+import { currentVibeRegistry } from "./vibe/registry-access";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
 import { shutdownTinyTitleClient } from "./tiny/title-client";
 import { buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
@@ -1232,7 +1232,7 @@ export interface CreateAgentSessionResult {
 	/** Start cache-aware online runtime model discovery after the first UI paint. */
 	startBackgroundModelDiscovery?: () => Promise<void>;
 	/** @internal Replay the remaining offline catalog before starting interactive background discovery. */
-	hydrateDeferredModelCaches?: () => Promise<void>;
+	hydrateDeferredModelCaches?: HydrateStartupModelCaches;
 	/** @internal Starts deferred MCP discovery and credential prefetch once the composer is live. */
 	startDeferredInteractiveWork?: () => void;
 	/** Shared event bus for tool/extension communication */
@@ -1746,6 +1746,7 @@ const CAPTURE_ADVERTISED_KEYS = [
 	"readsSkillUris",
 	"deferrable",
 	"delegationGuidance",
+	"compactDescription",
 	"lenientArgValidation",
 ] as const satisfies readonly (keyof AgentTool)[];
 
@@ -2049,6 +2050,7 @@ export function createAutoLearnCaptureRunner(
  * ```
  */
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
+	denyEvaluationIngress("unattested SDK startup");
 	registerLocalInferenceApi();
 	const extensionRoots = options.extensionRoots?.();
 	const explicit = extensionRoots?.explicit ?? options.additionalExtensionPaths ?? [];
@@ -3117,9 +3119,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// and its shaping replaces the native read summarizer / bash minimizer for the session.
 		// Helper sessions (security scan, spec generation) stay out of it.
 		const spotlightExperiment =
-			options.bindProcessState === false
+			options.bindProcessState === false || !cfgSpotlightExperimentEnabled.get(settings)
 				? undefined
-				: startSpotlightExperiment(settings, sessionManager, () => toolSession.getActiveModel?.()?.provider);
+				: (require("./spotlight/session") as typeof import("./spotlight/session")).startSpotlightExperiment(settings, sessionManager, () => toolSession.getActiveModel?.()?.provider);
 		if (spotlightExperiment) toolSession.spotlight = spotlightExperiment;
 		let browserPrelude: EvalPreludeDefinition | undefined;
 		let computerPrelude: EvalPreludeDefinition | undefined;
@@ -3160,7 +3162,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				builtins.push(commitPrelude);
 			}
 			if (cfgDisasmBackend.get(settings) !== undefined) {
-				dsmPrelude ??= createDsmPrelude(toolSession);
+				dsmPrelude ??= (require("./disasm/prelude-definition") as typeof import("./disasm/prelude-definition")).createDsmPrelude(toolSession);
 				builtins.push(dsmPrelude);
 			}
 			const enabled = getEnabledEvalPreludes(builtins);
@@ -3541,6 +3543,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Deferred extensions append to the forwarded lists after the session
 		// captured them, so subagents and forks still inherit them.
 		if (deferredExtensionPaths.length > 0) extensionsResult.preparedExtensions ??= [];
+		disposeCallbacks.add(() => disposeLoadedExtensions(extensionsResult));
 		toolSession.preparedExtensions = extensionsResult.preparedExtensions;
 		// Every extension source this session forwards, suspended ones included: the
 		// project-scope reconcile republishes the active subset into the forwarded lists.
@@ -4432,7 +4435,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (cfgGenerateImageEnabled.get(settings) && imageGenRequested) {
 				wanted.push(imageGenTool as unknown as CustomTool);
 			}
-			if (cfgSpeechgenEnabled.get(settings)) wanted.push(ttsTool as unknown as CustomTool);
+			if (cfgSpeechgenEnabled.get(settings)) wanted.push((require("./tools/tts") as typeof import("./tools/tts")).ttsTool as unknown as CustomTool);
 			const wantedNames = new Set(wanted.map(tool => tool.name));
 			for (const [name, entry] of settingsGatedCustomEntries) {
 				if (wantedNames.has(name)) continue;
@@ -4990,7 +4993,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				ovnfs: ovnfsCommand(settings),
 				secretsEnabled: isSecretsPasteEnabled(cfgSecretsEnabled.get(settings)),
 				// Shaping needs `read` to bring cut lines back; without it nothing is shaped (`shapingExperiment`).
-				resultShaping: spotlightExperiment && toolNames.includes("read") ? SHAPE_RULE : undefined,
+				resultShaping: spotlightExperiment && toolNames.includes("read") ? (require("./spotlight/shape") as typeof import("./spotlight/shape")).SHAPE_RULE : undefined,
 				workspaceTree: workspaceTreePromise ?? emptyWorkspaceTree,
 				includeWorkspaceTree,
 				memoryBackend: memoryBackend?.id,
@@ -6603,7 +6606,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						// adopted subagent sessions, revivers. Tear it down while shared
 						// resources (kernels, MCP, LSP) are still live. Subagent disposal
 						// must NOT touch the global lifecycle.
-						const vibeRegistry = VibeSessionRegistry.global();
+						const vibeRegistry = currentVibeRegistry;
 						const vibeParentSession = {
 							getAgentId: () => resolvedAgentId,
 							getSessionId: () => sessionManager.getSessionId(),
@@ -6613,7 +6616,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							settings,
 							getActiveModelString,
 						};
-						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
+						await vibeRegistry?.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
 						await AgentLifecycleManager.global().dispose();
 					}
 					await originalDispose(disposeOptions);
@@ -6640,7 +6643,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						for (const callback of disposeCallbacks) callback();
 					} finally {
 						disposeCallbacks.clear();
-						await releaseDsmReferences(toolSession);
+						if (toolSession[DSM_REFERENCES]) await (await import("./disasm/prelude-definition")).releaseDsmReferences(toolSession);
 					}
 					// Drop refs so the process-global postmortem list doesn't retain
 					// the bridge closure past explicit dispose.
@@ -7060,7 +7063,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			modelFallbackMessage,
 			lspServers,
 			startBackgroundModelDiscovery: startRuntimeDiscovery,
-			hydrateDeferredModelCaches: fullStartupModelCaches === undefined ? hydrateFullStartupModelCaches : undefined,
+			hydrateDeferredModelCaches: fullStartupModelCaches === undefined
+				? providers => providers === undefined ? hydrateFullStartupModelCaches() : startStartupModelCacheHydration(providers)
+				: undefined,
 			startDeferredInteractiveWork: options.deferInteractiveStartupWork
 				? () => {
 						if (session.isDisposed) return;

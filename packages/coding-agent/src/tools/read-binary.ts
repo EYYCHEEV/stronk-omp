@@ -1,15 +1,9 @@
+import { cfgDisasmBackend } from "../disasm/active";
+import { DISASM_BACKEND_IDS, type DisasmBackendId, databaseOwner } from "../disasm/backend";
+import { isExecutableFile, SLICE_SEPARATOR } from "../disasm/store";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ReadToolDetails } from "./details/read";
 import { ToolError } from "./tool-errors";
-import {
-	cfgDisasmBackend,
-	DISASM_BACKEND_IDS,
-	type DisasmBackendId,
-	databaseOwner,
-	isExecutableFile,
-	SLICE_SEPARATOR,
-} from "../disasm";
-import { acquireDatabase } from "../disasm/client";
 import { readBinaryMetadata } from "../disasm/metadata";
 import type { ToolSession } from "../sdk";
 import { formatPathRelativeToCwd, resolveReadPath } from "./path-utils";
@@ -133,7 +127,7 @@ async function renderBinary(
 		);
 	}
 	const view = parseBinaryView(target.view);
-	const db = await acquireDatabase(session, target.backend, target.absolutePath, { arch: target.arch, signal });
+	const db = await (await import("../disasm/client")).acquireDatabase(session, target.backend, target.absolutePath, { arch: target.arch, signal });
 	const { text } = await db.request<{ text: string }>("view", view, { signal, timeoutMs: VIEW_TIMEOUT_MS });
 	const entityLabel = `binary ${view.kind}`;
 	if (view.kind !== "overview") return { text, entityLabel };

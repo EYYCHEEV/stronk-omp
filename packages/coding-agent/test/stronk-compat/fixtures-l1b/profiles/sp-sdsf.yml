@@ -1,0 +1,30 @@
+enabledModels:
+- stronk-ai/deepseek-flash-v4.1-1017
+modelRoles:
+  default: stronk-ai/deepseek-flash-v4.1-1017:max
+  smol: stronk-ai/deepseek-flash-v4.1-1017:max
+  slow: stronk-ai/deepseek-flash-v4.1-1017:max
+  vision: stronk-ai/deepseek-flash-v4.1-1017:max
+  plan: stronk-ai/deepseek-flash-v4.1-1017:max
+  planner: stronk-ai/deepseek-flash-v4.1-1017:max
+  designer: stronk-ai/deepseek-flash-v4.1-1017:max
+  commit: stronk-ai/deepseek-flash-v4.1-1017:max
+  tiny: stronk-ai/deepseek-flash-v4.1-1017:max
+  task: stronk-ai/deepseek-flash-v4.1-1017:max
+  advisor: stronk-ai/deepseek-flash-v4.1-1017:max
+  memory: stronk-ai/deepseek-flash-v4.1-1017:max
+  widget: stronk-ai/deepseek-flash-v4.1-1017:max
+  judge: stronk-ai/deepseek-flash-v4.1-1017:max
+task:
+  agentModelOverrides:
+    planner: '@planner'
+    task: stronk-ai/deepseek-flash-v4.1-1017:max
+    reviewer: stronk-ai/deepseek-flash-v4.1-1017:max
+    security-reviewer: stronk-ai/deepseek-flash-v4.1-1017:max
+    scout: stronk-ai/deepseek-flash-v4.1-1017:max
+    sonic: stronk-ai/deepseek-flash-v4.1-1017:max
+    verifier: stronk-ai/deepseek-flash-v4.1-1017:max
+retry:
+  modelFallback: false
+advisor:
+  enabled: false

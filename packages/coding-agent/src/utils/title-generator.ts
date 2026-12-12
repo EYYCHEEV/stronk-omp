@@ -1,3 +1,4 @@
+import { denyEvaluationIngress } from "@oh-my-pi/pi-utils";
 /**
  * Generate session titles using a smol, fast model.
  */
@@ -268,6 +269,7 @@ export async function generateSessionTitle(
 	signal?: AbortSignal,
 	credentialSourceSessionId?: string,
 	onUsage?: TitleUsageReporter,
+	beforeInference?: () => void | Promise<void>,
 ): Promise<string | null> {
 	// Defer titling for greetings / acknowledgements / empty input. The default
 	// tiny title model can't reliably decline trivial input, so this happens
@@ -297,6 +299,7 @@ export async function generateSessionTitle(
 			titleSystemPrompt,
 			credentialSourceSessionId,
 			onUsage,
+			beforeInference,
 		);
 	}
 
@@ -305,6 +308,8 @@ export async function generateSessionTitle(
 	// session untitled rather than advancing into a paid fallback candidate.
 	try {
 		const started = performance.now();
+		denyEvaluationIngress("local title inference");
+		await beforeInference?.();
 		let localTitle: string | null;
 		if (signal) {
 			localTitle = await tinyTitleClient.generate(
@@ -337,6 +342,7 @@ export async function generateSessionTitle(
 		);
 		return localTitle;
 	} catch (err) {
+		if (err instanceof Error && err.name === "RuntimeRequirementError") throw err;
 		logger.warn("title-generator: local tiny model errored; skipping (no online fallback)", {
 			titleSessionId: sessionId,
 			model: firstModel.id,
@@ -356,6 +362,7 @@ async function generateTitleOnlineWithModels(
 	customSystemPrompt?: string,
 	credentialSourceSessionId?: string,
 	onUsage?: TitleUsageReporter,
+	beforeInference?: () => void | Promise<void>,
 ): Promise<string | null> {
 	const titleSystemPrompt = customSystemPrompt?.trim() || undefined;
 	// The model is always asked to wrap the title in `<title>...</title>` and
@@ -424,6 +431,8 @@ async function generateTitleOnlineWithModels(
 
 			const response = await retryTransientCompletion(
 				async () => {
+					denyEvaluationIngress("title inference");
+					await beforeInference?.();
 					const message = await completeSimple(
 						model,
 						{
@@ -494,6 +503,7 @@ async function generateTitleOnlineWithModels(
 
 			return title;
 		} catch (err) {
+			if (err instanceof Error && err.name === "RuntimeRequirementError") throw err;
 			if (signal?.aborted || (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError"))) {
 				logger.debug("title-generator: aborted", {
 					...modelContext,

@@ -1,3 +1,4 @@
+import { launchBound } from "./pool";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { $env, $envExact, logger } from "@oh-my-pi/pi-utils";
 import {
@@ -93,6 +94,7 @@ export class KeyOverrides {
 	 * Used for CLI --api-key flag.
 	 */
 	setRuntime(provider: string, apiKey: string): void {
+		if (launchBound(provider)) throw new Error("--oauth-account conflicts with --api-key for this provider");
 		this.#runtimeOverrides.set(provider, apiKey);
 	}
 
@@ -119,6 +121,7 @@ export class KeyOverrides {
 	 * resolves to its literal text) cannot shadow the key the user logged in with.
 	 */
 	setConfig(provider: string, apiKeyConfig: string, options?: { fallback?: boolean }): void {
+		if (launchBound(provider) && !options?.fallback) throw new Error("--oauth-account conflicts with a configured key for this provider");
 		if (options?.fallback) {
 			this.#configOverrides.delete(provider);
 			this.#configFallbacks.set(provider, apiKeyConfig);
@@ -539,6 +542,7 @@ export class KeyCascade implements KeysApi {
 		// A provider turned off in its auth rules is reached by no key source:
 		// runtime, models.yml, stored, env or broker.
 		if (providerPauseReason(provider) !== undefined) return undefined;
+		if (launchBound(provider) && this.#deps.overrides.has(provider)) throw new Error("--oauth-account conflicts with a configured key");
 		const restricted = this.#deps.affinity.isRestricted(provider, sessionId);
 		// Runtime override takes highest priority
 		const runtimeKey = restricted ? undefined : this.#deps.overrides.runtimeKey(provider);

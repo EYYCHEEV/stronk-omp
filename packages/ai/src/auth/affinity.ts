@@ -1,3 +1,4 @@
+import { launchBound } from "./pool";
 import { logger } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { getEnvApiKey } from "../env-api-key";
@@ -94,7 +95,7 @@ export class SessionAffinity implements SessionsApi {
 
 	/** True when {@link restrict} limits `sessionId` for `provider`. */
 	isRestricted(provider: string, sessionId: string | undefined): boolean {
-		return sessionId !== undefined && this.#restrictions.get(provider)?.has(sessionId) === true;
+		return launchBound(provider) || (sessionId !== undefined && this.#restrictions.get(provider)?.has(sessionId) === true);
 	}
 
 	/**

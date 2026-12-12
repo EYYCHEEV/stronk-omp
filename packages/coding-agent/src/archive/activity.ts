@@ -4,6 +4,9 @@
  * reads them in parallel off the JS thread and filters records by time, tool, and regex.
  */
 import * as fs from "node:fs";
+import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { projectJournalFile } from "../session/journal-replay";
 import {
 	type TranscriptCallFilter,
 	type TranscriptFile,
@@ -119,6 +122,43 @@ const LISTED_RECORDS = 30;
 const PREVIEW_WIDTH = 160;
 const SUBAGENT_LISTING_CONCURRENCY = 32;
 
+/** The released native scanner accepts paths only. Keep logical views private
+ * and scoped to this query; never hand it a superseded physical transcript. */
+async function withScanFiles<T>(
+	files: readonly TranscriptFile[],
+	scan: (files: TranscriptFile[]) => Promise<T>,
+): Promise<T> {
+	const handles: fs.promises.FileHandle[] = [];
+	let tmp: TempDir | undefined;
+	try {
+		const inputs: TranscriptFile[] = [];
+		for (const file of files) {
+			const logical = await projectJournalFile(file.path);
+			if (!logical) {
+				inputs.push(file);
+				continue;
+			}
+			tmp ??= TempDir.createSync("@omp-archive-projection-");
+			const name = path.join(tmp.path(), String(inputs.length));
+			const fd = await fs.promises.open(name, "wx+", 0o600);
+			handles.push(fd);
+			const descriptor =
+				process.platform === "linux"
+					? `/proc/self/fd/${fd.fd}`
+					: process.platform === "darwin"
+						? `/dev/fd/${fd.fd}`
+						: name;
+			if (descriptor !== name) await fs.promises.unlink(name);
+			for (const row of logical.entries) await fd.writeFile(`${JSON.stringify(row)}\n`);
+			inputs.push({ ...file, path: descriptor });
+		}
+		return await scan(inputs);
+	} finally {
+		await Promise.all(handles.map(handle => handle.close()));
+		if (tmp) await tmp.remove();
+	}
+}
+
 /** The newest `scope.limit` tool calls in scope matching `filter`. */
 export async function archiveCalls(
 	filter: TranscriptCallFilter,
@@ -127,7 +167,9 @@ export async function archiveCalls(
 	signal?: AbortSignal,
 ): Promise<ArchiveView<ArchiveCall[]>> {
 	const transcripts = await transcriptsInScope(scope);
-	const found = await transcriptCalls({ ...transcripts, ...scope.window, filter, flags, limit: scope.limit, signal });
+	const found = await withScanFiles(transcripts.files, files =>
+		transcriptCalls({ files, ...scope.window, filter, flags, limit: scope.limit, signal }),
+	);
 	const origin = originOf(transcripts, found.headers, scope);
 	const calls = found.calls.map((call): ArchiveCall => ({
 		...origin(call.file),
@@ -171,17 +213,19 @@ export async function archiveGrep(
 	if (!options.sources.length)
 		return { text: `No matches of ${JSON.stringify(pattern)} ${scopeLabel(scope)}.`, records: [] };
 	const transcripts = await transcriptsInScope(scope);
-	const found = await transcriptGrep({
-		...transcripts,
-		...scope.window,
-		pattern,
-		flags,
-		// The native string enum's values are these names.
-		sources: options.sources as readonly string[] as TranscriptSource[],
-		tools: options.tools,
-		limit: scope.limit,
-		signal,
-	});
+	const found = await withScanFiles(transcripts.files, files =>
+		transcriptGrep({
+			files,
+			...scope.window,
+			pattern,
+			flags,
+			// The native string enum's values are these names.
+			sources: options.sources as readonly string[] as TranscriptSource[],
+			tools: options.tools,
+			limit: scope.limit,
+			signal,
+		}),
+	);
 	const origin = originOf(transcripts, found.headers, scope);
 	const hits = found.hits.map((hit): ArchiveGrepHit => ({
 		...origin(hit.file),
@@ -218,15 +262,17 @@ export async function archiveStats(
 ): Promise<ArchiveView<ArchiveStat[]>> {
 	const transcripts = await transcriptsInScope(scope);
 	const perOrigin = by === "project" || by === "session";
-	const found = await transcriptStats({
-		...transcripts,
-		...scope.window,
-		filter,
-		flags,
-		// The native string enum's values are these names; projects and sessions are counted per transcript here.
-		by: perOrigin ? TranscriptStatsKey.PerTranscript : (by as string as TranscriptStatsKey),
-		signal,
-	});
+	const found = await withScanFiles(transcripts.files, files =>
+		transcriptStats({
+			files,
+			...scope.window,
+			filter,
+			flags,
+			// The native string enum's values are these names; projects and sessions are counted per transcript here.
+			by: perOrigin ? TranscriptStatsKey.PerTranscript : (by as string as TranscriptStatsKey),
+			signal,
+		}),
+	);
 	const origin = originOf(transcripts, found.headers, scope);
 	const buckets = new Map<string | null, ArchiveStat>();
 	const totals = { calls: 0, errors: 0 };
@@ -317,14 +363,16 @@ export async function readTranscript(
 		throw error;
 	}
 	if (options.kinds?.length === 0) return { file, records: [] };
-	const records = await transcriptMessages({
-		path: file,
-		// The native string enum's values are these names.
-		kinds: options.kinds as readonly string[] as TranscriptRecordKind[] | undefined,
-		...options.window,
-		limit: options.limit,
-		signal: options.signal,
-	});
+	const records = await withScanFiles([{ path: file, newest: 0 }], ([input]) =>
+		transcriptMessages({
+			path: input.path,
+			// The native string enum's values are these names.
+			kinds: options.kinds as readonly string[] as TranscriptRecordKind[] | undefined,
+			...options.window,
+			limit: options.limit,
+			signal: options.signal,
+		}),
+	);
 	return { file, records };
 }
 

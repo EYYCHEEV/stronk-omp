@@ -28,6 +28,7 @@ export type Mode = "text" | "json" | "rpc" | "acp" | "rpc-ui";
 
 export interface Args extends TableFlagFields {
 	profile?: string;
+	oauthAccount?: { provider: string; credentialId: number };
 	alias?: string;
 	/** Objective for a fresh interactive goal session. */
 	goal?: string;

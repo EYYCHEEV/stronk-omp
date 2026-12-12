@@ -488,7 +488,10 @@ export class OAuthRefresher {
 			rows.map(row => ({ id: row.id, credential: row.credential })),
 		);
 		const row = rows.find(
-			entry => entry.credential.type === "oauth" && (credentialId === undefined || entry.id === credentialId),
+			entry =>
+				this.#deps.pool.entries(provider).some(visible => visible.id === entry.id) &&
+				entry.credential.type === "oauth" &&
+				(credentialId === undefined || entry.id === credentialId),
 		);
 		if (row?.credential.type !== "oauth") {
 			return { settled: { credential: undefined, refreshed: false, removed: false } };

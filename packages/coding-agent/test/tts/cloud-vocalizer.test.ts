@@ -7,6 +7,8 @@ import * as speech from "@oh-my-pi/pi-ai/speech";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { cfgSpeechEnhanced } from "@oh-my-pi/pi-coding-agent/tts/settings";
+import { SpeechEnhancer } from "@oh-my-pi/pi-coding-agent/tts/speech-enhancer";
 import { AudioChunkChannel, ttsClient } from "@oh-my-pi/pi-coding-agent/tts/tts-client";
 import { resolveVocalizerSpeechChain, Vocalizer, type VocalizerPlayer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import { encodeWav } from "@oh-my-pi/pi-coding-agent/tts/wav";
@@ -137,6 +139,32 @@ describe("resolveVocalizerSpeechChain", () => {
 });
 
 describe("cloud speech vocalizer", () => {
+	test("the first enabled utterance uses the session enhancer after an audio suspension", async () => {
+		const settings = cloudSettings();
+		cfgSpeechEnhanced.set(settings, true);
+		const playback = Promise.withResolvers<void>();
+		let calls = 0;
+		const synthesize: typeof speech.synthesizeSpeech = async (_model, request) => {
+			expect(request.text).toBe("Rewritten sentence.");
+			if (++calls === 2) playback.resolve();
+			return wavResult([0.1], 24_000);
+		};
+		const { vocalizer } = cloudVocalizer(settings, synthesize);
+		const rewrite = spyOn(SpeechEnhancer.prototype, "rewrite").mockResolvedValue("Rewritten sentence.");
+		const make = vi.fn(() => new SpeechEnhancer({ settings, registry: gatewayRegistry(settings), sessionId: "test" }));
+		vocalizer.setEnhancerFactory(make);
+		const release = vocalizer.suspend();
+		vocalizer.speak("Ignored sentence.");
+		expect(make).not.toHaveBeenCalled();
+		release();
+		vocalizer.speak("First sentence.");
+		vocalizer.speak("Second sentence.");
+		await playback.promise;
+		await vocalizer.idle();
+		expect(make).toHaveBeenCalledTimes(1);
+		expect(rewrite).toHaveBeenCalledTimes(2);
+	});
+
 	test("fails over mid-utterance and resamples the fallback to the utterance's first rate", async () => {
 		const settings = cloudSettings(["gw/gemini-tts"]);
 		const localStream = stubLocalStream();

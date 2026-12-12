@@ -1,3 +1,4 @@
+import { currentVibeRegistry, setCurrentVibeRegistry } from "./registry-access";
 import {
 	type VibeSessionState,
 	type VibeScreenSnapshot,
@@ -260,18 +261,16 @@ export class VibeTurnError extends Error {}
  * records after a process restart; live turn jobs remain process-local.
  */
 export class VibeSessionRegistry {
-	static #global: VibeSessionRegistry | undefined;
-
 	static global(): VibeSessionRegistry {
-		if (!VibeSessionRegistry.#global) {
-			VibeSessionRegistry.#global = new VibeSessionRegistry();
-		}
-		return VibeSessionRegistry.#global;
+		if (currentVibeRegistry) return currentVibeRegistry;
+		const registry = new VibeSessionRegistry();
+		setCurrentVibeRegistry(registry);
+		return registry;
 	}
 
 	/** Reset the global registry. Test-only. */
 	static resetGlobalForTests(): void {
-		VibeSessionRegistry.#global = undefined;
+		setCurrentVibeRegistry(undefined);
 	}
 
 	/**

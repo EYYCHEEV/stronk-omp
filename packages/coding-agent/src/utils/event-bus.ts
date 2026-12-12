@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { logger } from "@oh-my-pi/pi-utils";
 
 /**
@@ -7,6 +8,9 @@ import { logger } from "@oh-my-pi/pi-utils";
  */
 export class EventBus {
 	readonly #listeners = new Map<string, Set<(data: unknown) => void>>();
+	readonly #subscriptionOwner = new AsyncLocalStorage<object>();
+	readonly #ownedSubscriptions = new WeakMap<object, Set<() => void>>();
+	readonly #disposedSubscriptionOwners = new WeakSet<object>();
 	readonly #presenceWatchers = new Map<string, Set<(present: boolean) => void>>();
 
 	#notifyPresence(channel: string, present: boolean): void {
@@ -36,21 +40,47 @@ export class EventBus {
 			handlers = new Set();
 			this.#listeners.set(channel, handlers);
 		}
+		const owner = this.#subscriptionOwner.getStore();
 		const safeHandler = async (data: unknown) => {
 			try {
-				await handler(data);
+				if (owner) await this.#subscriptionOwner.run(owner, () => handler(data));
+				else await handler(data);
 			} catch (err) {
 				logger.error("Event handler error", { channel, error: String(err) });
 			}
 		};
-		handlers.add(safeHandler);
-		if (handlers.size === 1) this.#notifyPresence(channel, true);
-		return () => {
+		if (owner && this.#disposedSubscriptionOwners.has(owner)) return () => {};
+		let active = true;
+		const dispose = (): boolean => {
+			if (!active) return false;
+			active = false;
 			const current = this.#listeners.get(channel);
 			const removed = current?.delete(safeHandler) === true;
 			if (removed && current?.size === 0) this.#notifyPresence(channel, false);
+			if (owner) this.#ownedSubscriptions.get(owner)?.delete(dispose);
 			return removed;
 		};
+		handlers.add(safeHandler);
+		if (handlers.size === 1) this.#notifyPresence(channel, true);
+		if (owner) {
+			let subscriptions = this.#ownedSubscriptions.get(owner);
+			if (!subscriptions) {
+				subscriptions = new Set();
+				this.#ownedSubscriptions.set(owner, subscriptions);
+			}
+			subscriptions.add(dispose);
+		}
+		return dispose;
+	};
+
+	runWithSubscriptionOwner = async <T>(owner: object, callback: () => T | Promise<T>): Promise<T> => {
+		return await this.#subscriptionOwner.run(owner, callback);
+	};
+
+	disposeSubscriptions = (owner: object): void => {
+		this.#disposedSubscriptionOwners.add(owner);
+		for (const dispose of this.#ownedSubscriptions.get(owner) ?? []) dispose();
+		this.#ownedSubscriptions.delete(owner);
 	};
 
 	/** Whether `channel` has at least one listener. */

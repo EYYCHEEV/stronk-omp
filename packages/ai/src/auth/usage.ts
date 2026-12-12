@@ -1,3 +1,4 @@
+import { launchBound } from "./pool";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	discoverGitHubCopilotAccount,
@@ -809,7 +810,16 @@ export class UsageService implements UsageApi {
 			const provider = providerId as Provider;
 			const providerImpl = this.providerFor(provider);
 			if (!providerImpl) continue;
-			const baseUrl = options?.baseUrlResolver?.(provider);
+			// Several credentials may share a provider. A provider with no eligible request needs no catalog lookup.
+			let resolved = false;
+			let endpoint: string | undefined;
+			const baseUrl = () => {
+				if (!resolved) {
+					endpoint = options?.baseUrlResolver?.(provider);
+					resolved = true;
+				}
+				return endpoint;
+			};
 			if (providerImpl.usesRequestKey === true) {
 				// Probe with exactly the key inference would send, never every stored row.
 				let apiKey: string | undefined;
@@ -820,7 +830,7 @@ export class UsageService implements UsageApi {
 					continue;
 				}
 				if (!apiKey) continue;
-				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
+				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl());
 				// Attribute the probe to the stored row the resolved key belongs
 				// to (literal material or a resolved reference), so a session
 				// pinned to that row can match its report. Runtime, config, and
@@ -844,6 +854,7 @@ export class UsageService implements UsageApi {
 			const configKey = this.#deps.overrides.configKey(providerId);
 			const oauthTokenEnv = authPolicyFor(providerId)?.oauthTokenEnv;
 			let entries = this.#deps.pool.entries(providerId);
+			if (launchBound(providerId) && (!entries.length || runtimeKey || configKey !== undefined)) continue;
 			if (entries.length > 0 && !runtimeKey && configKey === undefined) {
 				const dedupedEntries = await this.#deps.pool.pruneDuplicates(providerId, entries);
 				if (dedupedEntries.length !== entries.length) {
@@ -875,7 +886,7 @@ export class UsageService implements UsageApi {
 					apiKey = extensionUsageKey ?? getEnvApiKey(providerId);
 				}
 				if (!apiKey) continue;
-				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
+				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl());
 				if (providerImpl.supports && !providerImpl.supports(request)) continue;
 				requests.push(request);
 				continue;
@@ -888,7 +899,7 @@ export class UsageService implements UsageApi {
 				let hasUsableStoredOAuthCredential = false;
 				for (const entry of entries) {
 					if (entry.credential.type !== "oauth") continue;
-					const request = oauthUsageRequest(provider, entry.credential, baseUrl);
+					const request = oauthUsageRequest(provider, entry.credential, baseUrl());
 					if (providerImpl.supports && !providerImpl.supports(request)) continue;
 					// Same stored-row attribution contract as the generic loop
 					// below (e.g. xai-oauth probes take this path).
@@ -897,8 +908,8 @@ export class UsageService implements UsageApi {
 					hasUsableStoredOAuthCredential = true;
 				}
 				const oauthToken = $pickenv(...oauthTokenEnv);
-				if (!hasUsableStoredOAuthCredential && oauthToken) {
-					const request = usageRequest(provider, { type: "oauth", accessToken: oauthToken }, baseUrl);
+				if (!launchBound(providerId) && !hasUsableStoredOAuthCredential && oauthToken) {
+					const request = usageRequest(provider, { type: "oauth", accessToken: oauthToken }, baseUrl());
 					if (!providerImpl.supports || providerImpl.supports(request)) requests.push(request);
 				}
 				continue;
@@ -915,9 +926,9 @@ export class UsageService implements UsageApi {
 					// 401 and flag a working credential as bad.
 					const apiKey = await this.#deps.overrides.resolve(credential.key);
 					if (!apiKey) continue;
-					request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
+					request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl());
 				} else {
-					request = oauthUsageRequest(provider, credential, baseUrl);
+					request = oauthUsageRequest(provider, credential, baseUrl());
 				}
 				if (providerImpl.supports && !providerImpl.supports(request)) continue;
 				request.credentialId = entry.id;

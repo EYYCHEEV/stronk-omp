@@ -32,6 +32,7 @@ import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./s
 import { customSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
 import { readSessionHeaderPrefix } from "./session-header-id";
+import { projectJournalFile, projectJournalText, type ProjectedJournal } from "./journal-replay";
 import {
 	parseTitleSlotFromContent,
 	parseTitleSlotLine,
@@ -140,6 +141,8 @@ export interface SessionLoadResult {
 	entries: FileEntry[];
 	titleSlot: SessionTitleUpdate | undefined;
 	malformedRecords: number;
+	journalTorn?: boolean;
+	sourceIdentity?: { dev: number; ino: number };
 	/** Byte length of the snapshot actually parsed, or `null` when the path did not exist. */
 	sourceSize?: number | null;
 	/** Whether non-empty session data was found without a valid leading session header. */
@@ -194,6 +197,8 @@ function sessionContentReader(content: string) {
 
 /** Parse session JSONL while stripping and folding the optional fixed title slot. */
 export function parseSessionContent(content: string): SessionLoadResult {
+	const projected = projectJournalText(content);
+	if (projected) return projected;
 	const reader = sessionContentReader(content);
 	return reader.result(parseJsonlLenient<FileEntry>(reader.body, reader));
 }
@@ -213,6 +218,43 @@ export async function visitEntriesFromFileStream(
 	filePath: string,
 	visit: (entry: FileEntry) => void | boolean,
 	options: VisitEntriesFromFileStreamOptions = {},
+): Promise<SessionTitleUpdate | undefined> {
+	// A later correction may remove the first matching message. Only apply visitor
+	// limits after folding a stable journal snapshot, never to its physical prefix.
+	let projection: ProjectedJournal | undefined;
+	let count = 0,
+		seenBytes = 0;
+	try {
+		projection = await projectJournalFile(
+			filePath,
+			entry => {
+				if (options.shouldContinue?.() === false || count++ >= (options.maxRecords ?? Infinity)) return false;
+				if (
+					options.maxBytes !== undefined &&
+					(seenBytes += Buffer.byteLength(JSON.stringify(entry)) + 1) > options.maxBytes
+				)
+					return false;
+				return visit(entry);
+			},
+			options.shouldContinue,
+		);
+	} catch (error) {
+		if (!options.throwIfMissing && isEnoent(error)) return undefined;
+		throw error;
+	}
+	if (projection) {
+		options.onBytesConsumed?.(projection.sourceSize);
+		for (let i = 0; i < projection.malformedRecords; i++) options.onMalformedRecord?.();
+		return projection.titleSlot;
+	}
+	if (options.shouldContinue?.() === false) return undefined;
+	return visitLegacyEntriesFromFileStream(filePath, visit, options);
+}
+
+async function visitLegacyEntriesFromFileStream(
+	filePath: string,
+	visit: (entry: FileEntry) => void | boolean,
+	options: VisitEntriesFromFileStreamOptions,
 ): Promise<SessionTitleUpdate | undefined> {
 	let titleSlot: SessionTitleUpdate | undefined;
 	let sawFirstLine = false;
@@ -445,10 +487,16 @@ export async function loadEntriesFromFileStream(
 	filePath: string,
 	options?: Pick<VisitEntriesFromFileStreamOptions, "throwIfMissing">,
 ): Promise<SessionLoadResult> {
+	try {
+		const journal = await projectJournalFile(filePath);
+		if (journal) return journal;
+	} catch (error) {
+		if (!isEnoent(error) || options?.throwIfMissing) throw error;
+	}
 	const entries: FileEntry[] = [];
 	let malformedRecords = 0;
 	let bytesConsumed = 0;
-	const titleSlot = await visitEntriesFromFileStream(
+	const titleSlot = await visitLegacyEntriesFromFileStream(
 		filePath,
 		entry => {
 			entries.push(entry);
@@ -489,8 +537,14 @@ async function loadWithKnownSize(
 	if (shouldStreamEntries(storage, size)) {
 		loaded = await loadEntriesFromFileStream(filePath, { throwIfMissing: options?.throwIfMissing });
 	} else {
-		const reader = sessionContentReader(await storage.readText(filePath));
-		loaded = reader.result(await parseJsonlLenientAsync<FileEntry>(reader.body, reader));
+		const content = await storage.readText(filePath);
+		const projected = projectJournalText(content);
+		if (projected) {
+			loaded = projected;
+		} else {
+			const reader = sessionContentReader(content);
+			loaded = reader.result(await parseJsonlLenientAsync<FileEntry>(reader.body, reader));
+		}
 	}
 	return loaded.invalidHeader ? { ...loaded, entries: [] } : loaded;
 }
@@ -522,8 +576,21 @@ export async function loadSessionFile(
 	options: LoadSessionOptions = {},
 ): Promise<SessionLoadResult> {
 	try {
-		const statSize = storage.statSync(filePath).size;
-		return await loadWithKnownSize(filePath, storage, statSize, options);
+		const identity = storage instanceof FileSessionStorage ? await fs.stat(filePath) : undefined;
+		const statSize = identity?.size ?? storage.statSync(filePath).size;
+		const loaded = await loadWithKnownSize(filePath, storage, statSize, options);
+		if (identity) {
+			const after = await fs.stat(filePath);
+			if (
+				after.dev !== identity.dev ||
+				after.ino !== identity.ino ||
+				after.size !== loaded.sourceSize ||
+				after.mtimeMs !== identity.mtimeMs
+			)
+				throw new Error("Session changed during read; reopen before writing");
+			loaded.sourceIdentity = { dev: after.dev, ino: after.ino };
+		}
+		return loaded;
 	} catch (caught) {
 		// Windows reports ENOENT where POSIX reports ENOTDIR for a path running
 		// through a regular file; restore ENOTDIR so that path error is never
@@ -560,7 +627,9 @@ export async function loadEntriesFromFile(
 	storage: SessionStorage = new FileSessionStorage(),
 	options?: { throwIfMissing?: boolean },
 ): Promise<FileEntry[]> {
-	return (await loadSessionFile(filePath, storage, options)).entries;
+	const loaded = await loadSessionFile(filePath, storage, options);
+	if (loaded.journalTorn && options?.throwIfMissing) throw new Error("Torn journal cannot be forked safely");
+	return loaded.entries;
 }
 
 /**

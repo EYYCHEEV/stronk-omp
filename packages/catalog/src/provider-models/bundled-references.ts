@@ -86,10 +86,9 @@ export function createReferenceResolver<TApi extends Api>(
 			: () => providerReferenceSource;
 	return (modelId: string) => {
 		const providerRefs = getProviderReferences();
-		const globalRefs = getGlobalReferences();
 		const providerRef = providerRefs.get(modelId);
 		if (providerRef) return providerRef;
-		const globalRef = globalRefs.get(modelId);
+		const globalRef = getGlobalReferences().get(modelId);
 		return globalRef ? toModelSpec(globalRef as Model<TApi>) : undefined;
 	};
 }

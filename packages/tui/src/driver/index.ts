@@ -324,7 +324,9 @@ export function createTerminalDriver(
 		},
 	});
 
+	let resizeRevision = 0;
 	terminal.onResize((columns, rows) => {
+		resizeRevision++;
 		screenRows.set(rows);
 		writer.resize(columns, rows);
 		for (const listener of resizeListeners) listener(columns, rows);
@@ -481,7 +483,7 @@ export function createTerminalDriver(
 			dead = false;
 			restoredNow = false;
 			pendingNativeClose = "";
-			sessionEpoch++;
+			const epoch = ++sessionEpoch;
 			stream?.asyncWrites?.();
 			// Keep foreign fd-1/fd-2 writes off the viewport while we own the terminal; a failing output means
 			// it is gone. The private stream re-reads its size before the input half (whose SIGWINCH listener
@@ -494,31 +496,41 @@ export function createTerminalDriver(
 					process.on("SIGWINCH", refreshSize);
 				}
 			}
-			await terminal.start();
-			if (!running) return;
-			setJamoWidth(resolveJamoWidth(terminal.identity.id, env));
 			let kittyHold: Promise<void> | undefined;
-			if (terminal.identity.id === "ghostty" && terminal.capabilities.images === "kitty") {
-				const { promise, resolve } = Promise.withResolvers<void>();
-				kittyHold = promise;
-				const finish = (): void => {
-					clearTimeout(timer);
-					cancelKittyHold = undefined;
-					kittyReady.set(true);
-					resolve();
-				};
-				const timer = setTimeout(finish, GHOSTTY_IMAGE_DELAY_MS);
-				cancelKittyHold = finish;
-				kittyReady.set(false);
+			const capabilitiesReady = () => {
+				if (!running || epoch !== sessionEpoch) return;
+				setJamoWidth(resolveJamoWidth(terminal.identity.id, env));
+				if (terminal.identity.id === "ghostty" && terminal.capabilities.images === "kitty") {
+					const { promise, resolve } = Promise.withResolvers<void>();
+					kittyHold = promise;
+					const finish = (): void => {
+						clearTimeout(timer);
+						cancelKittyHold = undefined;
+						kittyReady.set(true);
+						resolve();
+					};
+					const timer = setTimeout(finish, GHOSTTY_IMAGE_DELAY_MS);
+					cancelKittyHold = finish;
+					kittyReady.set(false);
+				}
+			};
+			let geometry = resizeRevision;
+			let cursor;
+			if (terminal.startWithCursor) {
+				cursor = await terminal.startWithCursor(capabilitiesReady);
+			} else {
+				await terminal.start();
+				if (!running || epoch !== sessionEpoch) return;
+				capabilitiesReady();
+				geometry = resizeRevision;
+				cursor = await terminal.queryCursor();
 			}
-			screenRows.set(terminal.rows);
-			writer.resize(terminal.columns, terminal.rows);
-			const cursor = await terminal.queryCursor();
-			// Start the hold alongside the cursor probe, but don't let the first frame commit pending rows.
 			if (kittyHold) await kittyHold;
-			if (running) {
+			if (running && epoch === sessionEpoch) {
+				screenRows.set(terminal.rows);
+				writer.resize(terminal.columns, terminal.rows);
 				const defer = !terminal.tspExpected && !terminal.capabilities.tsp && options.deferShellLine?.();
-				writer.start(cursor, defer);
+				writer.start(geometry === resizeRevision ? cursor : null, defer);
 			}
 		},
 		stop: () => stop(false),
