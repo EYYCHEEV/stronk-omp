@@ -5,7 +5,7 @@ import {
 	resolveAnthropicApiVersion,
 } from "@oh-my-pi/pi-catalog/compat/anthropic";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
-import { hostMatchesUrl, isVertexRawPredictUrl, modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
+import { hostMatchesUrl, isVertexRawPredictUrl } from "@oh-my-pi/pi-catalog/hosts";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	getSupportedStandardEfforts,
@@ -170,6 +170,8 @@ import {
 	wrapFetchForCopilotFallback,
 } from "./github-copilot-headers";
 import { prepareAnthropicImageContext } from "./anthropic-images";
+export { anthropicHostRunsTool, shouldStripThinkingHistory } from "./anthropic-policy";
+import { getUmansWebSearchHeader, shouldStripThinkingHistory, shouldUseUmansGatewayWebSearch } from "./anthropic-policy";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
@@ -514,35 +516,6 @@ export function wrapFetchForCch(base: FetchImpl): FetchImpl {
 	};
 }
 
-const UMANS_WEBSEARCH_PROVIDER_HEADER = "X-Umans-Websearch-Provider";
-const UMANS_WEBSEARCH_TOOL_NAME = "web_search";
-
-function getUmansWebSearchHeader(
-	model: Model<"anthropic-messages">,
-	headers: Record<string, string> | undefined,
-): Record<string, string> | undefined {
-	if (!modelMatchesHost(model, "umans")) return undefined;
-	const explicit = getHeaderCaseInsensitive(headers, UMANS_WEBSEARCH_PROVIDER_HEADER);
-	const provider = (explicit !== undefined ? explicit : $env.UMANS_WEBSEARCH_PROVIDER)?.trim().toLowerCase();
-	return provider === "native" || provider === "exa" ? { [UMANS_WEBSEARCH_PROVIDER_HEADER]: provider } : undefined;
-}
-
-/**
- * Whether a request to `model` sends the tool `name` for the host to run itself, never dispatching the call to the
- * client: the same decision `encodeAnthropicToolName` makes on the wire.
- */
-export function anthropicHostRunsTool(
-	model: Model<"anthropic-messages">,
-	name: string,
-	headers?: Record<string, string>,
-): boolean {
-	const gatewayWebSearch = getUmansWebSearchHeader(model, mergeHeaders(model.headers, headers)) !== undefined;
-	return shouldUseUmansGatewayWebSearch(name, gatewayWebSearch);
-}
-
-function shouldUseUmansGatewayWebSearch(name: string, enabled: boolean): boolean {
-	return enabled && name.toLowerCase() === UMANS_WEBSEARCH_TOOL_NAME;
-}
 
 function encodeAnthropicToolName(
 	name: string,
@@ -3939,35 +3912,6 @@ function wantsAnthropicFastMode(model: Model<"anthropic-messages">, options: Ant
 	return model.compat.fastMode === true || (model.compat.firstPartyProvider && options?.serviceTier === "priority");
 }
 
-/** Whether a turn opens with reasoning (`fallback` is transparent); `undefined` for no or malformed lead. */
-function isThinkingLed(content: readonly unknown[]): boolean | undefined {
-	for (const block of content) {
-		if (block == null || typeof block !== "object") return undefined;
-		const type = (block as { type?: unknown }).type;
-		if (type !== "fallback") return type === "thinking" || type === "redactedThinking";
-	}
-	return undefined;
-}
-
-/**
- * Whether the conversation has stopped being thinking-led (Factory Droid's rule
- * for `compat.stripThinkingHistory`): no assistant turn opens with reasoning, or
- * the turn after the last user message does not.
- */
-export function shouldStripThinkingHistory(messages: readonly Message[]): boolean {
-	let hasAssistant = false;
-	let anyThinkingLed = false;
-	for (const message of messages) {
-		if (message.role !== "assistant" || !Array.isArray(message.content) || message.content.length === 0) continue;
-		hasAssistant = true;
-		if (isThinkingLed(message.content)) anyThinkingLed = true;
-	}
-	if (hasAssistant && !anyThinkingLed) return true;
-	const lastUser = messages.findLastIndex(message => message.role === "user");
-	const next = lastUser === -1 ? undefined : messages[lastUser + 1];
-	if (next?.role !== "assistant" || !Array.isArray(next.content) || next.content.length === 0) return false;
-	return isThinkingLed(next.content) === false;
-}
 
 /** Whether earlier effort controls (any control, or above `high`) rule out `thinking: disabled`. */
 function effortControlsBlockDisabledThinking(

@@ -104,6 +104,50 @@ async function started(options: Partial<ProcessInputOptions> = {}) {
 }
 
 describe("ProcessTerminalInput lifecycle", () => {
+	it.each([
+		[false, false], [true, false], [false, true], [true, true],
+	])("shares the startup deadline (capabilities %s, cursor %s)", async (caps, cpr) => {
+		const h = setup({ probeTimeoutMs: 40 });
+		const ready = { count: 0 };
+		const start = h.input.startWithCursor(() => { ready.count++; });
+		expect(h.out().match(/\x1b\[6n/g)).toHaveLength(1);
+		if (caps) h.settle();
+		if (cpr) h.feed("\x1b[7;4R");
+		if (!caps || !cpr) h.clock.advance(40);
+		expect(await start).toEqual(cpr ? { row: 6, col: 3 } : null);
+		expect(ready.count).toBe(1);
+		if (!cpr) {
+			h.settle();
+			expect(h.out().match(/\x1b\[6n/g)).toHaveLength(1);
+			h.feed("\x1b[1;5R");
+			expect(h.ids()).toContain("ctrl+f3");
+		}
+	});
+
+	it("keeps the width sample out of the outstanding startup cursor slot", async () => {
+		const h = setup();
+		const start = h.input.startWithCursor(() => {});
+		h.settle();
+		expect(h.out().match(/\x1b\[6n/g)).toHaveLength(1);
+		h.feed("\x1b[9;5R");
+		expect(await start).toEqual({ row: 8, col: 4 });
+		expect(h.out().match(/\x1b\[6n/g)).toHaveLength(3);
+		h.feed("\x1b[5;1R\x1b[5;3R", DA1);
+		expect(h.input.capabilities.emoji.vs16Wide).toBe(true);
+		expect(h.received).toEqual([]);
+	});
+
+	it("stopping one negotiation does not settle the restarted input's cursor", async () => {
+		const h = setup();
+		const old = h.input.startWithCursor(() => {});
+		h.input.stop();
+		const next = h.input.startWithCursor(() => {});
+		expect(await old).toBeNull();
+		h.feed("\x1b[4;3R");
+		h.settle();
+		expect(await next).toEqual({ row: 3, col: 2 });
+	});
+
 	it("enters raw mode, normalizes the keypad, and guards every startup probe behind DA1 sentinels", async () => {
 		const h = setup();
 		const done = h.input.start();

@@ -211,6 +211,11 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 	...settersFor(LIST_FIELDS, field => (result, value) => {
 		(result[field] ??= []).push(value);
 	}),
+	"--oauth-account": assign("oauthAccount", value => {
+		const match = /^([a-z0-9][a-z0-9._-]*):([1-9]\d*)$/i.exec(value.trim());
+		if (!match || !Number.isSafeInteger(Number(match[2]))) throw new CliUsageError("--oauth-account expects <provider>:<positive row id>");
+		return { provider: match[1]!.toLowerCase(), credentialId: Number(match[2]) };
+	}),
 	"--mode": oneOf("mode", MODES),
 	"--goal": assign("goal", value => {
 		if (!value.trim()) throw new CliUsageError("--goal requires a non-empty objective.");

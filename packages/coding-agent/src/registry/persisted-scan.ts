@@ -381,14 +381,14 @@ function nestedPatchFilesFor(dir: string, transcriptName: string, entries: reado
 }
 
 /**
- * Read only the small session prefix needed by the Hub. A subagent's first
- * `session_init` is written before its conversation, so this never walks a
- * multi-megabyte historical transcript just to populate one roster row.
+ * Visit the logical metadata prefix. The journal loader validates later
+ * corrections before delivering entries; cancellation still stops that scan.
  */
 async function readPersistedAgentMetadata(
 	sessionFile: string,
 	nestedPatchPaths: readonly string[] = [],
 	storage?: SessionStorage,
+	shouldContinue?: () => boolean,
 ): Promise<PersistedAgentMetadata> {
 	// Settle immediately instead of leaving a rejecting promise pending while
 	// the transcript stream runs: a stat fault (EACCES/EMFILE/EIO) must not
@@ -461,7 +461,7 @@ async function readPersistedAgentMetadata(
 				};
 				return false;
 			},
-			{ maxRecords: MAX_METADATA_LINES },
+			{ maxRecords: MAX_METADATA_LINES, shouldContinue },
 			storage,
 		);
 	} catch (error) {
@@ -626,7 +626,7 @@ async function registerPersistedSubagentsFromDir(
 			if (existing && existing.kind !== "advisor") continue;
 			if (!existing || existing.sessionFile !== sessionFile || agentTranscriptStorage(existing) !== storage) {
 				const [metadata, rootId] = await Promise.all([
-					readPersistedAgentMetadata(sessionFile, [], storage),
+					readPersistedAgentMetadata(sessionFile, [], storage, shouldContinue),
 					rootSessionId(),
 				]);
 				if (!shouldContinue()) return;
@@ -733,6 +733,7 @@ async function registerPersistedSubagentsFromDir(
 					sessionFile,
 					storage ? [] : nestedPatchFilesFor(dir, name, entries as readonly fs.Dirent[]),
 					storage,
+					shouldContinue,
 				),
 				rootSessionId(),
 			]);

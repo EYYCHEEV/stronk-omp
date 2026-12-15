@@ -1,0 +1,308 @@
+diff --git a/packages/tui/src/driver/index.ts b/packages/tui/src/driver/index.ts
+index 21b9991636..16d4b537c8 100644
+--- a/packages/tui/src/driver/index.ts
++++ b/packages/tui/src/driver/index.ts
+@@ -324,7 +324,9 @@ export function createTerminalDriver(
+ 		},
+ 	});
+ 
++	let resizeRevision = 0;
+ 	terminal.onResize((columns, rows) => {
++		resizeRevision++;
+ 		screenRows.set(rows);
+ 		writer.resize(columns, rows);
+ 		for (const listener of resizeListeners) listener(columns, rows);
+@@ -481,7 +483,7 @@ export function createTerminalDriver(
+ 			dead = false;
+ 			restoredNow = false;
+ 			pendingNativeClose = "";
+-			sessionEpoch++;
++			const epoch = ++sessionEpoch;
+ 			stream?.asyncWrites?.();
+ 			// Keep foreign fd-1/fd-2 writes off the viewport while we own the terminal; a failing output means
+ 			// it is gone. The private stream re-reads its size before the input half (whose SIGWINCH listener
+@@ -494,31 +496,41 @@ export function createTerminalDriver(
+ 					process.on("SIGWINCH", refreshSize);
+ 				}
+ 			}
+-			await terminal.start();
+-			if (!running) return;
+-			setJamoWidth(resolveJamoWidth(terminal.identity.id, env));
+ 			let kittyHold: Promise<void> | undefined;
+-			if (terminal.identity.id === "ghostty" && terminal.capabilities.images === "kitty") {
+-				const { promise, resolve } = Promise.withResolvers<void>();
+-				kittyHold = promise;
+-				const finish = (): void => {
+-					clearTimeout(timer);
+-					cancelKittyHold = undefined;
+-					kittyReady.set(true);
+-					resolve();
+-				};
+-				const timer = setTimeout(finish, GHOSTTY_IMAGE_DELAY_MS);
+-				cancelKittyHold = finish;
+-				kittyReady.set(false);
++			const capabilitiesReady = () => {
++				if (!running || epoch !== sessionEpoch) return;
++				setJamoWidth(resolveJamoWidth(terminal.identity.id, env));
++				if (terminal.identity.id === "ghostty" && terminal.capabilities.images === "kitty") {
++					const { promise, resolve } = Promise.withResolvers<void>();
++					kittyHold = promise;
++					const finish = (): void => {
++						clearTimeout(timer);
++						cancelKittyHold = undefined;
++						kittyReady.set(true);
++						resolve();
++					};
++					const timer = setTimeout(finish, GHOSTTY_IMAGE_DELAY_MS);
++					cancelKittyHold = finish;
++					kittyReady.set(false);
++				}
++			};
++			let geometry = resizeRevision;
++			let cursor;
++			if (terminal.startWithCursor) {
++				cursor = await terminal.startWithCursor(capabilitiesReady);
++			} else {
++				await terminal.start();
++				if (!running || epoch !== sessionEpoch) return;
++				capabilitiesReady();
++				geometry = resizeRevision;
++				cursor = await terminal.queryCursor();
+ 			}
+-			screenRows.set(terminal.rows);
+-			writer.resize(terminal.columns, terminal.rows);
+-			const cursor = await terminal.queryCursor();
+-			// Start the hold alongside the cursor probe, but don't let the first frame commit pending rows.
+ 			if (kittyHold) await kittyHold;
+-			if (running) {
++			if (running && epoch === sessionEpoch) {
++				screenRows.set(terminal.rows);
++				writer.resize(terminal.columns, terminal.rows);
+ 				const defer = !terminal.tspExpected && !terminal.capabilities.tsp && options.deferShellLine?.();
+-				writer.start(cursor, defer);
++				writer.start(geometry === resizeRevision ? cursor : null, defer);
+ 			}
+ 		},
+ 		stop: () => stop(false),
+diff --git a/packages/tui/src/driver/io.ts b/packages/tui/src/driver/io.ts
+index 2d016dfc4e..de686e3b35 100644
+--- a/packages/tui/src/driver/io.ts
++++ b/packages/tui/src/driver/io.ts
+@@ -76,6 +76,8 @@ export interface TerminalInput extends Pick<
+ 	setMouse(tracking: MouseTracking, reportFocus?: boolean): void;
+ 	/** Re-query the background color (OSC 11); the answer arrives through `onCapabilities`. */
+ 	refreshAppearance(): void;
++	/** Start with an anchor in the capability probe window. Signal capabilities independently for image readiness. */
++	startWithCursor?(capabilitiesReady: () => void): Promise<{ readonly row: number; readonly col: number } | null>;
+ 	/** Ask for the cursor position (CPR); null when the terminal does not answer in time. */
+ 	queryCursor(): Promise<{ readonly row: number; readonly col: number } | null>;
+ 	/** `sequence` wrapped so it reaches the outer terminal through the multiplexer. */
+diff --git a/packages/tui/src/driver/process/terminal-input.ts b/packages/tui/src/driver/process/terminal-input.ts
+index f638f0150e..2c16e7d16e 100644
+--- a/packages/tui/src/driver/process/terminal-input.ts
++++ b/packages/tui/src/driver/process/terminal-input.ts
+@@ -337,7 +337,7 @@ export class ProcessTerminalInput implements TerminalInput {
+ 	/** The DECRPM status for 2027, once reported. */
+ 	#graphemeStatus: number | null = null;
+ 	/** `start()` has not resolved yet: the emoji width probe may still print. */
+-	#startup = false;
++	#startup: PromiseWithResolvers<void> | null = null;
+ 	/** Cursor reports the emoji width probe collected; null when no probe is pending. */
+ 	#emojiProbe: { row: number; col: number }[] | null = null;
+ 	#lastIdempotentRestore = "";
+@@ -433,7 +433,18 @@ export class ProcessTerminalInput implements TerminalInput {
+ 	}
+ 
+ 	async start(): Promise<void> {
+-		if (this.#started) return;
++		await this.#start();
++	}
++
++	startWithCursor(capabilitiesReady: () => void): Promise<{ row: number; col: number } | null> {
++		return this.#start(capabilitiesReady);
++	}
++
++	async #start(capabilitiesReady?: () => void): Promise<{ row: number; col: number } | null> {
++		if (this.#started) {
++			capabilitiesReady?.();
++			return null;
++		}
+ 		this.#started = true;
+ 		this.#lastIdempotentRestore = "";
+ 		this.#lastPopRestore = "";
+@@ -461,14 +472,19 @@ export class ProcessTerminalInput implements TerminalInput {
+ 		const cellAspect = this.#windowsTerminal ? this.#awaitCellAspect() : undefined;
+ 		// tmux forwards paste markers only while the pane's own 2004 flag is set, and may not answer DECRQM 2004.
+ 		this.#rearmPaste = this.#multiplexer === "tmux";
+-		this.#startup = true;
++		const window = (this.#startup = Promise.withResolvers<void>());
++		const anchor = capabilitiesReady ? Promise.withResolvers<{ row: number; col: number } | null>() : undefined;
++		if (anchor) {
++			this.#cpr = anchor;
++			this.#syncCprPending();
++		}
+ 		let unicode = "";
+ 		if (this.#identity.id === "wezterm" && !insideMultiplexer(this.#env)) {
+ 			unicode = WEZTERM_UNICODE_PUSH;
+ 			this.#unicodeVersionPushed = true;
+ 		}
+ 
+-		this.#port.write(`\x1b[?2004h${NORMAL_KEYS}${unicode}${PROBE_GUARD_BEGIN}`);
++		this.#port.write(`\x1b[?2004h${NORMAL_KEYS}${unicode}${anchor ? "\x1b[6n" : ""}${PROBE_GUARD_BEGIN}`);
+ 		// Unicode 14 widths advance U+FE0F two cells.
+ 		if (unicode) this.#setVs16Wide(true);
+ 		const keyboard = this.#probe("\x1b[?u", () => {
+@@ -478,14 +494,29 @@ export class ProcessTerminalInput implements TerminalInput {
+ 		// A multiplexer that owns the color scheme answers CSI ?996n itself; that
+ 		// CSI ?997 reply then outranks the forwarded OSC 11 background.
+ 		if (this.#schemeOwner) this.#port.write("\x1b[?996n");
+-		const modes = this.#probe(this.#modeQueries(), () => this.#modesSettled());
++		const modes = this.#probe(this.#modeQueries(), () => {
++			this.#modesSettled();
++			if (!anchor && this.#startup === window && this.#emojiProbeNeeded()) this.#probeEmojiWidth();
++		});
+ 		this.#port.write(PROBE_GUARD_END);
+ 
+-		const { promise: timeout, resolve } = Promise.withResolvers<void>();
+-		const cancel = this.#schedule(this.#probeTimeoutMs, resolve);
+-		await Promise.race([Promise.all([keyboard, background, modes, cellAspect]), timeout]);
+-		cancel();
+-		this.#startup = false;
++		const cancel = this.#schedule(this.#probeTimeoutMs, () => {
++			this.#startup = null;
++			if (anchor && this.#cpr === anchor) this.#settleCursor(null);
++			window.resolve();
++		});
++		try {
++			await Promise.race([Promise.all([keyboard, background, modes, cellAspect]), window.promise]);
++			capabilitiesReady?.();
++			const position = anchor ? await anchor.promise : null;
++			// The two CPRs that measure emoji width must never contend with the viewport CPR.
++			if (position && this.#startup === window && this.#emojiProbeNeeded()) this.#probeEmojiWidth();
++			return position;
++		} finally {
++			cancel();
++			if (this.#startup === window) this.#startup = null;
++			if (anchor && this.#cpr === anchor) this.#settleCursor(null);
++		}
+ 	}
+ 
+ 	/**
+@@ -547,7 +578,8 @@ export class ProcessTerminalInput implements TerminalInput {
+ 		this.#unansweredDa1 = 0;
+ 		this.#backgroundQuery = null;
+ 		this.#backgroundQueued = false;
+-		this.#startup = false;
++		this.#startup?.resolve();
++		this.#startup = null;
+ 		this.#emojiProbe = null;
+ 		if (this.#cpr) {
+ 			this.#cpr.resolve(null);
+@@ -1043,7 +1075,6 @@ export class ProcessTerminalInput implements TerminalInput {
+ 		this.#decideSixel();
+ 		const pollable = this.#platform === "win32" && Boolean(this.#env.WT_SESSION);
+ 		if (pollable && !this.#colorSchemeReports) this.#pollAppearance();
+-		if (this.#emojiProbeNeeded()) this.#probeEmojiWidth();
+ 	}
+ 
+ 	/**
+diff --git a/packages/tui/test/driver-io/terminal-input.test.ts b/packages/tui/test/driver-io/terminal-input.test.ts
+index cf58702096..f20b13ca91 100644
+--- a/packages/tui/test/driver-io/terminal-input.test.ts
++++ b/packages/tui/test/driver-io/terminal-input.test.ts
+@@ -104,6 +104,50 @@ async function started(options: Partial<ProcessInputOptions> = {}) {
+ }
+ 
+ describe("ProcessTerminalInput lifecycle", () => {
++	it.each([
++		[false, false], [true, false], [false, true], [true, true],
++	])("shares the startup deadline (capabilities %s, cursor %s)", async (caps, cpr) => {
++		const h = setup({ probeTimeoutMs: 40 });
++		const ready = { count: 0 };
++		const start = h.input.startWithCursor(() => { ready.count++; });
++		expect(h.out().match(/\x1b\[6n/g)).toHaveLength(1);
++		if (caps) h.settle();
++		if (cpr) h.feed("\x1b[7;4R");
++		if (!caps || !cpr) h.clock.advance(40);
++		expect(await start).toEqual(cpr ? { row: 6, col: 3 } : null);
++		expect(ready.count).toBe(1);
++		if (!cpr) {
++			h.settle();
++			expect(h.out().match(/\x1b\[6n/g)).toHaveLength(1);
++			h.feed("\x1b[1;5R");
++			expect(h.ids()).toContain("ctrl+f3");
++		}
++	});
++
++	it("keeps the width sample out of the outstanding startup cursor slot", async () => {
++		const h = setup();
++		const start = h.input.startWithCursor(() => {});
++		h.settle();
++		expect(h.out().match(/\x1b\[6n/g)).toHaveLength(1);
++		h.feed("\x1b[9;5R");
++		expect(await start).toEqual({ row: 8, col: 4 });
++		expect(h.out().match(/\x1b\[6n/g)).toHaveLength(3);
++		h.feed("\x1b[5;1R\x1b[5;3R", DA1);
++		expect(h.input.capabilities.emoji.vs16Wide).toBe(true);
++		expect(h.received).toEqual([]);
++	});
++
++	it("stopping one negotiation does not settle the restarted input's cursor", async () => {
++		const h = setup();
++		const old = h.input.startWithCursor(() => {});
++		h.input.stop();
++		const next = h.input.startWithCursor(() => {});
++		expect(await old).toBeNull();
++		h.feed("\x1b[4;3R");
++		h.settle();
++		expect(await next).toEqual({ row: 3, col: 2 });
++	});
++
+ 	it("enters raw mode, normalizes the keypad, and guards every startup probe behind DA1 sentinels", async () => {
+ 		const h = setup();
+ 		const done = h.input.start();
+diff --git a/packages/tui/test/driver-output/driver.test.ts b/packages/tui/test/driver-output/driver.test.ts
+index df2925b835..eb01ddc12f 100644
+--- a/packages/tui/test/driver-output/driver.test.ts
++++ b/packages/tui/test/driver-output/driver.test.ts
+@@ -137,6 +137,22 @@ async function setup(
+ }
+ 
+ describe("createTerminalDriver", () => {
++	it.each([false, true])("preserves a partial shell line only for a current startup anchor (resized: %s)", async resized => {
++		const { driver, output } = await setup({}, {}, {}, (_, input) => {
++			Object.assign(input, {
++				async startWithCursor(ready: () => void) {
++					await input.start();
++					ready();
++					if (resized) input.resize(40, 10);
++					return { row: 2, col: 9 };
++				},
++				queryCursor() { throw new Error("duplicate startup cursor probe"); },
++			});
++		});
++		expect(output().includes("\r\n")).toBe(!resized);
++		await driver.stop();
++	});
++
+ 	it("routes the input half's bytes and frames through one sink, in order", async () => {
+ 		const { driver, input, output } = await setup();
+ 
+diff --git a/packages/tui/test/native/host-optimistic.test.tsx b/packages/tui/test/native/host-optimistic.test.tsx
+index f5c4fe0807..d37faa2a82 100644
+--- a/packages/tui/test/native/host-optimistic.test.tsx
++++ b/packages/tui/test/native/host-optimistic.test.tsx
+@@ -227,9 +227,10 @@ describe("startHost in a plain terminal", () => {
+ 			),
+ 		}));
+ 		surface.focus(field);
+-		const host = await launch(surface, stdin, { probeTimeoutMs: 50 }, () => {
+-			stdin.emit("data", Buffer.from("hi"));
+-			stdin.emit("data", Buffer.from(DA1 + DA1 + DA1));
++		let initial = "";
++		const host = await launch(surface, stdin, { probeTimeoutMs: 50, write: chunk => { initial += chunk; } }, () => {
++			expect(initial).toContain("\x1b[6n");
++			stdin.emit("data", Buffer.from("hi" + DA1.repeat(3) + "\x1b[7;4R"));
+ 		});
+ 		expect(host.native).toBe(false);
+ 		expect(text()).toBe("hi");

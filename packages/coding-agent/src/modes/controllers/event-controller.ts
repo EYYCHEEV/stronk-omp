@@ -65,7 +65,6 @@ import { PROPOSE_COMMAND_NAME } from "../../tools/details/resolve";
 import type { TodoPhase } from "../../tools/details/todo";
 import { proposeDispatchDetails } from "../../tools/resolve";
 import { cfgSpeechEnabled, cfgSpeechMode } from "../../tts/settings";
-import { SpeechEnhancer } from "../../tts/speech-enhancer";
 import { vocalizer } from "../../tts/vocalizer";
 import type { TranscriptBlock } from "../../ui/shell";
 import { toolEditMode } from "../../ui/tools/edit";
@@ -579,18 +578,22 @@ export class EventController {
 					}
 				: null,
 		);
-		vocalizer.setEnhancer(
-			session?.modelRegistry && session.agent && session.settings
-				? new SpeechEnhancer({
-						settings: session.settings,
-						registry: session.modelRegistry,
-						sessionId: session.sessionId,
-						metadataResolver: provider => session.agent.metadataForProvider(provider),
-						getSessionProvider: () => session.model?.provider,
-						usageLedger: session.sessionManager,
-					})
-				: null,
-		);
+		if (session?.modelRegistry && session.agent && session.settings) {
+			const deps: import("../../tts/speech-enhancer").SpeechEnhancerDeps = {
+				settings: session.settings,
+				registry: session.modelRegistry,
+				sessionId: session.sessionId,
+				metadataResolver: provider => session.agent.metadataForProvider(provider),
+				getSessionProvider: () => session.model?.provider,
+				usageLedger: session.sessionManager,
+			};
+			vocalizer.setEnhancerFactory(() => {
+				const { SpeechEnhancer } = require("../../tts/speech-enhancer") as typeof import("../../tts/speech-enhancer");
+				return new SpeechEnhancer(deps);
+			});
+		} else {
+			vocalizer.setEnhancerFactory(null);
+		}
 		this.#streamingReveal = new StreamingRevealController({
 			// Extension text renderers get the full text so far on each drawn update (deltas within one
 			// frame are coalesced), never a partly revealed prefix from the typing reveal. A terminal that

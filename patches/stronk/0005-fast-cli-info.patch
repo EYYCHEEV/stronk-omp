@@ -1,0 +1,11 @@
+diff --git a/packages/coding-agent/src/cli.ts b/packages/coding-agent/src/cli.ts
+index 38b6112a8a37c9a85f7dafe9b6b85f1f3ede7ef5..fd69bcfffc8c85767e89071a02166a2178a8fd5c 100755
+--- a/packages/coding-agent/src/cli.ts
++++ b/packages/coding-agent/src/cli.ts
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env bun
+-import { denyEvaluationIngress } from "@oh-my-pi/pi-utils";
++import { denyEvaluationIngress } from "@oh-my-pi/pi-utils/evaluation-policy";
+ // Strip macOS malloc-stack-logging vars in the parent entrypoint, before any
+ // subprocess/worker spawn. libmalloc reads MallocStackLogging /
+ // MallocStackLoggingNoCompact during malloc bootstrap (pre-main) in every child

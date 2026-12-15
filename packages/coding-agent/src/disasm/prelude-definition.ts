@@ -7,12 +7,11 @@ import dsmDocumentation from "../prompts/tools/dsm.md" with { type: "text" };
 import dsmGuidance from "../prompts/tools/dsm-guidance.md" with { type: "text" };
 import type { ToolSession } from "../tools";
 import { resolveToCwd } from "../tools/path-utils";
-import { parseBinaryView } from "../tools/read-binary";
 import { cfgToolsMaxTimeout } from "../tools/settings";
 import { clampTimeout } from "../tools/tool-timeouts";
 import { cfgDisasmBackend } from "./active";
 import { DISASM_BACKEND_IDS, DISASM_BACKENDS, type DisasmBackendId, databaseOwner } from "./backend";
-import { acquireDatabase, type DisasmDatabase, findDatabaseHandle, findOpenDatabase, listDatabases } from "./client";
+import type { DisasmDatabase } from "./client";
 // @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
 import dsmJavascript from "./prelude.js" with { type: "text" };
 import dsmPython from "./prelude.py" with { type: "text" };
@@ -156,6 +155,7 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 			return backend;
 		};
 		const backend = active();
+		const { acquireDatabase, findDatabaseHandle, findOpenDatabase, listDatabases } = require("./client") as typeof import("./client");
 		const remember = async (db: DisasmDatabase, expected = db.handle) => {
 			active(backend);
 			const reference = await db.retain(expected);
@@ -251,7 +251,7 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 		const options = { signal, timeoutMs: REQUEST_TIMEOUT_MS };
 		switch (params.action) {
 			case "view":
-				return (await db.request<{ text: string }>("view", parseBinaryView(params.view ?? "overview"), options))
+				return (await db.request<{ text: string }>("view", (require("../tools/read-binary") as typeof import("../tools/read-binary")).parseBinaryView(params.view ?? "overview"), options))
 					.text;
 			case "exec": {
 				const seconds = clampTimeout("dsm", params.timeout, cfgToolsMaxTimeout.get(session.settings));

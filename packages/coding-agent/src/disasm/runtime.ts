@@ -1,19 +1,16 @@
-import { resolveBinjaRuntime } from "../binja/runtime";
-import { ghidraInstallStatus } from "../ghidra/install";
-import { resolveGhidraRuntime } from "../ghidra/runtime";
-import { resolveIdaRuntime } from "../ida/runtime";
+import { ghidraInstallStatus } from "../ghidra/install-status";
 import type { ToolSession } from "../tools";
 import type { DisasmBackendId, WorkerRuntime } from "./backend";
 
 /** Resolve a backend's worker interpreter and environment, provisioning Ghidra on first use. */
-export function resolveWorkerRuntime(session: ToolSession, backend: DisasmBackendId): Promise<WorkerRuntime> {
+export async function resolveWorkerRuntime(session: ToolSession, backend: DisasmBackendId): Promise<WorkerRuntime> {
 	switch (backend) {
 		case "ida":
-			return resolveIdaRuntime(session);
+			return (await import("../ida/runtime")).resolveIdaRuntime(session);
 		case "ghidra":
-			return resolveGhidraRuntime(session);
+			return (await import("../ghidra/runtime")).resolveGhidraRuntime(session);
 		case "binja":
-			return resolveBinjaRuntime(session);
+			return (await import("../binja/runtime")).resolveBinjaRuntime(session);
 	}
 }
 

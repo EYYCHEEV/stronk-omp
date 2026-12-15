@@ -1,0 +1,157 @@
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { homedir } from "node:os";
+import { basename, resolve } from "node:path";
+
+import { BLOCK_REASON, isProtectedPath } from "./path-policy";
+
+export { BLOCK_REASON };
+
+type ToolCallEvent = {
+  toolName?: unknown;
+  input?: unknown;
+};
+
+type ToolCallContext = {
+  cwd?: unknown;
+};
+
+type Block = {
+  block: true;
+  reason: string;
+};
+
+const BLOCKED: Block = Object.freeze({ block: true, reason: BLOCK_REASON });
+const COMMAND_BLOCKED: Block = Object.freeze({
+  block: true,
+  reason: `${BLOCK_REASON} This command names a protected file (an env file, key, token, credential path or process environment file). If you only mention it in text, write the text to a file with the write tool and pass the file, or say it in words. Never rename or copy a protected file to get past this.`,
+});
+const DIRECT_TOOLS: Record<string, true> = { read: true, grep: true };
+const COMMAND_TOOLS: Record<string, true> = { bash: true, shell: true, exec: true };
+
+const PRIVILEGED_COMMANDS: Record<string, true> = {
+  doas: true,
+  pkexec: true,
+  su: true,
+  sudo: true,
+};
+
+function addCandidate(candidates: Set<string>, value: string): void {
+  let candidate = value.trim();
+  if (candidate.length === 0 || candidate.length > 4096) return;
+  candidate = candidate.replace(/^["'`]+|["'`,]+$/g, "");
+  if (candidate.length === 0) return;
+  candidates.add(candidate);
+
+  const assignment = candidate.indexOf("=");
+  if (assignment > 0 && assignment + 1 < candidate.length) {
+    candidates.add(candidate.slice(assignment + 1));
+  }
+}
+
+function directCandidates(input: Record<string, unknown>): string[] {
+  const candidates = new Set<string>();
+  if (typeof input.path === "string") {
+    addCandidate(candidates, input.path);
+    for (const part of input.path.split(/[;\n]/)) addCandidate(candidates, part);
+  }
+  if (Array.isArray(input.paths)) {
+    for (const value of input.paths) {
+      if (typeof value === "string") addCandidate(candidates, value);
+    }
+  }
+  return [...candidates];
+}
+
+function commandFragments(command: unknown): string[] {
+  return typeof command === "string"
+    ? [command]
+    : Array.isArray(command) && command.every((item) => typeof item === "string")
+      ? command
+      : [];
+}
+
+function visibleCommand(fragment: string): string {
+  return fragment
+    .replace(/\\\r?\n/g, "")
+    .replace(/\\([^\r\n])/g, "$1")
+    .replace(/["'`]/g, "");
+}
+
+function commandCandidates(command: unknown): string[] {
+  const candidates = new Set<string>();
+
+  for (const fragment of commandFragments(command)) {
+    const visible = visibleCommand(fragment);
+    addCandidate(candidates, fragment);
+    for (const token of visible.split(/[\s;|&()<>\[\]{}]+/)) {
+      addCandidate(candidates, token);
+    }
+    for (const token of visible.split(/[\s;|&()<>]+/)) {
+      if (/^[:@]?\/proc\//.test(token)) addCandidate(candidates, token);
+    }
+  }
+  return [...candidates];
+}
+
+function namesPrivilegedExecutable(command: unknown): boolean {
+  for (const fragment of commandFragments(command)) {
+    for (const clause of visibleCommand(fragment).split(/[;\n|&()]+/)) {
+      const executable = clause
+        .trim()
+        .split(/\s+/)
+        .find((word) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word));
+      if (executable && PRIVILEGED_COMMANDS[basename(executable)]) return true;
+    }
+  }
+  return false;
+}
+
+export async function handleToolCall(
+  event: ToolCallEvent,
+  context: ToolCallContext,
+): Promise<Block | undefined> {
+  const toolName = typeof event.toolName === "string" ? event.toolName.toLowerCase() : "";
+  const directTool = DIRECT_TOOLS[toolName] === true;
+  const commandTool = COMMAND_TOOLS[toolName] === true;
+  if (!directTool && !commandTool) return undefined;
+  const blocked = commandTool ? COMMAND_BLOCKED : BLOCKED;
+  if (
+    typeof event.input !== "object" ||
+    event.input === null ||
+    Array.isArray(event.input) ||
+    typeof context.cwd !== "string" ||
+    context.cwd.length === 0
+  ) {
+    return blocked;
+  }
+  const input = event.input as Record<string, unknown>;
+
+  try {
+    const cwd =
+      commandTool && typeof input.cwd === "string" && input.cwd.length > 0
+        ? resolve(context.cwd, input.cwd)
+        : resolve(context.cwd);
+    const candidates = directTool
+      ? directCandidates(input)
+      : commandCandidates(input.command);
+    if (candidates.length === 0) return blocked;
+    const allowInaccessibleParent =
+      commandTool &&
+      !candidates.some((candidate) => PRIVILEGED_COMMANDS[candidate]) &&
+      !namesPrivilegedExecutable(input.command);
+
+    const home = homedir();
+    for (const candidate of candidates) {
+      if (await isProtectedPath(candidate, cwd, home, allowInaccessibleParent)) {
+        return blocked;
+      }
+    }
+    return undefined;
+  } catch {
+    return blocked;
+  }
+}
+
+export default function safeReadBlock(pi: ExtensionAPI): void {
+  pi.on("tool_call", (event, context) => handleToolCall(event, context));
+}

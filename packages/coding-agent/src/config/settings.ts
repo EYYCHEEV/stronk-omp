@@ -4165,11 +4165,16 @@ export class Settings {
 				const selector = bundledSelector(provider, model => model.webSearchModel);
 				return selector ? [selector] : [];
 			};
-			const geminiSelectors = (model: string): string[] => [`google/${model}`];
-			const webSelectors = (provider: string, geminiModel: string): string[] => {
+			const geminiSelectors = (): string[] => {
+				const model = typeof legacyGeminiModel === "string" && legacyGeminiModel.trim()
+					? legacyGeminiModel.trim()
+					: getBundledModels("google").find(model => model.webSearchModel)?.webSearchModel ?? "";
+				return [`google/${model}`];
+			};
+			const webSelectors = (provider: string): string[] => {
 				switch (provider) {
 					case "gemini":
-						return geminiSelectors(geminiModel);
+						return geminiSelectors();
 					case "anthropic":
 						return webSearchSelector("anthropic");
 					case "codex":
@@ -4182,20 +4187,16 @@ export class Settings {
 						return isRegisteredSearchEngine(provider) ? [`web/${provider}`] : [];
 				}
 			};
-			const geminiModel =
-				typeof legacyGeminiModel === "string" && legacyGeminiModel.trim()
-					? legacyGeminiModel.trim()
-					: (getBundledModels("google").find(model => model.webSearchModel)?.webSearchModel ?? "");
 			const excludedWebProviders = new Set(
 				Array.isArray(legacyWebExclude)
 					? legacyWebExclude.filter(
 							(value): value is string =>
-								typeof value === "string" && webSelectors(value, geminiModel).length > 0,
+								typeof value === "string" && webSelectors(value).length > 0,
 						)
 					: [],
 			);
 			const isWebSelectorExcluded = (selector: string): boolean => {
-				if (excludedWebProviders.has("gemini") && geminiSelectors(geminiModel).includes(selector)) return true;
+				if (excludedWebProviders.has("gemini") && geminiSelectors().includes(selector)) return true;
 				if (excludedWebProviders.has("anthropic") && selector.startsWith("anthropic/")) return true;
 				if (excludedWebProviders.has("codex") && selector.startsWith("openai-codex/")) return true;
 				if (excludedWebProviders.has("xai") && (selector.startsWith("xai/") || selector.startsWith("xai-oauth/"))) {
@@ -4212,7 +4213,7 @@ export class Settings {
 					? [legacyWebSearch]
 					: [];
 			const orderedWebSelectors = orderedWebProviders.flatMap(value =>
-				typeof value === "string" ? webSelectors(value, geminiModel) : [],
+				typeof value === "string" ? webSelectors(value) : [],
 			);
 			// The Gemini model only shapes an ordered `gemini` entry; the defaults hold no chat models.
 			if (orderedWebSelectors.length > 0 || excludedWebProviders.size > 0) {

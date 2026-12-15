@@ -1055,7 +1055,12 @@ export class SessionMaintenance {
 	/** Persists a prune (undoing it if the rewrite fails) and rebuilds the live context from the rewritten branch. */
 	async #persistPrune(result: PruneResult, advisorRebaseReason: string): Promise<void> {
 		try {
-			await this.#host.sessionManager.rewriteEntries();
+			await this.#host.sessionManager.rewriteEntries(
+				result.changedEntryIds.flatMap(id => [
+					{ id, field: "message.content" as const },
+					{ id, field: "message.prunedAt" as const },
+				]),
+			);
 		} catch (error) {
 			result.undo();
 			throw error;
@@ -2641,7 +2646,7 @@ export class SessionMaintenance {
 				const entry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 				if (entry) {
 					entry.warning = warning;
-					await this.#host.sessionManager.rewriteEntries();
+					await this.#host.sessionManager.rewriteEntries([{ id: entry.id, field: "warning" }]);
 				}
 				this.#host.emitNotice("warning", warning, "compaction");
 				return { ...COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION, historyRewritten: true };
@@ -6506,7 +6511,7 @@ export class SessionMaintenance {
 			[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
 		};
 		try {
-			await this.#host.sessionManager.rewriteEntries();
+			await this.#host.sessionManager.rewriteEntries([{ id: entry.id, field: "withoutThinking" }]);
 		} catch (error) {
 			entry.preserveData = preserveData;
 			logger.warn("Persisting the snapcompact archive without reasoning failed", {
@@ -7076,7 +7081,7 @@ export class SessionMaintenance {
 						const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 						if (stampEntry) {
 							stampEntry.warning = deadEndWarning;
-							await this.#host.sessionManager.rewriteEntries();
+							await this.#host.sessionManager.rewriteEntries([{ id: stampEntry.id, field: "warning" }]);
 						}
 					}
 					// A successful frame rescue rewrote history and activated a new
@@ -7977,7 +7982,7 @@ export class SessionMaintenance {
 			const postRescueTokensAfter = this.#projectCurrentBranchContextTokens();
 			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
 				savedCompactionEntry.tokensAfter = postRescueTokensAfter;
-				await this.#host.sessionManager.rewriteEntries();
+				await this.#host.sessionManager.rewriteEntries([{ id: savedCompactionEntry.id, field: "tokensAfter" }]);
 			}
 		}
 		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
@@ -7991,7 +7996,7 @@ export class SessionMaintenance {
 			const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch()) ?? savedCompactionEntry;
 			if (stampEntry) {
 				stampEntry.warning = deadEndWarning;
-				await this.#host.sessionManager.rewriteEntries();
+				await this.#host.sessionManager.rewriteEntries([{ id: stampEntry.id, field: "warning" }]);
 			}
 		}
 

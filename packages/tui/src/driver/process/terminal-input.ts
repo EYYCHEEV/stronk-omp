@@ -337,7 +337,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	/** The DECRPM status for 2027, once reported. */
 	#graphemeStatus: number | null = null;
 	/** `start()` has not resolved yet: the emoji width probe may still print. */
-	#startup = false;
+	#startup: PromiseWithResolvers<void> | null = null;
 	/** Cursor reports the emoji width probe collected; null when no probe is pending. */
 	#emojiProbe: { row: number; col: number }[] | null = null;
 	#lastIdempotentRestore = "";
@@ -433,7 +433,18 @@ export class ProcessTerminalInput implements TerminalInput {
 	}
 
 	async start(): Promise<void> {
-		if (this.#started) return;
+		await this.#start();
+	}
+
+	startWithCursor(capabilitiesReady: () => void): Promise<{ row: number; col: number } | null> {
+		return this.#start(capabilitiesReady);
+	}
+
+	async #start(capabilitiesReady?: () => void): Promise<{ row: number; col: number } | null> {
+		if (this.#started) {
+			capabilitiesReady?.();
+			return null;
+		}
 		this.#started = true;
 		this.#lastIdempotentRestore = "";
 		this.#lastPopRestore = "";
@@ -461,14 +472,19 @@ export class ProcessTerminalInput implements TerminalInput {
 		const cellAspect = this.#windowsTerminal ? this.#awaitCellAspect() : undefined;
 		// tmux forwards paste markers only while the pane's own 2004 flag is set, and may not answer DECRQM 2004.
 		this.#rearmPaste = this.#multiplexer === "tmux";
-		this.#startup = true;
+		const window = (this.#startup = Promise.withResolvers<void>());
+		const anchor = capabilitiesReady ? Promise.withResolvers<{ row: number; col: number } | null>() : undefined;
+		if (anchor) {
+			this.#cpr = anchor;
+			this.#syncCprPending();
+		}
 		let unicode = "";
 		if (this.#identity.id === "wezterm" && !insideMultiplexer(this.#env)) {
 			unicode = WEZTERM_UNICODE_PUSH;
 			this.#unicodeVersionPushed = true;
 		}
 
-		this.#port.write(`\x1b[?2004h${NORMAL_KEYS}${unicode}${PROBE_GUARD_BEGIN}`);
+		this.#port.write(`\x1b[?2004h${NORMAL_KEYS}${unicode}${anchor ? "\x1b[6n" : ""}${PROBE_GUARD_BEGIN}`);
 		// Unicode 14 widths advance U+FE0F two cells.
 		if (unicode) this.#setVs16Wide(true);
 		const keyboard = this.#probe("\x1b[?u", () => {
@@ -478,14 +494,29 @@ export class ProcessTerminalInput implements TerminalInput {
 		// A multiplexer that owns the color scheme answers CSI ?996n itself; that
 		// CSI ?997 reply then outranks the forwarded OSC 11 background.
 		if (this.#schemeOwner) this.#port.write("\x1b[?996n");
-		const modes = this.#probe(this.#modeQueries(), () => this.#modesSettled());
+		const modes = this.#probe(this.#modeQueries(), () => {
+			this.#modesSettled();
+			if (!anchor && this.#startup === window && this.#emojiProbeNeeded()) this.#probeEmojiWidth();
+		});
 		this.#port.write(PROBE_GUARD_END);
 
-		const { promise: timeout, resolve } = Promise.withResolvers<void>();
-		const cancel = this.#schedule(this.#probeTimeoutMs, resolve);
-		await Promise.race([Promise.all([keyboard, background, modes, cellAspect]), timeout]);
-		cancel();
-		this.#startup = false;
+		const cancel = this.#schedule(this.#probeTimeoutMs, () => {
+			this.#startup = null;
+			if (anchor && this.#cpr === anchor) this.#settleCursor(null);
+			window.resolve();
+		});
+		try {
+			await Promise.race([Promise.all([keyboard, background, modes, cellAspect]), window.promise]);
+			capabilitiesReady?.();
+			const position = anchor ? await anchor.promise : null;
+			// The two CPRs that measure emoji width must never contend with the viewport CPR.
+			if (position && this.#startup === window && this.#emojiProbeNeeded()) this.#probeEmojiWidth();
+			return position;
+		} finally {
+			cancel();
+			if (this.#startup === window) this.#startup = null;
+			if (anchor && this.#cpr === anchor) this.#settleCursor(null);
+		}
 	}
 
 	/**
@@ -547,7 +578,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#unansweredDa1 = 0;
 		this.#backgroundQuery = null;
 		this.#backgroundQueued = false;
-		this.#startup = false;
+		this.#startup?.resolve();
+		this.#startup = null;
 		this.#emojiProbe = null;
 		if (this.#cpr) {
 			this.#cpr.resolve(null);
@@ -1043,7 +1075,6 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#decideSixel();
 		const pollable = this.#platform === "win32" && Boolean(this.#env.WT_SESSION);
 		if (pollable && !this.#colorSchemeReports) this.#pollAppearance();
-		if (this.#emojiProbeNeeded()) this.#probeEmojiWidth();
 	}
 
 	/**

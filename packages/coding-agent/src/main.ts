@@ -1628,7 +1628,7 @@ export async function buildSessionOptions(
 	if (parsed.model) {
 		const provider = parsed.provider?.trim().toLowerCase() || modelSelectorProviderHint(parsed.model);
 		if (provider) await hydrateModelCaches(new Set([provider]));
-		const { base: selector, speed } = splitCliModelSpeed(parsed.model, modelRegistry.getAll());
+		const { base: selector, speed } = splitCliModelSpeed(parsed.model, () => modelRegistry.getAll());
 		if (speed) options.modelSpeed = speed;
 		const exact = provider
 			? tryResolveExplicitProviderCliModel(parsed.provider, selector, modelRegistry, disabledProviders)
@@ -1939,6 +1939,12 @@ export async function runRootCommand(
 			const message = await describeAuthBrokerStartupError(error);
 			if (message === null) throw error;
 			exitWithError(`Error: ${message}`);
+		}
+
+		if (parsedArgs.oauthAccount) {
+			const { provider, credentialId } = parsedArgs.oauthAccount;
+			try { authStorage.bindLaunchAccount(provider, credentialId); }
+			catch (error) { exitWithError(error instanceof Error ? error.message : "--oauth-account unavailable"); }
 		}
 
 		// Runtime overrides (not persisted). `--auto-approve`/`--yolo` without `--approval-mode` sets yolo so
@@ -2594,6 +2600,24 @@ export async function runRootCommand(
 			);
 			if (rebuilt) scopedModels = rebuilt;
 		}
+		const startCatalogDependentWork = () => {
+			session.startHintCompression();
+			session.validateRetryFallbackChains();
+			// Discovered configured models join the scope once the tracked background refresh settles (#9220).
+			if (configuredScope.length > 0) {
+				rebuildScopedModelsInBackground(session, parsedArgs, modelRegistry, settingsInstance);
+			}
+			void startBackgroundModelDiscovery?.();
+		};
+		const startIdleDiscovery = isInteractive && hydrateDeferredModelCaches
+			? modelRegistry.prepareInteractiveDiscovery(() => session.model?.provider, async providers => {
+				try {
+					await hydrateDeferredModelCaches(providers);
+				} finally {
+					if (!session.isDisposed) startCatalogDependentWork();
+				}
+			}) : undefined;
+
 		// Interactive-only warmup runs after the live composer has had time to handle input; first-turn
 		// dependencies (deferred extensions and MCP) also start on demand.
 		const startDeferredStartupWork = (interactive: InteractiveMode): void => {
@@ -2609,24 +2633,8 @@ export async function runRootCommand(
 					.catch(error => logger.warn("Startup changelog failed", { error: String(error) }));
 			}
 			void session.loadDeferredExtensions();
-			const startCatalogDependentWork = () => {
-				session.startHintCompression();
-				session.validateRetryFallbackChains();
-				// Discovered configured models join the scope once the tracked background refresh settles (#9220).
-				if (configuredScope.length > 0) {
-					rebuildScopedModelsInBackground(session, parsedArgs, modelRegistry, settingsInstance);
-				}
-				void startBackgroundModelDiscovery?.();
-			};
-			if (hydrateDeferredModelCaches) {
-				modelRegistry.refreshInBackgroundAfterStartup(async () => {
-					try {
-						await hydrateDeferredModelCaches();
-					} finally {
-						if (!session.isDisposed) startCatalogDependentWork();
-					}
-				});
-			} else {
+			if (startIdleDiscovery) startIdleDiscovery();
+			else {
 				modelRegistry.refreshInBackground();
 				startCatalogDependentWork();
 			}

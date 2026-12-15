@@ -32,6 +32,11 @@ import type { ReadToolDetails } from "../tools/details/read";
 // ============================================================================
 
 /** Fired on initial session load */
+export interface SessionReadyEvent {
+	type: "session_ready";
+	sessionId: string;
+}
+
 export interface SessionStartEvent {
 	type: "session_start";
 }
@@ -180,6 +185,7 @@ export interface GoalUpdatedEvent {
 }
 
 export type SessionEvent =
+	| SessionReadyEvent
 	| SessionStartEvent
 	| SessionBeforeSwitchEvent
 	| SessionSwitchEvent
@@ -246,6 +252,21 @@ export function dropMalformedContextMessages<T extends { role: string }>(
  */
 export interface AgentStartEvent {
 	type: "agent_start";
+}
+
+export type AgentActivityState = "running" | "waiting_for_human" | "settled";
+export type AgentActivityOutcome = "completed" | "interrupted" | "error";
+
+/**
+ * Fired for the user-visible lifecycle of one root prompt. Unlike the raw
+ * agent_start/agent_end pair, continuation and retry loops do not create new
+ * activity runs.
+ */
+export interface AgentActivityStateEvent {
+	type: "agent_activity_state";
+	runId: string;
+	state: AgentActivityState;
+	outcome?: AgentActivityOutcome;
 }
 
 /** Fired when an agent loop ends */

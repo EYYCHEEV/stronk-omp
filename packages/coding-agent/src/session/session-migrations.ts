@@ -11,7 +11,7 @@ export function generateId(byId: { has(id: string): boolean }): string {
 }
 
 /** Migrate v1 → v2: add id/parentId tree structure. Mutates in place. */
-function migrateV1ToV2(entries: FileEntry[]): void {
+function migrateV1ToV2(entries: FileEntry[], legacyIds?: readonly string[]): void {
 	const ids = new Set<string>();
 	let prevId: string | null = null;
 
@@ -21,7 +21,8 @@ function migrateV1ToV2(entries: FileEntry[]): void {
 			continue;
 		}
 
-		entry.id = generateId(ids);
+		entry.id = legacyIds?.[ids.size] ?? generateId(ids);
+		if (ids.has(entry.id)) throw new Error("Duplicate migrated session entry id");
 		ids.add(entry.id);
 		entry.parentId = prevId;
 		prevId = entry.id;
@@ -61,7 +62,7 @@ function migrateV2ToV3(entries: FileEntry[]): void {
  * Run all necessary migrations to bring entries to current version.
  * Mutates entries in place. Returns true if any migration was applied.
  */
-export function migrateToCurrentVersion(entries: FileEntry[]): boolean {
+export function migrateToCurrentVersion(entries: FileEntry[], legacyIds?: readonly string[]): boolean {
 	const header = entries.find(e => e.type === "session") as SessionHeader | undefined;
 	const version = header?.version ?? 1;
 	const hasNonHeaderEntries = entries.some(e => e.type !== "session");
@@ -70,7 +71,7 @@ export function migrateToCurrentVersion(entries: FileEntry[]): boolean {
 
 	if (version >= CURRENT_SESSION_VERSION && !unindexed) return false;
 
-	if (version < 2 || unindexed) migrateV1ToV2(entries);
+	if (version < 2 || unindexed) migrateV1ToV2(entries, legacyIds);
 	if (version < 3) migrateV2ToV3(entries);
 	else if (header) header.version = CURRENT_SESSION_VERSION;
 	return true;

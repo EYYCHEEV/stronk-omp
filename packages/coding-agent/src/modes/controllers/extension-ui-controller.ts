@@ -275,6 +275,8 @@ export class ExtensionUiController {
 			rerenderMessage: timestamp => this.#rerenderAssistantMessage(timestamp),
 			refreshTranscript: ids => this.ctx.refreshTranscriptPresentation(new Set(ids)),
 			getLinkClicksAvailable: extensionLinkClicksAvailable,
+			registerStatusSegment: this.ctx.statusLine.registerExtensionSegment?.bind(this.ctx.statusLine),
+			requestStatusLineRender: () => this.ctx.statusLine.refresh(),
 			setStatus: (key, text) => this.setHookStatus(key, text),
 			setWorkingMessage: message => this.ctx.setWorkingMessage(message),
 			setWidget: (key, content, options) => this.setHookWidget(key, content, options),
@@ -384,7 +386,9 @@ export class ExtensionUiController {
 		const session = this.ctx.session;
 		const sessionManager = this.ctx.sessionManager;
 		const actions: ExtensionActions = {
-			sendMessage: this.#sendExtensionMessage,
+			sendMessage: (message, options) => this.#sendExtensionMessage(message, options, false),
+			bindRuntimeRequirement: (extension, declaration) => this.ctx.session.requireRuntime(extension, declaration),
+			sendMessageWithReceipt: (message, options) => this.#sendExtensionMessage(message, options, true),
 			sendUserMessage: this.#sendExtensionUserMessage,
 			appendEntry: (customType, data) => {
 				sessionManager.appendCustomEntry(customType, data);
@@ -505,6 +509,7 @@ export class ExtensionUiController {
 			this.showExtensionError(error.extensionPath, error.error);
 		});
 		await extensionRunner.emit({ type: "session_start" });
+		await extensionRunner.emit({ type: "session_ready", sessionId: session.sessionId });
 	}
 
 	/** The tool calls' `context.ui` (`undefined` before init); `/tree` `ask` re-answer (issue #5642) reuses it. */
@@ -1857,7 +1862,11 @@ export class ExtensionUiController {
 		return true;
 	}
 
-	#sendExtensionMessage: SendMessageHandler = (message, options) => {
+	#sendExtensionMessage(message: Parameters<SendMessageHandler>[0], options: Parameters<SendMessageHandler>[1], receipt: true): ReturnType<NonNullable<ExtensionActions["sendMessageWithReceipt"]>>;
+	#sendExtensionMessage(message: Parameters<SendMessageHandler>[0], options: Parameters<SendMessageHandler>[1], receipt: false): void;
+	#sendExtensionMessage(
+		message: Parameters<SendMessageHandler>[0], options: Parameters<SendMessageHandler>[1], receipt: boolean,
+	) {
 		const normalized = normalizeCustomMessagePayload(message);
 		// A row kept out of context never starts a turn, whatever its options ask (see `sendCustomMessage`).
 		const startsTurn =
@@ -1866,12 +1875,12 @@ export class ExtensionUiController {
 				options?.deliverAs === "steer" ||
 				options?.deliverAs === "followUp" ||
 				options?.deliverAs === "aside");
-		if (startsTurn && this.#rejectGuestExtensionTurn()) return;
+		if (startsTurn && this.#rejectGuestExtensionTurn()) {
+			return Promise.resolve({ sessionId: this.ctx.session.sessionId, admitted: false, reason: "admission-failed" } as const);
+		}
 		const wasStreaming = this.ctx.session.isStreaming;
 		const messageCountBefore = this.ctx.session.messages.length;
-		this.ctx.session
-			.sendCustomMessage(normalized, options)
-			.then(() => {
+		const observe = (task: Promise<boolean>) => task.then(() => {
 				// `deliverAs: "nextTurn"` without a trigger is the one idle arm that appends
 				// to the session silently (no message_start/message_end), so nothing else
 				// paints it and nothing else in the transcript changed.
@@ -1881,7 +1890,9 @@ export class ExtensionUiController {
 			.catch((err: unknown) => {
 				this.ctx.showError(`Extension sendMessage failed: ${errorMessage(err)}`);
 			});
-	};
+		if (receipt) return this.ctx.session.sendCustomMessageWithReceipt(normalized, options, observe);
+		void observe(this.ctx.session.sendCustomMessage(normalized, options));
+	}
 
 	/** Every `sendUserMessage` form prompts or queues a user turn (see `AgentSession.sendUserMessage`). */
 	#sendExtensionUserMessage: SendUserMessageHandler = (content, options) => {

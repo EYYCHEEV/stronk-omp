@@ -1,0 +1,1023 @@
+import fs from "node:fs";
+import { lstat, mkdir, open, readdir, realpath, rename, stat, type FileHandle } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import {
+  Healer,
+  after as afterDelay,
+  cancel as cancelTimer,
+  cancelReader,
+  cleanup,
+  configureEdge,
+  deliver,
+  guarded,
+  handle as register,
+  onAbort,
+  quiet,
+  watchFolder,
+  type AttemptContext,
+  type AttemptResult,
+  type FileWakeContext,
+} from "./edge";
+
+export type { FileWakeContext };
+
+export const TAB_PATTERN = "[A-Z][A-Z0-9-]{0,31}";
+
+const TAB_NAME = new RegExp(`^${TAB_PATTERN}$`);
+const AGENT_NAME = /^[a-z][a-z0-9-]{0,31}$/;
+const PANE_ID = /^[^\u0000-\u001f\u007f]{1,256}$/;
+const LEAD_SUFFIX = "-lead";
+const MESSAGE_TYPE = "messdeck.file-wake";
+const SOURCE_TAG = "MESSDECK";
+const MAILBOX = "FROM-HQ.md";
+const INBOX_MAILBOX = "TO-HQ.md";
+const SEEN_FILE = ".from-hq-seen.json";
+const ENTRY_PREFIX = "[FROM-HQ] ";
+const BODY_PREFIX = "    ";
+const REGISTRY_MAX_BYTES = 4 * 1024 * 1024;
+const OUTPUT_MAX_BYTES = 1024 * 1024;
+const HERDR_MAX_BYTES = 64 * 1024;
+const READ_LINE_GAP_MS = 300_000;
+const SIZE_LINE_GAP_MS = 300_000;
+const SIZE_LOOK_GAP_MS = 60_000;
+const BIND_TRY_GAP_MS = 2_000;
+const BIND_GAP_CAP_MS = 300_000;
+const BIND_WINDOW_MS = 60_000;
+const OUTPUT_TOO_LARGE = Symbol("output-too-large");
+const BACKLOG_OVER = 25;
+const TAB_WATCH_LIMIT = 256;
+
+interface Child {
+  stdout: ReadableStream<Uint8Array>;
+  exited: Promise<number>;
+  exitCode: number | null;
+  kill(signal?: number | string): void;
+}
+
+export interface FileWakeApi {
+  on(name: string, handler: (event: unknown, context: FileWakeContext) => unknown): void;
+  sendMessage(
+    message: { customType: string; content: string; display: boolean },
+    options: { deliverAs: "aside" | "followUp"; triggerTurn: true },
+  ): void;
+}
+
+export interface FileWakeOptions {
+  fleetPath?: string;
+  herdrPath?: string;
+  herdrSession?: string;
+  herdrLimitMs?: number;
+  registryPath?: string;
+  openRegistry?: typeof open;
+  statusDirectory?: string;
+  paneId?: string;
+  tabRoot?: string;
+  now?: () => number;
+  settleMs?: number;
+  backstopMs?: number;
+  lookGapMs?: number;
+  lookLimitMs?: number;
+  reminderMs?: number;
+  failingMs?: number;
+  inboxName?: string;
+  inboxFolder?: string;
+  beforeEdge?: (edge: string) => void | Promise<void>;
+}
+
+type Settings = Required<Omit<FileWakeOptions, "paneId" | "beforeEdge">> & { paneId: string | undefined };
+
+function homeDirectory() {
+  return process.env.HOME || homedir();
+}
+
+export function liveDefaults(home: string) {
+  return {
+    fleetPath: join(home, ".local", "bin", "fleet"),
+    herdrPath: join(home, ".local", "bin", "herdr"),
+    herdrSession: "fleet",
+    herdrLimitMs: 5_000,
+    registryPath: join(home, ".local", "state", "fleet-commander", "registry.json"),
+    statusDirectory: join(home, ".local", "state", "messdeck-file-wake"),
+    tabRoot: join(home, "fleet", "tabs"),
+    settleMs: 2_000,
+    backstopMs: 60_000,
+    lookGapMs: 10_000,
+    lookLimitMs: 60_000,
+    reminderMs: 15 * 60_000,
+    failingMs: 10 * 60_000,
+    inboxName: "ives",
+    inboxFolder: join(home, "fleet", "hq"),
+  };
+}
+
+function childEnvironment() {
+  return {
+    HOME: homeDirectory(),
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    PATH: "/usr/bin:/bin",
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function plural(count: number) {
+  return count === 1 ? "entry" : "entries";
+}
+
+function newLine(count: number, tab: string) {
+  return `[${SOURCE_TAG}] ${count} new FROM-HQ ${plural(count)} for ${tab}: your from-hq-wait delivers them; if none is armed, start from-hq-wait ${tab}`;
+}
+
+function reminderLine(count: number, tab: string) {
+  return `[${SOURCE_TAG}] ${count} FROM-HQ ${plural(count)} for ${tab} still unread: your from-hq-wait delivers them; if none is armed, start from-hq-wait ${tab}`;
+}
+
+function failingLine(tab: string) {
+  return `[${SOURCE_TAG}] the FROM-HQ check for ${tab} has failed for 10 minutes: check your mail with from-hq-wait ${tab}`;
+}
+
+function backlogLine(count: number, tab: string) {
+  return `[${SOURCE_TAG}] ${count} FROM-HQ entries for ${tab} are unread in fleet's read state, too many to be new: waking is paused until they are marked read (file-wake/INSTALL.md, step 1)`;
+}
+
+function inboxNewLine(count: number) {
+  return `[${SOURCE_TAG}] ${count} new TO-HQ ${plural(count)} for Ives: read them with fleet inbox`;
+}
+
+function inboxReminderLine(count: number) {
+  return `[${SOURCE_TAG}] ${count} TO-HQ ${plural(count)} for Ives still unread: read them with fleet inbox`;
+}
+
+function inboxFailingLine() {
+  return `[${SOURCE_TAG}] the TO-HQ check for Ives has failed for 10 minutes: read your mail with fleet inbox`;
+}
+
+function inboxSizeLine() {
+  return `[${SOURCE_TAG}] New mail in the fleet inbox; the wake could not count it. Read it with fleet inbox.`;
+}
+
+type Label = { kind: "inbox" } | { kind: "lead"; tab: string | undefined };
+
+function downLine(label: Label, sinceMs: number) {
+  const since = new Date(sinceMs).toISOString();
+  if (label.kind === "inbox") {
+    return `[${SOURCE_TAG}] waking for Ives has been down since ${since}: read your mail with fleet inbox`;
+  }
+  if (label.tab === undefined) {
+    return `[${SOURCE_TAG}] waking for this session has been down since ${since}: check your mail with from-hq-wait and your tab's name`;
+  }
+  return `[${SOURCE_TAG}] waking for ${label.tab} has been down since ${since}: check your mail with from-hq-wait ${label.tab}`;
+}
+
+function recoveryLine(label: Label) {
+  if (label.kind === "inbox") return `[${SOURCE_TAG}] waking for Ives is working again`;
+  if (label.tab === undefined) return undefined;
+  return `[${SOURCE_TAG}] waking for ${label.tab} is working again`;
+}
+
+async function realFolder(path: string | undefined) {
+  if (typeof path !== "string" || path === "") return undefined;
+  try {
+    return await realpath(path);
+  } catch {
+    return undefined;
+  }
+}
+
+async function resolveLabel(settings: Settings, context: FileWakeContext): Promise<Label | undefined> {
+  if (await sameFolder(context.cwd, settings.inboxFolder)) return { kind: "inbox" };
+  const [folder, root] = await Promise.all([realFolder(context.cwd), realFolder(settings.tabRoot)]);
+  if (folder === undefined || root === undefined || dirname(folder) !== root) return undefined;
+  const name = basename(folder);
+  return { kind: "lead", tab: TAB_NAME.test(name) ? name : undefined };
+}
+
+export function parseSummary(output: string, tab: string): number | undefined {
+  if (!output.endsWith("\n")) return undefined;
+  const summary = new RegExp(`^FROM-HQ ${tab} new=([0-9]{1,9})(?: \\([0-9]{1,9} edited\\))? \\(peek, not marked read\\)$`);
+  const lines = output.slice(0, -1).split("\n");
+  let count: number | undefined;
+  for (const [index, line] of lines.entries()) {
+    const found = summary.exec(line);
+    if (found !== null) {
+      if (count !== undefined || index !== lines.length - 1) return undefined;
+      count = Number(found[1]);
+    } else if (!line.startsWith(ENTRY_PREFIX) && !line.startsWith(BODY_PREFIX)) {
+      return undefined;
+    }
+  }
+  return count;
+}
+
+export const WAKE_KEY_PATTERN = "[A-Z][A-Z0-9-]{0,31}:[0-9a-f]{16}:[0-9a-f]{16}:[1-9][0-9]*";
+
+const WAKE_KEY = new RegExp(`^${WAKE_KEY_PATTERN}$`);
+
+export interface InboxReading {
+  count: number;
+  keys: ReadonlySet<string>;
+}
+
+export function parseInbox(output: string): InboxReading | undefined {
+  if (!output.endsWith("\n")) return undefined;
+  const body = output.slice(0, -1);
+  if (body.includes("\n") || body.includes("\r")) return undefined;
+  let document: unknown;
+  try {
+    document = JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(document) || typeof document.build !== "string") return undefined;
+  if (!Array.isArray(document.late) || !Array.isArray(document.entries)) return undefined;
+  const keys = new Set<string>();
+  for (const entry of document.entries) {
+    if (!isRecord(entry) || typeof entry.key !== "string" || !WAKE_KEY.test(entry.key) || keys.has(entry.key)) return undefined;
+    keys.add(entry.key);
+  }
+  return { count: keys.size, keys };
+}
+
+async function readAgents(registryPath: string, openRegistry: typeof open) {
+  let handle: FileHandle | undefined;
+  try {
+    handle = await openRegistry(registryPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > REGISTRY_MAX_BYTES) return undefined;
+    const buffer = Buffer.allocUnsafe(REGISTRY_MAX_BYTES + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > REGISTRY_MAX_BYTES) return undefined;
+    }
+    const document: unknown = JSON.parse(buffer.subarray(0, total).toString("utf8"));
+    if (!isRecord(document) || !isRecord(document.agents)) return undefined;
+    return document.agents;
+  } catch {
+    return undefined;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+function leadTab(agents: Record<string, unknown>, paneId: string) {
+  const onPane = Object.entries(agents).filter(([, entry]) => isRecord(entry) && entry.pane_id === paneId);
+  if (onPane.length !== 1) return undefined;
+  const [name, entry] = onPane[0];
+  if (!AGENT_NAME.test(name) || !name.endsWith(LEAD_SUFFIX)) return undefined;
+  const tab = (entry as Record<string, unknown>).tab;
+  if (typeof tab !== "string" || !TAB_NAME.test(tab)) return undefined;
+  const leads = Object.entries(agents).filter(
+    ([other, candidate]) => other.endsWith(LEAD_SUFFIX) && isRecord(candidate) && candidate.tab === tab,
+  );
+  return leads.length === 1 ? tab : undefined;
+}
+
+async function sameFolder(cwd: unknown, folder: string) {
+  if (typeof cwd !== "string" || cwd.length === 0) return false;
+  try {
+    const [actual, wanted] = await Promise.all([realpath(cwd), realpath(folder)]);
+    return actual === wanted;
+  } catch {
+    return false;
+  }
+}
+
+interface Reading {
+  count: number;
+  keys: ReadonlySet<string> | undefined;
+}
+
+interface Plan {
+  look: string[];
+  parse(output: string): Reading | undefined;
+  fresh(count: number): string;
+  reminder(count: number): string;
+  failing(): string;
+  oversized: (() => string) | undefined;
+  backlog: { over: number; line(count: number): string } | undefined;
+  box: string;
+  seenPath: string | undefined;
+  initial: string[];
+  rescan: boolean;
+  folders(): Promise<string[]>;
+  boxes(): Promise<ReadonlyMap<string, number>>;
+}
+
+function boxesChanged(before: ReadonlyMap<string, number>, after: ReadonlyMap<string, number>) {
+  if (before.size !== after.size) return true;
+  for (const [path, size] of before) {
+    if (after.get(path) !== size) return true;
+  }
+  return false;
+}
+
+function boxesGrew(before: ReadonlyMap<string, number> | undefined, after: ReadonlyMap<string, number>) {
+  if (before === undefined) return false;
+  for (const [path, size] of after) {
+    if (size > (before.get(path) ?? 0)) return true;
+  }
+  return false;
+}
+
+async function sizeOf(path: string) {
+  try {
+    return (await stat(path)).size;
+  } catch {
+    return 0;
+  }
+}
+
+async function tabFolders(tabRoot: string) {
+  try {
+    const found = await readdir(tabRoot, { withFileTypes: true });
+    return found
+      .filter((entry) => entry.isDirectory() && TAB_NAME.test(entry.name))
+      .map((entry) => entry.name)
+      .sort()
+      .slice(0, TAB_WATCH_LIMIT)
+      .map((name) => join(tabRoot, name));
+  } catch {
+    return [];
+  }
+}
+
+function leadPlan(settings: Settings, tab: string): Plan {
+  const folder = join(settings.tabRoot, tab);
+  return {
+    look: ["hear", tab, "--peek", "--lines", "1"],
+    parse: (output) => {
+      const count = parseSummary(output, tab);
+      return count === undefined ? undefined : { count, keys: undefined };
+    },
+    fresh: (count) => newLine(count, tab),
+    reminder: (count) => reminderLine(count, tab),
+    failing: () => failingLine(tab),
+    oversized: undefined,
+    backlog: { over: BACKLOG_OVER, line: (count) => backlogLine(count, tab) },
+    box: MAILBOX,
+    seenPath: join(folder, "work", SEEN_FILE),
+    initial: [folder],
+    rescan: false,
+    folders: async () => [folder],
+    boxes: async () => new Map([[folder, await sizeOf(join(folder, MAILBOX))]]),
+  };
+}
+
+function inboxPlan(settings: Settings): Plan {
+  return {
+    look: ["inbox", "--peek", "--json"],
+    parse: parseInbox,
+    fresh: inboxNewLine,
+    reminder: inboxReminderLine,
+    failing: inboxFailingLine,
+    oversized: inboxSizeLine,
+    backlog: undefined,
+    box: INBOX_MAILBOX,
+    seenPath: undefined,
+    initial: [],
+    rescan: true,
+    folders: () => tabFolders(settings.tabRoot),
+    boxes: async () => {
+      const folders = await tabFolders(settings.tabRoot);
+      return new Map(await Promise.all(folders.map(async (folder) => [folder, await sizeOf(join(folder, INBOX_MAILBOX))] as const)));
+    },
+  };
+}
+
+async function bindLead(settings: Settings, context: FileWakeContext, agents: Record<string, unknown>, paneId: string) {
+  const tab = leadTab(agents, paneId);
+  if (tab === undefined) return undefined;
+  if (!(await sameFolder(context.cwd, join(settings.tabRoot, tab)))) return undefined;
+  return leadPlan(settings, tab);
+}
+
+async function herdrOwnsSession(settings: Settings, context: FileWakeContext, paneId: string, signal?: AbortSignal) {
+  const sessionId = context.sessionManager?.getSessionId();
+  if (typeof sessionId !== "string" || !PANE_ID.test(sessionId) || !PANE_ID.test(settings.herdrSession)) return false;
+  if (signal?.aborted) return false;
+  let child: Child;
+  try {
+    const environment = childEnvironment();
+    child = Bun.spawn([settings.herdrPath, "--session", settings.herdrSession, "agent", "get", paneId], {
+      env: environment,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+  } catch {
+    return false;
+  }
+  const reader = child.stdout.getReader();
+  let aborted = false;
+  const abort = () => {
+    aborted = true;
+    try {
+      if (child.exitCode === null) child.kill("SIGKILL");
+    } catch {}
+    cancelReader(reader, "bind.whoami");
+  };
+  const release = signal === undefined ? undefined : onAbort(signal, "bind.abort", abort);
+  const limit = afterDelay(context, "heal.timer", settings.herdrLimitMs, abort);
+  try {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > HERDR_MAX_BYTES) return false;
+      chunks.push(value);
+    }
+    if (await child.exited !== 0 || aborted) return false;
+    const reply: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (!isRecord(reply) || !isRecord(reply.result) || !isRecord(reply.result.agent)) return false;
+    const agent = reply.result.agent;
+    if (agent.agent !== "omp" || agent.pane_id !== paneId || !isRecord(agent.agent_session)) return false;
+    const session = agent.agent_session;
+    if (session.kind !== "path" || typeof session.value !== "string") return false;
+    const id = /_([^_/\\]+)\.jsonl$/.exec(session.value)?.[1];
+    return id === sessionId;
+  } catch {
+    return false;
+  } finally {
+    cancelTimer(context, limit);
+    release?.();
+    abort();
+    await quiet(() => child.exited);
+  }
+}
+
+const HERDR_OUTCOME = "Herdr does not report this session after 60 seconds";
+const HERDR_MISSING_OUTCOME = "Herdr does not report this session after 60 seconds; Herdr startup environment is missing";
+
+type BindOutcome =
+  | "bound"
+  | "registry unreadable"
+  | "no single registry agent on this pane"
+  | "this pane's agent is not ives"
+  | typeof HERDR_OUTCOME
+  | typeof HERDR_MISSING_OUTCOME
+  | "the session id is missing";
+
+type BindResult = { plan?: Plan; outcome?: BindOutcome; retry?: boolean };
+
+async function bindInbox(settings: Settings, context: FileWakeContext, agents: Record<string, unknown>, paneId: string, signal?: AbortSignal): Promise<BindResult | undefined> {
+  if (!(await sameFolder(context.cwd, settings.inboxFolder))) return undefined;
+  const onPane = Object.entries(agents).filter(([, entry]) => isRecord(entry) && entry.pane_id === paneId);
+  if (onPane.length !== 1) return { outcome: "no single registry agent on this pane" };
+  if (onPane[0][0] !== settings.inboxName) return { outcome: "this pane's agent is not ives" };
+  let sessionId: string | undefined;
+  try {
+    sessionId = context.sessionManager?.getSessionId();
+  } catch {}
+  if (typeof sessionId !== "string" || !PANE_ID.test(sessionId)) return { outcome: "the session id is missing" };
+  const owner = await guarded("bind.whoami", () => herdrOwnsSession(settings, context, paneId, signal));
+  if (!owner.ok || !owner.value) return { outcome: HERDR_OUTCOME, retry: true };
+  return { plan: inboxPlan(settings), outcome: "bound" };
+}
+
+async function bindPlan(settings: Settings, context: FileWakeContext, signal?: AbortSignal): Promise<BindResult | undefined> {
+  if (context.agent?.kind === "sub") return undefined;
+  const inHQ = await sameFolder(context.cwd, settings.inboxFolder);
+  const paneId = settings.paneId;
+  if (typeof paneId !== "string" || !PANE_ID.test(paneId)) {
+    return inHQ ? { outcome: "no single registry agent on this pane" } : undefined;
+  }
+  const read = await guarded("bind.registry", () => readAgents(settings.registryPath, settings.openRegistry));
+  const agents = read.ok ? read.value : undefined;
+  if (agents === undefined) return { outcome: inHQ ? "registry unreadable" : undefined, retry: true };
+  const [lead, inbox] = await Promise.all([
+    bindLead(settings, context, agents, paneId),
+    bindInbox(settings, context, agents, paneId, signal),
+  ]);
+  if (lead !== undefined && inbox?.plan !== undefined) return undefined;
+  return lead === undefined ? inbox : { plan: lead };
+}
+
+async function writeBindStatus(settings: Settings, outcome: BindOutcome, current: () => boolean) {
+  try {
+    if (!current()) return;
+    await mkdir(settings.statusDirectory, { recursive: true, mode: 0o700 });
+    const directory = await lstat(settings.statusDirectory);
+    if (!directory.isDirectory() || directory.isSymbolicLink() || (directory.mode & 0o777) !== 0o700 || directory.uid !== process.getuid?.()) return;
+    const pane = (settings.paneId ?? "unknown").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 96) || "unknown";
+    const name = `inbox-${outcome === "bound" ? "bind" : "refused"}-${pane}.txt`;
+    const temporary = join(settings.statusDirectory, `.${name}.${randomUUID()}`);
+    const file = await open(temporary, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+    try {
+      await file.writeFile(`${new Date(settings.now()).toISOString()} ${outcome}\n`, "utf8");
+    } finally {
+      await file.close();
+    }
+    if (current()) await rename(temporary, join(settings.statusDirectory, name));
+  } catch {}
+}
+
+class Waker {
+  private looking = false;
+  private again = false;
+  private stopped = false;
+  private child: Child | undefined;
+  private readonly watchers = new Map<string, fs.FSWatcher>();
+  private settleTimer: unknown;
+  private backstopTimer: unknown;
+  private rateTimer: unknown;
+  private sizeRetryTimer: unknown;
+  private lastLookAt: number | undefined;
+  private inFlight: Promise<void> = Promise.resolve();
+  private unreadNotified = false;
+  private lastLineAt: number | undefined;
+  private lineSignature: string | undefined;
+  private lineKeys: ReadonlySet<string> | undefined;
+  private lineCount: number | undefined;
+  private lastReadLineAt: number | undefined;
+  private sizeFallback = false;
+  private sizeSnapshot: ReadonlyMap<string, number> | undefined;
+  private lastSizeLineAt: number | undefined;
+  private lastPeekAt: number | undefined;
+  private sizeRetryDue = false;
+  private failingSince: number | undefined;
+  private failingNotified = false;
+
+  constructor(
+    private readonly pi: FileWakeApi,
+    private readonly context: FileWakeContext,
+    private readonly settings: Settings,
+    private readonly plan: Plan,
+  ) {}
+
+  start() {
+    this.openWatches(this.plan.initial);
+    this.requestLook();
+  }
+
+  async stop() {
+    this.stopped = true;
+    const settle = this.cancel(this.settleTimer);
+    const backstop = this.cancel(this.backstopTimer);
+    const rate = this.cancel(this.rateTimer);
+    const size = this.cancel(this.sizeRetryTimer);
+    if (settle) this.settleTimer = undefined;
+    if (backstop) this.backstopTimer = undefined;
+    if (rate) this.rateTimer = undefined;
+    if (size) this.sizeRetryTimer = undefined;
+    this.sizeRetryDue = false;
+    const watches = this.closeWatches();
+    const child = this.killChild();
+    if (child) await quiet(() => this.inFlight);
+    if (!settle || !backstop || !rate || !size || !watches || !child) {
+      throw new Error("file wake cleanup failed");
+    }
+  }
+
+  private after(delay: number, action: () => void) {
+    return afterDelay(this.context, "heal.timer", delay, action);
+  }
+
+  private cancel(timer: unknown) {
+    return cancelTimer(this.context, timer);
+  }
+
+  private openWatches(folders: string[]) {
+    for (const folder of folders) {
+      if (this.watchers.has(folder)) continue;
+      const watcher = watchFolder(
+        folder,
+        (filename) => {
+          if (filename === null || filename === undefined || String(filename) === this.plan.box) this.armSettle();
+        },
+        () => this.closeWatch(folder),
+      );
+      if (watcher !== undefined) this.watchers.set(folder, watcher);
+    }
+  }
+
+  private closeWatch(folder: string) {
+    const watcher = this.watchers.get(folder);
+    if (watcher === undefined) return true;
+    if (!cleanup("watch.error", () => watcher.close())) return false;
+    this.watchers.delete(folder);
+    return true;
+  }
+
+  private closeWatches() {
+    let closed = true;
+    for (const folder of this.watchers.keys()) {
+      if (!this.closeWatch(folder)) closed = false;
+    }
+    return closed;
+  }
+
+  private async syncWatches() {
+    const wanted = await this.plan.folders();
+    if (this.stopped) return;
+    for (const folder of [...this.watchers.keys()]) {
+      if (!wanted.includes(folder)) this.closeWatch(folder);
+    }
+    this.openWatches(wanted);
+  }
+
+  private armSettle() {
+    if (this.stopped || this.settleTimer !== undefined) return;
+    this.settleTimer = this.after(this.settings.settleMs, () => {
+      this.settleTimer = undefined;
+      this.requestLook();
+    });
+  }
+
+  private requestLook() {
+    if (this.stopped) return;
+    if (this.looking) {
+      this.again = true;
+      return;
+    }
+    if (this.sizeRetryDue) {
+      this.cancel(this.rateTimer);
+      this.rateTimer = undefined;
+    }
+    if (this.rateTimer !== undefined) return;
+    const now = this.settings.now();
+    const delay = this.sizeRetryDue || this.lastLookAt === undefined ? 0 : this.settings.lookGapMs - (now - this.lastLookAt);
+    if (delay > 0) {
+      this.rateTimer = this.after(delay, () => {
+        this.rateTimer = undefined;
+        this.requestLook();
+      });
+      return;
+    }
+    this.lastLookAt = now;
+    this.looking = true;
+    this.cancel(this.backstopTimer);
+    this.backstopTimer = undefined;
+    this.inFlight = this.runLook();
+  }
+
+  private async runLook() {
+    const outcome = await guarded("look.tail", () => this.look());
+    if (!outcome.ok) this.lostLook();
+  }
+
+  private lostLook() {
+    this.looking = false;
+    if (this.stopped) return;
+    this.failed();
+    this.backstopTimer = this.after(this.settings.backstopMs, () => this.requestLook());
+    if (this.again) {
+      this.again = false;
+      this.requestLook();
+    }
+  }
+
+  private async look() {
+    let peeked = false;
+    try {
+      if (this.plan.rescan) {
+        await this.syncWatches();
+        if (this.stopped) return;
+      }
+      const size = await this.plan.boxes();
+      const signature = await this.readSignature();
+      if (this.stopped) return;
+      if (this.sizeFallback) {
+        if (boxesGrew(this.sizeSnapshot, size)) this.sendSizeLine();
+        this.sizeSnapshot = size;
+        if (this.lastPeekAt !== undefined && this.settings.now() - this.lastPeekAt < SIZE_LOOK_GAP_MS) return;
+      }
+      this.cancel(this.sizeRetryTimer);
+      this.sizeRetryTimer = undefined;
+      this.sizeRetryDue = false;
+      peeked = true;
+      this.lastPeekAt = this.settings.now();
+      const reading = await this.peek();
+      if (this.stopped) return;
+      if (boxesChanged(size, await this.plan.boxes())) this.again = true;
+      if (reading === OUTPUT_TOO_LARGE && this.plan.oversized !== undefined) {
+        if (!this.sizeFallback) {
+          this.sizeFallback = true;
+          this.sizeSnapshot = size;
+          this.lastSizeLineAt = undefined;
+          this.unreadNotified = false;
+          this.succeeded();
+          this.sendSizeLine();
+        }
+      } else if (reading === undefined || reading === OUTPUT_TOO_LARGE) {
+        this.failed();
+      } else {
+        this.succeeded();
+        this.sizeFallback = false;
+        this.sizeSnapshot = undefined;
+        this.decide(reading, signature);
+      }
+    } catch {
+    } finally {
+      this.looking = false;
+      if (!this.stopped) {
+        if (peeked && this.sizeFallback) {
+          this.sizeRetryTimer = this.after(this.settings.backstopMs, () => {
+            this.sizeRetryTimer = undefined;
+            this.sizeRetryDue = true;
+            this.requestLook();
+          });
+        }
+        this.backstopTimer = this.after(this.settings.backstopMs, () => this.requestLook());
+        if (this.again) {
+          this.again = false;
+          this.requestLook();
+        }
+      }
+    }
+  }
+
+  private async peek() {
+    let child: Child;
+    try {
+      child = Bun.spawn([this.settings.fleetPath, ...this.plan.look], {
+        env: childEnvironment(),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+    } catch {
+      return undefined;
+    }
+    this.child = child;
+    const reader = child.stdout.getReader();
+    let aborted = false;
+    const abort = () => {
+      aborted = true;
+      this.killChild();
+      cancelReader(reader);
+    };
+    const limit = this.after(this.settings.lookLimitMs, abort);
+    try {
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        const chunk = await guarded("look.read", () => reader.read());
+        if (!chunk.ok) return undefined;
+        const { done, value } = chunk.value;
+        if (done) break;
+        total += value.byteLength;
+        if (total > OUTPUT_MAX_BYTES) {
+          abort();
+          return OUTPUT_TOO_LARGE;
+        }
+        chunks.push(value);
+      }
+      const exit = await guarded("look.exit", () => child.exited);
+      if (!exit.ok || aborted || exit.value !== 0) return undefined;
+      return this.plan.parse(new TextDecoder().decode(Buffer.concat(chunks)));
+    } catch {
+      return undefined;
+    } finally {
+      this.cancel(limit);
+      this.killChild();
+      this.child = undefined;
+      await quiet(() => child.exited);
+    }
+  }
+
+  private killChild() {
+    const child = this.child;
+    if (child === undefined || child.exitCode !== null) return true;
+    return cleanup("look.exit", () => { child.kill("SIGKILL"); });
+  }
+
+  private send(content: string) {
+    if (this.stopped) return false;
+    const delivered = deliver(this.pi, { customType: MESSAGE_TYPE, content, display: true });
+    if (delivered) this.lastLineAt = this.settings.now();
+    return delivered;
+  }
+
+  private failed() {
+    const now = this.settings.now();
+    this.failingSince ??= now;
+    if (this.failingNotified) return;
+    if (now - this.failingSince >= this.settings.failingMs && this.send(this.plan.failing())) {
+      this.failingNotified = true;
+    }
+  }
+
+  private succeeded() {
+    this.failingSince = undefined;
+    this.failingNotified = false;
+  }
+
+  private async readSignature() {
+    if (this.plan.seenPath === undefined) return undefined;
+    try {
+      const info = await lstat(this.plan.seenPath, { bigint: true });
+      if (!info.isFile()) return undefined;
+      return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private remember(signature: string | undefined, keys: ReadonlySet<string> | undefined, count?: number) {
+    this.lineSignature = signature;
+    this.lineKeys = keys;
+    this.lineCount = count;
+  }
+
+  private sendSizeLine() {
+    const now = this.settings.now();
+    if (this.lastSizeLineAt !== undefined && now - this.lastSizeLineAt < SIZE_LINE_GAP_MS) return;
+    if (this.plan.oversized !== undefined && this.send(this.plan.oversized())) this.lastSizeLineAt = now;
+  }
+
+  private readSince(signature: string | undefined, keys: ReadonlySet<string> | undefined, count: number) {
+    if (keys !== undefined) {
+      const before = this.lineKeys;
+      return before !== undefined && [...before].some((key) => !keys.has(key));
+    }
+    return signature !== undefined && signature !== this.lineSignature
+      && this.lineCount !== undefined && count < this.lineCount;
+  }
+
+  private decide(reading: Reading, signature: string | undefined) {
+    const { count, keys } = reading;
+    if (count === 0) {
+      this.unreadNotified = false;
+      this.lastLineAt = undefined;
+      this.remember(undefined, undefined);
+      return;
+    }
+    const backlog = this.plan.backlog;
+    if (backlog !== undefined && count > backlog.over) {
+      if (!this.unreadNotified && this.send(backlog.line(count))) {
+        this.unreadNotified = true;
+        this.remember(signature, keys, count);
+      }
+      return;
+    }
+    if (!this.unreadNotified) {
+      if (this.send(this.plan.fresh(count))) {
+        this.unreadNotified = true;
+        this.remember(signature, keys, count);
+      }
+      return;
+    }
+    const now = this.settings.now();
+    if (this.readSince(signature, keys, count)) {
+      const allowed = this.lastReadLineAt === undefined || now - this.lastReadLineAt >= READ_LINE_GAP_MS;
+      if (allowed) {
+        if (this.send(this.plan.fresh(count))) {
+          this.remember(signature, keys, count);
+          this.lastReadLineAt = now;
+        }
+        return;
+      }
+    }
+    if (this.lastLineAt !== undefined && now - this.lastLineAt >= this.settings.reminderMs) {
+      if (this.send(this.plan.reminder(count))) this.remember(signature, keys, count);
+    }
+  }
+}
+
+export function createFileWake(options: FileWakeOptions = {}) {
+  return (pi: FileWakeApi) => {
+    const defaults = liveDefaults(homeDirectory());
+    const settings: Settings = {
+      fleetPath: options.fleetPath ?? defaults.fleetPath,
+      herdrPath: options.herdrPath ?? defaults.herdrPath,
+      herdrSession: options.herdrSession ?? process.env.FLEET_SESSION ?? defaults.herdrSession,
+      herdrLimitMs: options.herdrLimitMs ?? defaults.herdrLimitMs,
+      registryPath: options.registryPath ?? defaults.registryPath,
+      statusDirectory: options.statusDirectory ?? defaults.statusDirectory,
+      openRegistry: options.openRegistry ?? open,
+      paneId: options.paneId ?? process.env.HERDR_PANE_ID,
+      tabRoot: options.tabRoot ?? defaults.tabRoot,
+      now: options.now ?? Date.now,
+      settleMs: options.settleMs ?? defaults.settleMs,
+      backstopMs: options.backstopMs ?? defaults.backstopMs,
+      lookGapMs: options.lookGapMs ?? defaults.lookGapMs,
+      lookLimitMs: options.lookLimitMs ?? defaults.lookLimitMs,
+      reminderMs: options.reminderMs ?? defaults.reminderMs,
+      failingMs: options.failingMs ?? defaults.failingMs,
+      inboxName: options.inboxName ?? defaults.inboxName,
+      inboxFolder: options.inboxFolder ?? defaults.inboxFolder,
+    };
+    configureEdge({ now: settings.now, beforeEdge: options.beforeEdge });
+    let active: Waker | undefined;
+    let generation = 0;
+    let pending: Healer | undefined;
+    const missingStartupEnvironment = ["HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_PANE_ID"].some((name) => !(name in process.env));
+
+    const begin = async (context: FileWakeContext, failed = false) => {
+      if (active) return;
+      const mine = ++generation;
+      const previous = pending;
+      if (previous) {
+        previous.stop();
+        await previous.settled();
+      }
+      if (pending === previous) pending = undefined;
+      if (mine !== generation) return;
+      let lastOutcome: BindOutcome | undefined;
+      let label: Promise<Label | undefined> | undefined;
+      const labelOf = () => (label ??= resolveLabel(settings, context));
+      const healer: Healer = new Healer({
+        timers: context,
+        now: settings.now,
+        initialMs: BIND_TRY_GAP_MS,
+        maximumMs: BIND_GAP_CAP_MS,
+        downAfterMs: settings.failingMs,
+        reportAfterMs: BIND_WINDOW_MS,
+        attempt: async (cx: AttemptContext): Promise<AttemptResult> => {
+          const earlier = active;
+          if (earlier) {
+            await earlier.stop();
+            if (active === earlier) active = undefined;
+          }
+          const result = await bindPlan(settings, context, cx.signal);
+          if (!cx.current()) return "idle";
+          if (result?.retry === true) {
+            lastOutcome = result.outcome;
+            return "failed";
+          }
+          if (result?.outcome !== undefined) await writeBindStatus(settings, result.outcome, cx.current);
+          const plan = result?.plan;
+          if (!cx.current() || plan === undefined) return "idle";
+          return {
+            start: async () => {
+              if (!cx.current()) return;
+              const waker = new Waker(pi, context, settings, plan);
+              active = waker;
+              try {
+                waker.start();
+              } catch {
+                await waker.stop();
+                if (active === waker) active = undefined;
+                throw new Error("file wake startup failed");
+              }
+            },
+          };
+        },
+        report: () => {
+          const outcome = lastOutcome === HERDR_OUTCOME && missingStartupEnvironment ? HERDR_MISSING_OUTCOME : lastOutcome;
+          return outcome === undefined ? undefined : writeBindStatus(settings, outcome, () => healer.alive());
+        },
+        done: () => {
+          if (pending === healer) pending = undefined;
+        },
+        announce: (line) => deliver(pi, { customType: MESSAGE_TYPE, content: line, display: true }),
+        downLine: async (since) => {
+          const found = await labelOf();
+          return found === undefined ? undefined : downLine(found, since);
+        },
+        recoveryLine: async () => {
+          const found = await labelOf();
+          return found === undefined ? undefined : recoveryLine(found);
+        },
+      });
+      pending = healer;
+      await healer.begin(failed);
+    };
+
+    const end = async () => {
+      generation += 1;
+      const healer = pending;
+      const waker = active;
+      let failed = false;
+      if (healer) {
+        let stopped = true;
+        try {
+          healer.stop();
+        } catch {
+          stopped = false;
+        }
+        try {
+          await healer.settled();
+        } catch {
+          stopped = false;
+        }
+        if (stopped && pending === healer) pending = undefined;
+        if (!stopped) failed = true;
+      }
+      if (waker) {
+        try {
+          await waker.stop();
+          if (active === waker) active = undefined;
+        } catch {
+          failed = true;
+        }
+      }
+      if (failed) throw new Error("file wake shutdown failed");
+    };
+
+    register(pi, "session_start", "session.start", (_event, context) => begin(context), (_event, context) => begin(context, true));
+    register(pi, "session_shutdown", "session.shutdown", () => end(), () => end());
+  };
+}
+
+export default createFileWake();

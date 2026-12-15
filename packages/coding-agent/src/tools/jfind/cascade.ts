@@ -23,7 +23,8 @@ import type { FindCoverage, FindHit, FindLexicalMatch, FindStats, FindTimeout } 
 import { formatBytes, ptree, untilAborted } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tool-errors";
 import type { InternalUrlFilesystem } from "../../internal-urls/url-filesystem";
-import { type SpotlightClient, SpotlightError } from "../../spotlight/client";
+import type { SpotlightClient } from "../../spotlight/client";
+import { SpotlightError } from "../../spotlight/error";
 import type { SpotlightThinking } from "../../spotlight/types";
 import { throwIfAborted } from "../tool-errors";
 import { fileScore, grepIndex, idf } from "./lexical";

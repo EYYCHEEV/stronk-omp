@@ -204,6 +204,7 @@ export interface StatusLineView {
  * draw, recomputed from the viewed session, settings, git and quota reads.
  */
 export interface StatusLineModel extends StatusLineView {
+	registerExtensionSegment?(key: string, definition: import("../extensibility/extensions/types").ExtensionStatusSegmentDefinition): () => void;
 	/** Re-read session-derived facts now (usage, model, context, modes). Replaces `statusLine.invalidate()`. */
 	refresh(): void;
 	/** Re-read the git/jj facts too: a user `!`/`$` command may have moved HEAD or edited the tree. */

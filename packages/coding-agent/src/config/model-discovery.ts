@@ -12,9 +12,8 @@ import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
 import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
-	getBundledModelReferenceIndex,
+	resolveBundledModelReference,
 	inheritReferenceThinking,
-	resolveModelReference,
 	stripBracketedModelIdAffixes,
 } from "@oh-my-pi/pi-catalog/identity";
 import {
@@ -1305,7 +1304,6 @@ export async function discoverOpenAIModelsList(
 		attempt,
 	);
 	const models = payload.data ?? [];
-	const references = getBundledModelReferenceIndex();
 	const specs: ModelSpec<Api>[] = [];
 	for (const item of models) {
 		const id = item.id;
@@ -1321,7 +1319,7 @@ export async function discoverOpenAIModelsList(
 		// reasoning support — flows through when the provider is silent. Local
 		// runtime state and provider-reported values still win; proxy-specific
 		// headers/baseUrl/cost stay local.
-		const reference = resolveModelReference(id, references) as ModelSpec<Api> | undefined;
+		const reference = resolveBundledModelReference(id) as ModelSpec<Api> | undefined;
 		// Whether `reasoning_effort` is sent, and which wire value each tier maps to,
 		// are host contracts, not model facts, so only a same-provider reference
 		// lends them, as with its thinking. Class-wide effort maps still resolve
@@ -1477,8 +1475,7 @@ export async function discoverLiteLLMModels(
 	ctx: DiscoveryContext,
 ): Promise<Model<Api>[]> {
 	const baseUrl = normalizeLiteLLMDiscoveryBaseUrl(providerConfig.baseUrl);
-	const references = getBundledModelReferenceIndex();
-	const resolveReference = (id: string) => resolveModelReference(id, references) as ModelSpec<Api> | undefined;
+	const resolveReference = (id: string) => resolveBundledModelReference(id) as ModelSpec<Api> | undefined;
 	const baseHeaders: Record<string, string> = { ...providerConfig.headers };
 	const timeoutMs = providerConfig.discovery.timeoutMs ?? 10_000;
 	const attempt = async (h: Record<string, string>) => {
@@ -1600,7 +1597,7 @@ export async function discoverProxyModels(
 				: providerConfig.api;
 		if (!api) continue;
 		const isAnthropic = api === "anthropic-messages";
-		const reference = resolveModelReference(id, getBundledModelReferenceIndex());
+		const reference = resolveBundledModelReference(id);
 		// Effort support is a host contract, so only a same-provider reference lends it.
 		const referenceEffortSupport =
 			reference?.provider === providerConfig.provider &&
