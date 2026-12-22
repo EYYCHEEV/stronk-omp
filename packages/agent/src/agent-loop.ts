@@ -1195,6 +1195,7 @@ export interface NormalizeToolsOptions {
 
 export function normalizeTools(tools: AgentContext["tools"], options: NormalizeToolsOptions): Context["tools"] {
 	const pruneDescriptions = options.pruneDescriptions === true;
+	const hasHelp = tools?.some(t => t.name === "read" && t.compactDescription !== undefined);
 	const injectIntent = options.injectIntent && Bun.env.PI_NO_INTENT !== "1";
 	const intentDescription = Bun.env.PI_INTENT_DESC || options.intentDescription || DEFAULT_INTENT_FIELD_DESCRIPTION;
 	const visibleTools =
@@ -1216,10 +1217,14 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
 			) as TSchema;
 			return toolSpec(t, parameters, "");
 		}
-		const wire = toolWireSchema(t);
+		const short = hasHelp ? t.compactDescription : undefined;
+		const wire = short === undefined ? toolWireSchema(t) : stripSchemaDescriptions(toolWireSchema(t));
 		const parameters = (
 			doInjectIntent ? memoizedInjectIntentIntoSchema(wire, intentMode, intentDescription) : wire
 		) as TSchema;
+		if (short !== undefined) {
+			return toolSpec(t, parameters, short, false);
+		}
 		const description = t.description ?? "";
 		const examplesBlock = renderToolExamples({ ...t, parameters }, doInjectIntent ? INTENT_FIELD : undefined);
 		const finalDescription = examplesBlock ? `${description}\n\n${examplesBlock}` : description;
@@ -1233,14 +1238,14 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
  * spread would copy into the context, where transports serializing it whole
  * (`pi-native`, proxy) ship it with every request.
  */
-function toolSpec(t: AgentTool, parameters: TSchema, description: string): Tool {
+function toolSpec(t: AgentTool, parameters: TSchema, description: string, includeExamples = true): Tool {
 	const spec: Tool = { name: t.name, description, parameters };
 	if (t.strict !== undefined) spec.strict = t.strict;
 	if (t.deferLoading !== undefined) spec.deferLoading = t.deferLoading;
 	if (t.customFormat !== undefined) spec.customFormat = t.customFormat;
 	if (t.customWireName !== undefined) spec.customWireName = t.customWireName;
 	if (t.native !== undefined) spec.native = t.native;
-	if (t.examples !== undefined) spec.examples = t.examples;
+	if (includeExamples && t.examples !== undefined) spec.examples = t.examples;
 	if (t.editPayload) spec.editPayload = true;
 	return spec;
 }

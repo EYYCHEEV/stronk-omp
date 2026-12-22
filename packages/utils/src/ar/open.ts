@@ -24,6 +24,8 @@ const ENCODER = new TextEncoder();
 export interface OpenArchiveOptions {
 	/** Override individual resource ceilings; unset fields keep defaults. */
 	limits?: Partial<ArchiveLimits>;
+	/** Refuse unsafe raw member names before any extraction writes. */
+	rejectUnsafePaths?: boolean;
 }
 
 interface ResolvedArchiveSource {
@@ -59,7 +61,7 @@ function resolveSource(input: ArchiveSource): ResolvedArchiveSource {
 export async function openArchive(input: ArchiveSource, options: OpenArchiveOptions = {}): Promise<ArchiveReader> {
 	const { source, format, archivePath } = resolveSource(input);
 	const limits = { ...DEFAULT_ARCHIVE_LIMITS, ...options.limits };
-	const readOptions: FormatReadOptions = { limits, archivePath };
+	const readOptions: FormatReadOptions = { limits, archivePath, rejectUnsafePaths: options.rejectUnsafePaths };
 	const entries = await formatReaderFor(format)(source, readOptions);
 	return new ArchiveReader(format, entries, limits);
 }
@@ -166,7 +168,7 @@ export async function extractArchive(
 	destDir: string,
 	options: OpenArchiveOptions = {},
 ): Promise<number> {
-	const archive = await openArchive(input, options);
+	const archive = await openArchive(input, { ...options, rejectUnsafePaths: true });
 	const extractRoot = path.resolve(destDir);
 	await fs.mkdir(extractRoot, { recursive: true });
 	let count = 0;

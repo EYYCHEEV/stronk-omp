@@ -1,0 +1,493 @@
+diff --git a/packages/ai/src/auth/usage.ts b/packages/ai/src/auth/usage.ts
+index 53e35eb45fb907c3fb004cc2f287fb94128d8815..965be60a5f8d6e3391679e76dacb4ef842afb83c 100644
+--- a/packages/ai/src/auth/usage.ts
++++ b/packages/ai/src/auth/usage.ts
+@@ -852,7 +852,16 @@ export class UsageService implements UsageApi {
+ 			const provider = providerId as Provider;
+ 			const providerImpl = this.providerFor(provider);
+ 			if (!providerImpl) continue;
+-			const baseUrl = options?.baseUrlResolver?.(provider);
++			// Several credentials may share a provider. A provider with no eligible request needs no catalog lookup.
++			let resolved = false;
++			let endpoint: string | undefined;
++			const baseUrl = () => {
++				if (!resolved) {
++					endpoint = options?.baseUrlResolver?.(provider);
++					resolved = true;
++				}
++				return endpoint;
++			};
+ 			if (providerImpl.usesRequestKey === true) {
+ 				// Probe with exactly the key inference would send, never every stored row.
+ 				let apiKey: string | undefined;
+@@ -863,7 +872,7 @@ export class UsageService implements UsageApi {
+ 					continue;
+ 				}
+ 				if (!apiKey) continue;
+-				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
++				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl());
+ 				// Attribute the probe to the stored row the resolved key belongs
+ 				// to (literal material or a resolved reference), so a session
+ 				// pinned to that row can match its report. Runtime, config, and
+@@ -919,7 +928,7 @@ export class UsageService implements UsageApi {
+ 					apiKey = extensionUsageKey ?? getEnvApiKey(providerId);
+ 				}
+ 				if (!apiKey) continue;
+-				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
++				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl());
+ 				if (providerImpl.supports && !providerImpl.supports(request)) continue;
+ 				requests.push(request);
+ 				continue;
+@@ -932,7 +941,7 @@ export class UsageService implements UsageApi {
+ 				let hasUsableStoredOAuthCredential = false;
+ 				for (const entry of entries) {
+ 					if (entry.credential.type !== "oauth") continue;
+-					const request = oauthUsageRequest(provider, entry.credential, baseUrl);
++					const request = oauthUsageRequest(provider, entry.credential, baseUrl());
+ 					if (providerImpl.supports && !providerImpl.supports(request)) continue;
+ 					// Same stored-row attribution contract as the generic loop
+ 					// below (e.g. xai-oauth probes take this path).
+@@ -942,7 +951,7 @@ export class UsageService implements UsageApi {
+ 				}
+ 				const oauthToken = $pickenv(...oauthTokenEnv);
+ 				if (!launchBound(providerId) && !hasUsableStoredOAuthCredential && oauthToken) {
+-					const request = usageRequest(provider, { type: "oauth", accessToken: oauthToken }, baseUrl);
++					const request = usageRequest(provider, { type: "oauth", accessToken: oauthToken }, baseUrl());
+ 					if (!providerImpl.supports || providerImpl.supports(request)) requests.push(request);
+ 				}
+ 				continue;
+@@ -959,9 +968,9 @@ export class UsageService implements UsageApi {
+ 					// 401 and flag a working credential as bad.
+ 					const apiKey = await this.#deps.overrides.resolve(credential.key);
+ 					if (!apiKey) continue;
+-					request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
++					request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl());
+ 				} else {
+-					request = oauthUsageRequest(provider, credential, baseUrl);
++					request = oauthUsageRequest(provider, credential, baseUrl());
+ 				}
+ 				if (providerImpl.supports && !providerImpl.supports(request)) continue;
+ 				request.credentialId = entry.id;
+diff --git a/packages/ai/test/auth-storage-usage-cache.test.ts b/packages/ai/test/auth-storage-usage-cache.test.ts
+index f1c98969449c5e5a9a8209e4aa740710ac7210ce..fa58b752e3e183a60ebeb31e1e15c337d2c9c05a 100644
+--- a/packages/ai/test/auth-storage-usage-cache.test.ts
++++ b/packages/ai/test/auth-storage-usage-cache.test.ts
+@@ -231,6 +231,27 @@ function sourcedProvider(source: string, cacheVersion: number | undefined) {
+ const claudeUsageBody = { five_hour: { utilization: 25, resets_at: "2099-09-23T00:00:00Z" } };
+ 
+ describe("AuthStorage usage cache: last-good failure fallback", () => {
++	it("resolves even an absent endpoint just once for two eligible credentials", async () => {
++		const fetch = vi.fn(async () => null);
++		const provider = fakeProvider("anthropic", fetch);
++		const { storage } = await setup({ provider }, [
++			oauthRow(1, "first@example.invalid"),
++			oauthRow(2, "second@example.invalid"),
++		]);
++		const baseUrlResolver = vi.fn(() => undefined);
++		await storage.usage.reports({ baseUrlResolver });
++		expect(baseUrlResolver).toHaveBeenCalledTimes(1);
++		expect(fetch).toHaveBeenCalledTimes(2);
++	});
++
++	it("does not resolve a usage endpoint until a request has a credential", async () => {
++		const provider = fakeProvider("anthropic", async () => null);
++		const baseUrlResolver = vi.fn(() => undefined);
++		const { storage } = await setup({ provider }, []);
++		await storage.usage.reports({ baseUrlResolver });
++		expect(baseUrlResolver).not.toHaveBeenCalled();
++	});
++
+ 	it("backs off after a cold failure, replays cached success, serves last-good through a failure, then retries", async () => {
+ 		const { store, storage } = await setup();
+ 		const fetchSpy = stubClaude(null, makeReport("a@example.com"), null, makeReport("a@example.com"));
+diff --git a/packages/coding-agent/src/config/model-registry.ts b/packages/coding-agent/src/config/model-registry.ts
+index c2729cc2de68bca8b63b598df88a17b9f1ddc6ff..2ecf9a138dab59064ec2f3fa9157ff5db52359b8 100644
+--- a/packages/coding-agent/src/config/model-registry.ts
++++ b/packages/coding-agent/src/config/model-registry.ts
+@@ -100,7 +100,12 @@ import { apiServesKind, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/t
+ import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
+ import { STENCIL_PROVIDER, stencilCloudOriginOverride } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
+ import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
+-import { groupModelCandidates, resolveProviderModelReference } from "../config/model-resolver";
++import {
++	groupModelCandidates,
++	modelSelectorProviderHint,
++	resolveConfiguredModelPatterns,
++	resolveProviderModelReference,
++} from "../config/model-resolver";
+ import { generateCodexAttestation } from "../live/attestation";
+ import type { AuthStorage } from "../session/auth-storage";
+ import { redactUrlForLog } from "../utils/redact-url";
+@@ -201,7 +206,8 @@ import type { ModelOverride, ModelsConfig, ProviderAuthMode } from "./models-con
+ import { setConfiguredProviderIcons } from "./provider-icons";
+ import { type Settings, settings } from "./settings";
+ 
+-import { cfgDisabledProviders } from "./model-settings";
++import { cfgDisabledProviders, cfgEnabledModels } from "./model-settings";
++import { cfgRetryFallbackChains } from "../session/settings";
+ import {
+ 	cfgCompactionModelThresholds,
+ 	cfgCompactionModelThresholdsEnabled,
+@@ -663,6 +669,7 @@ export class ModelRegistry {
+ 	// re-materializes refreshed headers, not just the apiKey (#9760).
+ 	#commandConfigsByProvider: Map<string, Set<string>> = new Map();
+ 	#keylessProviders: Set<string> = new Set();
++	#configuredProviders: ReadonlySet<string> = new Set();
+ 	#discoverableProviders: DiscoveryProviderConfig[] = [];
+ 	/** models.yml providers whose endpoint type may be fingerprinted, keyed by provider; rebuilt per load. */
+ 	#configEndpointProbes: Map<string, EndpointProbeTarget> = new Map();
+@@ -707,6 +714,9 @@ export class ModelRegistry {
+ 	#cacheDbPath?: string;
+ 	#suppressedSelectors: Map<string, number> = new Map();
+ 	#backgroundRefresh?: Promise<void>;
++	// A picker may open before the terminal's quiet-start timer or while its scoped pass is running.
++	#startPendingInteractiveDiscovery?: () => void;
++	#needsFullDiscovery = false;
+ 	/** When the last catalog refresh that may reach the network started; undefined until one runs. */
+ 	#lastOnlineRefreshAt?: number;
+ 	#discoveryRetry?: Promise<void>;
+@@ -1284,21 +1294,31 @@ export class ModelRegistry {
+ 		options?: ModelRegistryRefreshOptions,
+ 	): Promise<void> {
+ 		if (this.#owner) return this.#owner.refresh(strategy, options);
++		return this.#refreshCatalog(strategy, options);
++	}
++
++	async #refreshCatalog(
++		strategy: ModelRefreshStrategy,
++		options?: ModelRegistryRefreshOptions,
++		activeProvider?: () => string | undefined,
++	): Promise<void> {
+ 		// Credential minting is opt-in. `strategy: "online"` only means "hit the
+ 		// network for catalogs" — the unscoped model hub opens with that strategy
+ 		// as a background reconcile, and must not spawn `!command` helpers.
+ 		this.#reloadStaticModelsForRefresh(options);
+ 		if (!options?.keepSuppressedSelectors) this.#suppressedSelectors.clear();
+-		if (strategy !== "offline") this.#lastOnlineRefreshAt = Date.now();
++		const scope = activeProvider && (await this.#interactiveDiscoveryScope(activeProvider()));
++		if (!scope && strategy !== "offline") this.#lastOnlineRefreshAt = Date.now();
+ 		const probes = strategy === "offline" ? undefined : this.#probeEndpointTypes();
+ 		await this.#refreshRuntimeDiscoveries(
+ 			strategy,
+-			undefined,
++			scope,
+ 			undefined,
+ 			options?.refreshCommandCredentials === true,
+ 		);
+ 		// New detections re-type static overlays; discovered rows re-type at projection.
+ 		if (probes && (await probes)) this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
++		if (!scope && strategy !== "offline") this.#needsFullDiscovery = false;
+ 	}
+ 
+ 	/** Fingerprint every probe target without a fresh cached detection. */
+@@ -1520,17 +1540,81 @@ export class ModelRegistry {
+ 		this.#startBackgroundRefresh("online-if-uncached", undefined, hydrateOffline);
+ 	}
+ 
++	/** Arm only the fresh interactive host. A catalog view may start the deferred work early. */
++	prepareInteractiveDiscovery(
++		activeProvider: () => string | undefined,
++		hydrateOffline: HydrateStartupModelCaches,
++	): () => void {
++		if (this.#owner) throw new Error("Interactive startup discovery belongs to the catalog owner");
++		this.#needsFullDiscovery = true;
++		const start = () => {
++			if (this.#startPendingInteractiveDiscovery !== start) return;
++			this.#startPendingInteractiveDiscovery = undefined;
++			this.#startBackgroundRefresh(
++				"online-if-uncached",
++				undefined,
++				async () => hydrateOffline(await this.#interactiveDiscoveryScope(activeProvider())),
++				activeProvider,
++			);
++		};
++		this.#startPendingInteractiveDiscovery = start;
++		return start;
++	}
++
++	/** Undefined requires full resolution: unknown model patterns and whole-roster modifiers cannot be narrowed. */
++	async #interactiveDiscoveryScope(active: string | undefined): Promise<Set<string> | undefined> {
++		if (!active || (await this.#pollStartupCacheCredentials()) === undefined || this.#runtimeModelModifiers.size)
++			return undefined;
++		const scope = new Set([
++			active,
++			...this.#configuredProviders,
++			...this.#runtimeProviderSourceByName.keys(),
++			...this.#runtimeModelManagers.keys(),
++			...this.#discoverableProviders.map(config => config.provider),
++		]);
++		if (this.#settings) {
++			const chains = cfgRetryFallbackChains.get(this.#settings) ?? {};
++			const selectors = [
++				...Object.values(this.#settings.getModelRoles()),
++				...cfgEnabledModels.get(this.#settings),
++				...Object.keys(chains).filter(key => key.includes("/")),
++				...Object.values(chains).flat(),
++			];
++			for (const selector of selectors) {
++				if (typeof selector !== "string") return undefined;
++				const patterns = resolveConfiguredModelPatterns(selector, this.#settings);
++				if (!patterns.length) return undefined;
++				for (const pattern of patterns) {
++					const provider = modelSelectorProviderHint(pattern);
++					if (!provider) return undefined;
++					scope.add(provider);
++				}
++			}
++		}
++		for (const provider of STARTUP_MODEL_CACHE_PROVIDER_IDS) {
++			// An anonymous listing or a synthetic local/web roster is not a configured credential.
++			if (
++				this.authStorage.keys.source(provider, { env: "aliases" }) !== undefined ||
++				this.authStorage.keys.keyless(provider) ||
++				this.authStorage.credentials.hasOAuth(provider)
++			)
++				scope.add(provider);
++		}
++		return scope;
++	}
++
+ 	#startBackgroundRefresh(
+ 		strategy: ModelRefreshStrategy,
+ 		options?: ModelRegistryRefreshOptions,
+ 		hydrateOffline?: () => Promise<void>,
++		activeProvider?: () => string | undefined,
+ 	): void {
+ 		const previousRefresh = this.#backgroundRefresh;
+ 		if (previousRefresh && !hydrateOffline) return;
+ 		// `refresh()` synchronously reloads static config, which can reset startup
+ 		// discovery states. Start it on a microtask so a caller can validate
+ 		// against the hydrated startup catalog right after kicking the refresh off.
+-		const refresh = () => this.refresh(strategy, options);
++		const refresh = () => activeProvider ? this.#refreshCatalog(strategy, options, activeProvider) : this.refresh(strategy, options);
+ 		const refreshPromise = (previousRefresh ?? Promise.resolve())
+ 			.then(
+ 				hydrateOffline
+@@ -1605,6 +1689,7 @@ export class ModelRegistry {
+ 	 */
+ 	async refreshIfStale(): Promise<boolean> {
+ 		if (this.#owner) return this.#owner.refreshIfStale();
++		this.#startPendingInteractiveDiscovery?.();
+ 		let changed = false;
+ 		if (this.#backgroundRefresh) {
+ 			await this.#backgroundRefresh;
+@@ -1616,8 +1701,10 @@ export class ModelRegistry {
+ 			this.#queueCatalogLanded();
+ 			changed = true;
+ 		}
+-		if (this.#lastOnlineRefreshAt === undefined) return changed;
+-		if (Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS) {
++		if (
++			this.#needsFullDiscovery ||
++			(this.#lastOnlineRefreshAt !== undefined && Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS)
++		) {
+ 			// Providers whose cache is still fresh (another process refreshed them)
+ 			// replay it; only expired ones fetch. Opening a picker lifts no
+ 			// retry-fallback cooldown.
+@@ -2075,6 +2162,7 @@ export class ModelRegistry {
+ 		} = logger.time("modelRegistry:loadCustomModels", () => this.#loadCustomModels());
+ 		this.#configError = configError;
+ 		this.#keylessProviders = keylessProviders;
++		this.#configuredProviders = configuredProviders;
+ 		this.#discoverableProviders = discoverableProviders;
+ 		this.#customModelOverlays = customModels;
+ 		// Cold startup can select bundled rows before Stencil discovery runs.
+diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
+index 7f4e24ed9d39cef67cdacb679a0058f514519d67..c117fc075689a638177d5df0a056112c5b6ded77 100644
+--- a/packages/coding-agent/src/main.ts
++++ b/packages/coding-agent/src/main.ts
+@@ -2593,6 +2593,24 @@ export async function runRootCommand(
+ 			);
+ 			if (rebuilt) scopedModels = rebuilt;
+ 		}
++		const startCatalogDependentWork = () => {
++			session.startHintCompression();
++			session.validateRetryFallbackChains();
++			// Discovered configured models join the scope once the tracked background refresh settles (#9220).
++			if (configuredScope.length > 0) {
++				rebuildScopedModelsInBackground(session, parsedArgs, modelRegistry, settingsInstance);
++			}
++			void startBackgroundModelDiscovery?.();
++		};
++		const startIdleDiscovery = isInteractive && hydrateDeferredModelCaches
++			? modelRegistry.prepareInteractiveDiscovery(() => session.model?.provider, async providers => {
++				try {
++					await hydrateDeferredModelCaches(providers);
++				} finally {
++					if (!session.isDisposed) startCatalogDependentWork();
++				}
++			}) : undefined;
++
+ 		// Interactive-only warmup runs after the live composer has had time to handle input; first-turn
+ 		// dependencies (deferred extensions and MCP) also start on demand.
+ 		const startDeferredStartupWork = (interactive: InteractiveMode): void => {
+@@ -2608,24 +2626,8 @@ export async function runRootCommand(
+ 					.catch(error => logger.warn("Startup changelog failed", { error: String(error) }));
+ 			}
+ 			void session.loadDeferredExtensions();
+-			const startCatalogDependentWork = () => {
+-				session.startHintCompression();
+-				session.validateRetryFallbackChains();
+-				// Discovered configured models join the scope once the tracked background refresh settles (#9220).
+-				if (configuredScope.length > 0) {
+-					rebuildScopedModelsInBackground(session, parsedArgs, modelRegistry, settingsInstance);
+-				}
+-				void startBackgroundModelDiscovery?.();
+-			};
+-			if (hydrateDeferredModelCaches) {
+-				modelRegistry.refreshInBackgroundAfterStartup(async () => {
+-					try {
+-						await hydrateDeferredModelCaches();
+-					} finally {
+-						if (!session.isDisposed) startCatalogDependentWork();
+-					}
+-				});
+-			} else {
++			if (startIdleDiscovery) startIdleDiscovery();
++			else {
+ 				modelRegistry.refreshInBackground();
+ 				startCatalogDependentWork();
+ 			}
+diff --git a/packages/coding-agent/src/sdk.ts b/packages/coding-agent/src/sdk.ts
+index de50425fbad2489e56b7e2f0bdecb74ef84b65ed..21d9808864cc781b3f40c57a651f55a52642e7fc 100644
+--- a/packages/coding-agent/src/sdk.ts
++++ b/packages/coding-agent/src/sdk.ts
+@@ -1306,7 +1306,7 @@ export interface CreateAgentSessionResult {
+ 	/** Start cache-aware online runtime model discovery after the first UI paint. */
+ 	startBackgroundModelDiscovery?: () => Promise<void>;
+ 	/** @internal Replay the remaining offline catalog before starting interactive background discovery. */
+-	hydrateDeferredModelCaches?: () => Promise<void>;
++	hydrateDeferredModelCaches?: HydrateStartupModelCaches;
+ 	/** @internal Starts deferred MCP discovery and credential prefetch once the composer is live. */
+ 	startDeferredInteractiveWork?: () => void;
+ 	/** Shared event bus for tool/extension communication */
+@@ -7384,7 +7384,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			modelFallbackMessage,
+ 			lspServers,
+ 			startBackgroundModelDiscovery: startRuntimeDiscovery,
+-			hydrateDeferredModelCaches: fullStartupModelCaches === undefined ? hydrateFullStartupModelCaches : undefined,
++			hydrateDeferredModelCaches: fullStartupModelCaches === undefined
++				? providers => providers === undefined ? hydrateFullStartupModelCaches() : startStartupModelCacheHydration(providers)
++				: undefined,
+ 			startDeferredInteractiveWork: options.deferInteractiveStartupWork
+ 				? () => {
+ 						if (session.isDisposed) return;
+diff --git a/packages/coding-agent/test/model-registry-runtime-provider.test.ts b/packages/coding-agent/test/model-registry-runtime-provider.test.ts
+index d05560c09ed79fd9b8c0ab512a2c4f31be17ae86..b230f4f06c1f7cef0dc5efd784e069dfdc749031 100644
+--- a/packages/coding-agent/test/model-registry-runtime-provider.test.ts
++++ b/packages/coding-agent/test/model-registry-runtime-provider.test.ts
+@@ -478,6 +478,114 @@ describe("ModelRegistry runtime provider registration", () => {
+ 		expect(registry.find(provider, "fallback-model")).toBeDefined();
+ 	});
+ 
++	test("idle discovery includes configured, authenticated and late-registered providers but not untouched catalogs", async () => {
++		const local = "http://127.0.0.1:4893";
++		fs.writeFileSync(
++			modelsJsonPath,
++			JSON.stringify({
++				providers: {
++					"local-fixture": {
++						baseUrl: local,
++						api: "openai-completions",
++						auth: "none",
++						discovery: { type: "openai-models-list" },
++					},
++				},
++			}),
++		);
++		const fetch = vi.fn(async (input: Parameters<FetchImpl>[0]) => {
++			if (String(input) === `${local}/v1/models`)
++				return Response.json({ data: [{ id: "local-only", context_length: 32_768 }] });
++			throw new Error("offline fixture");
++		});
++		const settings = Settings.isolated({
++			modelRoles: { smol: "groq/role-model" },
++			"retry.fallbackChains": { smol: ["openai/fallback"] },
++		});
++		const target = new ModelRegistry(authStorage, modelsJsonPath, {
++			settings,
++			fetch,
++			cacheDbPath: path.join(tempDir, "scope.db"),
++		});
++		authStorage.keys.setRuntime("mistral", "test");
++		const offline = Promise.withResolvers<void>();
++		const entered = Promise.withResolvers<ReadonlySet<string> | undefined>();
++		const start = target.prepareInteractiveDiscovery(
++			() => "active-fixture",
++			async scope => {
++				entered.resolve(scope);
++				await offline.promise;
++			},
++		);
++		start();
++		try {
++			const scope = await entered.promise;
++			for (const id of ["active-fixture", "local-fixture", "ollama", "mistral", "groq", "openai"])
++				expect(scope?.has(id)).toBe(true);
++			for (const id of ["zenmux", "web", "local", "cerebras"]) expect(scope?.has(id)).toBe(false);
++			await authStorage.credentials.set("cerebras", { type: "api_key", key: "test" });
++			register(
++				"late-extension",
++				runtime({ fetchDynamicModels: async () => [spec("extension-only")] }),
++				undefined,
++				target,
++			);
++		} finally {
++			offline.resolve();
++		}
++		await target.awaitInitialBackgroundRefresh();
++		expect(target.find("local-fixture", "local-only")?.contextWindow).toBe(32_768);
++		expect(target.find("late-extension", "extension-only")?.id).toBe("extension-only");
++		expect(fetch.mock.calls.some(([url]) => String(url).includes("cerebras"))).toBe(true);
++	});
++
++	test("a failed full catch-up can be retried without another idle replay", async () => {
++		const target = new ModelRegistry(authStorage, modelsJsonPath, {
++			settings: Settings.isolated(),
++			fetch: offlineFetch,
++			cacheDbPath: path.join(tempDir, "retry.db"),
++		});
++		const replay = vi.fn(async () => {});
++		target.prepareInteractiveDiscovery(() => "active-fixture", replay)();
++		await target.awaitInitialBackgroundRefresh();
++		const refresh = vi.spyOn(target, "refresh").mockRejectedValueOnce(new Error("fixture: full pass interrupted"));
++		await target.refreshIfStale();
++		await target.refreshIfStale();
++		expect(refresh).toHaveBeenCalledTimes(2);
++		expect(replay).toHaveBeenCalledTimes(1);
++		await target.refreshIfStale();
++		expect(refresh).toHaveBeenCalledTimes(2);
++		expect(await target.refreshIfStale()).toBe(false);
++	});
++
++	test("concurrent picker opens start idle work once, wait for it, and catch up the whole catalog once", async () => {
++		const target = new ModelRegistry(authStorage, modelsJsonPath, {
++			settings: Settings.isolated(),
++			fetch: offlineFetch,
++			cacheDbPath: path.join(tempDir, "picker.db"),
++		});
++		const gate = Promise.withResolvers<void>();
++		const entered = Promise.withResolvers<void>();
++		const replay = vi.fn(async () => {
++			entered.resolve();
++			await gate.promise;
++		});
++		const start = target.prepareInteractiveDiscovery(() => "cerebras", replay);
++		const refresh = vi.spyOn(target, "refresh");
++		const early = target.refreshIfStale();
++		await entered.promise;
++		const during = target.refreshIfStale();
++		start();
++		gate.resolve();
++		expect(await Promise.all([early, during])).toEqual([true, true]);
++		expect(replay).toHaveBeenCalledTimes(1);
++		expect(refresh).toHaveBeenCalledTimes(1);
++		await target.refreshIfStale();
++		expect(refresh).toHaveBeenCalledTimes(1);
++		expect(await target.refreshIfStale()).toBe(false);
++		expect(target.getProviderDiscoveryState("zenmux")).toBeDefined();
++	});
++
+ 	test("configured discovery suppresses extension fetchDynamicModels for the same provider", async () => {
+ 		const provider = "runtime-configured-provider";
+ 		const configured = withConfig(

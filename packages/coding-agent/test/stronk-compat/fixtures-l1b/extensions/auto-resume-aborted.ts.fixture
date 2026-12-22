@@ -1,0 +1,224 @@
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+
+const ABORT_ERROR = "Request was aborted";
+const DEFAULT_MAX_CONSECUTIVE_RESUMES = 3;
+const TEST_COMMAND_ENV = "OMP_AUTO_RESUME_TEST";
+
+type AgentActivity = {
+	runId: string;
+	state: "running" | "waiting_for_human" | "settled";
+	outcome?: "completed" | "interrupted" | "error";
+};
+
+type AssistantContent = {
+	type?: string;
+	text?: string;
+};
+
+type AssistantMessage = {
+	role?: string;
+	stopReason?: string;
+	errorMessage?: string;
+	content?: readonly AssistantContent[];
+};
+
+type ResumerDependencies = {
+	sendResume: () => void | Promise<void>;
+	notify: (message: string, level: "info" | "warning" | "error") => void;
+	maxConsecutiveResumes?: number;
+};
+
+export interface AbortedRequestResumer {
+	activity(event: AgentActivity): void;
+	messageEnd(message: AssistantMessage): void;
+	operatorAbort(): void;
+	reset(): void;
+	dispose(): void;
+}
+
+function hasObservableContent(message: AssistantMessage): boolean {
+	return message.content?.some(block => {
+		if (typeof block.text === "string" && block.text.trim().length > 0) return true;
+		return block.type === "toolCall" || block.type === "redactedThinking";
+	}) ?? false;
+}
+
+export function isAbortedRequestWithOutput(message: AssistantMessage): boolean {
+	return message.role === "assistant"
+		&& message.stopReason === "aborted"
+		&& message.errorMessage?.trim() === ABORT_ERROR
+		&& hasObservableContent(message);
+}
+
+export function isOperatorAbortKey(data: string): boolean {
+	return data === "\u001b" || data === "\u0003";
+}
+
+export function createAbortedRequestResumer(dependencies: ResumerDependencies): AbortedRequestResumer {
+	const maxConsecutiveResumes = dependencies.maxConsecutiveResumes ?? DEFAULT_MAX_CONSECUTIVE_RESUMES;
+	let currentRunId: string | undefined;
+	let runActive = false;
+	let abortedRequestWithOutput = false;
+	let operatorCancelled = false;
+	let resumedRunId: string | undefined;
+	let consecutiveResumes = 0;
+	let disposed = false;
+
+	const notifySendFailure = (error: unknown): void => {
+		dependencies.notify(
+			`Could not send automatic resume: ${error instanceof Error ? error.message : String(error)}`,
+			"error",
+		);
+	};
+
+	const resetRun = (): void => {
+		currentRunId = undefined;
+		runActive = false;
+		abortedRequestWithOutput = false;
+		operatorCancelled = false;
+		resumedRunId = undefined;
+	};
+
+	const reset = (): void => {
+		if (disposed) return;
+		resetRun();
+		consecutiveResumes = 0;
+	};
+
+	const messageEnd = (message: AssistantMessage): void => {
+		if (disposed || message.role !== "assistant") return;
+		abortedRequestWithOutput = isAbortedRequestWithOutput(message);
+		if (!abortedRequestWithOutput && message.stopReason !== "aborted" && message.stopReason !== "error") {
+			consecutiveResumes = 0;
+		}
+	};
+
+	const operatorAbort = (): void => {
+		if (disposed || !runActive) return;
+		operatorCancelled = true;
+	};
+
+	const activity = (event: AgentActivity): void => {
+		if (disposed) return;
+		if (event.state === "running" && event.runId !== currentRunId) {
+			currentRunId = event.runId;
+			runActive = true;
+			abortedRequestWithOutput = false;
+			operatorCancelled = false;
+			resumedRunId = undefined;
+			return;
+		}
+		if (event.runId !== currentRunId) return;
+		if (event.state === "running" || event.state === "waiting_for_human") {
+			runActive = true;
+			return;
+		}
+
+		runActive = false;
+		const shouldResume = abortedRequestWithOutput
+			&& !operatorCancelled
+			&& resumedRunId !== event.runId
+			&& (event.outcome === "interrupted" || event.outcome === "error");
+		abortedRequestWithOutput = false;
+		operatorCancelled = false;
+		if (!shouldResume) return;
+
+		resumedRunId = event.runId;
+		if (consecutiveResumes >= maxConsecutiveResumes) {
+			dependencies.notify(
+				`Auto-resume stopped after ${maxConsecutiveResumes} consecutive aborted requests.`,
+				"warning",
+			);
+			return;
+		}
+
+		consecutiveResumes++;
+		dependencies.notify(
+			`Request aborted after partial output; sending resume (${consecutiveResumes}/${maxConsecutiveResumes}).`,
+			"warning",
+		);
+		try {
+			const pending = dependencies.sendResume();
+			if (pending) void pending.catch(notifySendFailure);
+		} catch (error) {
+			notifySendFailure(error);
+		}
+	};
+
+	const dispose = (): void => {
+		if (disposed) return;
+		resetRun();
+		disposed = true;
+	};
+
+	return { activity, messageEnd, operatorAbort, reset, dispose };
+}
+
+export default function autoResumeAborted(pi: ExtensionAPI): void {
+	let context: ExtensionContext | undefined;
+	let unsubscribeTerminalInput: (() => void) | undefined;
+	let disposed = false;
+	const resumer = createAbortedRequestResumer({
+		sendResume: () => pi.sendUserMessage("resume"),
+		notify: (message, level) => context?.ui.notify(message, level),
+	});
+
+	const armTerminalInput = (ctx: ExtensionContext): void => {
+		context = ctx;
+		unsubscribeTerminalInput?.();
+		unsubscribeTerminalInput = undefined;
+		if (!ctx.hasUI) return;
+		unsubscribeTerminalInput = ctx.ui.onTerminalInput(data => {
+			if (isOperatorAbortKey(data)) resumer.operatorAbort();
+			return undefined;
+		});
+	};
+
+	if (process.env[TEST_COMMAND_ENV] === "1") {
+		pi.registerCommand("test-aborted-resume", {
+			description: "Simulate a partial Request was aborted response",
+			handler: (_args, ctx) => {
+				context = ctx;
+				if (!ctx.hasUI) {
+					ctx.ui.notify("Abort simulation requires interactive OMP.", "error");
+					return;
+				}
+				resumer.reset();
+				const runId = `abort-simulation-${Date.now()}`;
+				ctx.ui.notify("Simulating Error: Request was aborted after partial output.", "error");
+				resumer.activity({ runId, state: "running" });
+				resumer.messageEnd({
+					role: "assistant",
+					stopReason: "aborted",
+					errorMessage: ABORT_ERROR,
+					content: [{ type: "text", text: "simulated partial output" }],
+				});
+				resumer.activity({ runId, state: "settled", outcome: "interrupted" });
+			},
+		});
+	}
+
+	pi.on("session_start", (_event, ctx) => armTerminalInput(ctx));
+	pi.on("session_switch", (_event, ctx) => {
+		resumer.reset();
+		armTerminalInput(ctx);
+	});
+	pi.on("message_end", (event: { message: AssistantMessage }, ctx) => {
+		if (disposed || !ctx.hasUI) return;
+		context = ctx;
+		resumer.messageEnd(event.message);
+	});
+	pi.on("agent_activity_state", (event: AgentActivity, ctx) => {
+		if (disposed || !ctx.hasUI) return;
+		context = ctx;
+		resumer.activity(event);
+	});
+	pi.on("session_shutdown", () => {
+		if (disposed) return;
+		disposed = true;
+		unsubscribeTerminalInput?.();
+		unsubscribeTerminalInput = undefined;
+		resumer.dispose();
+		context = undefined;
+	});
+}

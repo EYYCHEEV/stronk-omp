@@ -197,26 +197,23 @@ export function costReference<T extends { id: string }>(modelId: string, referen
 	return reference;
 }
 
-function lookupReferenceKey(index: ModelReferenceIndex, key: string): Model<Api> | undefined {
-	return index.exact.get(key) ?? index.suffixAlias.get(key);
-}
-
-function resolveExpandedReference(modelId: string, index: ModelReferenceIndex): Model<Api> | undefined {
-	// The trimmed wire id at position zero already missed.
-	const candidates = getReferenceCandidateIds(modelId);
-	for (let i = 1; i < candidates.length; i++) {
-		const reference = lookupReferenceKey(index, normalizeReferenceKey(candidates[i]));
-		if (reference) return reference;
-	}
-	return undefined;
-}
-
-/** Resolve a (possibly proxied/affixed) model id to its bundled upstream reference. */
 export function resolveModelReference(modelId: string, index: ModelReferenceIndex): Model<Api> | undefined {
-	// Portkey/gateway wire ids (`@provider/model`) are opaque; fuzzy matching would
-	// map them to unrelated bundled entries (e.g. `@modal/GLM-5-2-FP8` → devin/glm-5-2).
+	return lookupModelReference(modelId, key => index.exact.get(key) ?? index.suffixAlias.get(key));
+}
+
+export function lookupModelReference(
+	modelId: string,
+	lookup: (key: string) => Model<Api> | undefined,
+): Model<Api> | undefined {
 	if (modelId.startsWith("@")) return undefined;
 	const key = normalizeReferenceKey(modelId);
 	if (!key) return undefined;
-	return lookupReferenceKey(index, key) ?? resolveExpandedReference(modelId, index);
+	const direct = lookup(key);
+	if (direct) return direct;
+	const candidates = getReferenceCandidateIds(modelId);
+	for (let i = 1; i < candidates.length; i++) {
+		const reference = lookup(normalizeReferenceKey(candidates[i]));
+		if (reference) return reference;
+	}
+	return undefined;
 }

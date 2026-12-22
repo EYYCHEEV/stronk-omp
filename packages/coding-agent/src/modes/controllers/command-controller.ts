@@ -28,18 +28,8 @@ import { unsavedModelPresetWarning } from "../../config/model-presets";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
 import { parseExportArgs } from "../../export/html/args";
-import { shareSession } from "../../export/share";
+import type { HindsightClientApi, HindsightSessionState } from "../../hindsight";
 import type { CompactOptions } from "../../extensibility/extensions/types";
-import {
-	diffMentalModelContent,
-	type HindsightClientApi,
-	type HindsightSessionState,
-	loadHindsightConfig,
-	reloadMentalModelsForSession,
-	resolveSeedsForScope,
-	seedAlreadyExists,
-	summarizeMentalModel,
-} from "../../hindsight";
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../../memory-backend";
 import { jobDisplayLabel } from "../../async/job-label";
 import { promptCacheDetails } from "../view-model/status-line/prompt-cache";
@@ -630,6 +620,7 @@ export class CommandController {
 		// Default: encrypted snapshot to a secret gist (preferred) or the share
 		// server; the key rides in the link fragment and never leaves the client.
 		try {
+			const { shareSession } = await import("../../export/share");
 			const result = await shareSession(session.sessionManager, {
 				serverUrl: cfgShareServerUrl.get(session.settings),
 				store: cfgShareStore.get(session.settings),
@@ -1293,6 +1284,7 @@ export class CommandController {
 	}
 
 	async #mmList(state: HindsightSessionState): Promise<void> {
+		const { summarizeMentalModel } = await import("../../hindsight/mental-models");
 		const client: HindsightClientApi = state.client;
 		try {
 			const response = await client.listMentalModels(state.bankId, {
@@ -1333,6 +1325,7 @@ export class CommandController {
 	}
 
 	async #mmRefresh(state: HindsightSessionState, id: string | undefined): Promise<void> {
+		const { reloadMentalModelsForSession } = await import("../../hindsight/backend");
 		try {
 			if (id) {
 				// Single-model refresh is explicit operator intent: bypass the
@@ -1389,6 +1382,7 @@ export class CommandController {
 	}
 
 	async #mmHistory(state: HindsightSessionState, id: string): Promise<void> {
+		const { diffMentalModelContent } = await import("../../hindsight/mental-models");
 		try {
 			const [model, history] = await Promise.all([
 				state.client.getMentalModel(state.bankId, id, { detail: "content" }),
@@ -1422,6 +1416,8 @@ export class CommandController {
 	}
 
 	async #mmSeed(state: HindsightSessionState): Promise<void> {
+		const { loadHindsightConfig } = await import("../../hindsight/config");
+		const { resolveSeedsForScope, seedAlreadyExists } = await import("../../hindsight/mental-models");
 		try {
 			const config = loadHindsightConfig(this.ctx.settings);
 			const seeds = resolveSeedsForScope(
@@ -1470,6 +1466,7 @@ export class CommandController {
 	}
 
 	async #mmReload(state: HindsightSessionState): Promise<void> {
+		const { reloadMentalModelsForSession } = await import("../../hindsight/backend");
 		const ok = await reloadMentalModelsForSession(state.session);
 		if (ok) {
 			this.ctx.showStatus("Mental-model cache reloaded.");
@@ -1479,6 +1476,7 @@ export class CommandController {
 	}
 
 	async #mmDelete(state: HindsightSessionState, id: string): Promise<void> {
+		const { reloadMentalModelsForSession } = await import("../../hindsight/backend");
 		try {
 			const removed = await state.client.deleteMentalModel(state.bankId, id);
 			if (!removed) {

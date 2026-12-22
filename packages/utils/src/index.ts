@@ -109,3 +109,5 @@ function cloneJsonNode(value: unknown): unknown {
 	}
 	return out;
 }
+
+export { denyEvaluationIngress } from "./evaluation-policy";

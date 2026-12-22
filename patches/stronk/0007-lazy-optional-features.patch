@@ -1,0 +1,1936 @@
+diff --git a/packages/ai/src/providers/anthropic-headers.ts b/packages/ai/src/providers/anthropic-headers.ts
+index d3e45558a7f55b4b85faebe8c43b06c95f2d56c9..22889ab48d9e18898651afc0c0950e87cdca9391 100644
+--- a/packages/ai/src/providers/anthropic-headers.ts
++++ b/packages/ai/src/providers/anthropic-headers.ts
+@@ -1,3 +1,4 @@
++import { mergeHeaders } from "./anthropic-policy";
+ import { isOfficialAnthropicApiUrl, resolveAnthropicApiVersion } from "@oh-my-pi/pi-catalog/compat/anthropic";
+ import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
+ import { $env, logger } from "@oh-my-pi/pi-utils";
+@@ -423,21 +424,7 @@ export function resolveAnthropicCustomHeadersForBaseUrl(
+  * Undefined sources are ignored. Differently cased duplicates are removed so the
+  * Headers constructor cannot join competing values comma-separated on the wire.
+  */
+-export function mergeHeaders(...headerSources: (Record<string, string> | undefined)[]): Record<string, string> {
+-	const merged: Record<string, string> = {};
+-	const keyByLower = new Map<string, string>();
+-	for (const headers of headerSources) {
+-		if (!headers) continue;
+-		for (const [key, value] of Object.entries(headers)) {
+-			const lower = key.toLowerCase();
+-			const existing = keyByLower.get(lower);
+-			if (existing !== undefined && existing !== key) delete merged[existing];
+-			keyByLower.set(lower, key);
+-			merged[key] = value;
+-		}
+-	}
+-	return merged;
+-}
++export { mergeHeaders } from "./anthropic-policy";
+ 
+ export function normalizeExtraBetas(betas?: string[] | string): string[] {
+ 	if (!betas) return [];
+diff --git a/packages/ai/src/providers/anthropic-policy.ts b/packages/ai/src/providers/anthropic-policy.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..145e7d8f50defac585aef68308a50a82a3ad262e
+--- /dev/null
++++ b/packages/ai/src/providers/anthropic-policy.ts
+@@ -0,0 +1,80 @@
++import { modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
++import { $env } from "@oh-my-pi/pi-utils";
++import type { Message, Model } from "../types";
++import { getHeaderCaseInsensitive } from "../utils";
++
++export function mergeHeaders(...headerSources: (Record<string, string> | undefined)[]): Record<string, string> {
++	const merged: Record<string, string> = {};
++	const keyByLower = new Map<string, string>();
++	for (const headers of headerSources) {
++		if (!headers) continue;
++		for (const [key, value] of Object.entries(headers)) {
++			const lower = key.toLowerCase();
++			const existing = keyByLower.get(lower);
++			if (existing !== undefined && existing !== key) delete merged[existing];
++			keyByLower.set(lower, key);
++			merged[key] = value;
++		}
++	}
++	return merged;
++}
++
++const UMANS_WEBSEARCH_PROVIDER_HEADER = "X-Umans-Websearch-Provider";
++const UMANS_WEBSEARCH_TOOL_NAME = "web_search";
++
++export function getUmansWebSearchHeader(
++	model: Model<"anthropic-messages">,
++	headers: Record<string, string> | undefined,
++): Record<string, string> | undefined {
++	if (!modelMatchesHost(model, "umans")) return undefined;
++	const explicit = getHeaderCaseInsensitive(headers, UMANS_WEBSEARCH_PROVIDER_HEADER);
++	const provider = (explicit !== undefined ? explicit : $env.UMANS_WEBSEARCH_PROVIDER)?.trim().toLowerCase();
++	return provider === "native" || provider === "exa" ? { [UMANS_WEBSEARCH_PROVIDER_HEADER]: provider } : undefined;
++}
++
++/**
++ * Whether a request to `model` sends the tool `name` for the host to run itself, never dispatching the call to the
++ * client: the same decision `encodeAnthropicToolName` makes on the wire.
++ */
++export function anthropicHostRunsTool(
++	model: Model<"anthropic-messages">,
++	name: string,
++	headers?: Record<string, string>,
++): boolean {
++	const gatewayWebSearch = getUmansWebSearchHeader(model, mergeHeaders(model.headers, headers)) !== undefined;
++	return shouldUseUmansGatewayWebSearch(name, gatewayWebSearch);
++}
++
++export function shouldUseUmansGatewayWebSearch(name: string, enabled: boolean): boolean {
++	return enabled && name.toLowerCase() === UMANS_WEBSEARCH_TOOL_NAME;
++}
++
++/** Whether a turn opens with reasoning (`fallback` is transparent); `undefined` for no or malformed lead. */
++function isThinkingLed(content: readonly unknown[]): boolean | undefined {
++	for (const block of content) {
++		if (block == null || typeof block !== "object") return undefined;
++		const type = (block as { type?: unknown }).type;
++		if (type !== "fallback") return type === "thinking" || type === "redactedThinking";
++	}
++	return undefined;
++}
++
++/**
++ * Whether the conversation has stopped being thinking-led (Factory Droid's rule
++ * for `compat.stripThinkingHistory`): no assistant turn opens with reasoning, or
++ * the turn after the last user message does not.
++ */
++export function shouldStripThinkingHistory(messages: readonly Message[]): boolean {
++	let hasAssistant = false;
++	let anyThinkingLed = false;
++	for (const message of messages) {
++		if (message.role !== "assistant" || !Array.isArray(message.content) || message.content.length === 0) continue;
++		hasAssistant = true;
++		if (isThinkingLed(message.content)) anyThinkingLed = true;
++	}
++	if (hasAssistant && !anyThinkingLed) return true;
++	const lastUser = messages.findLastIndex(message => message.role === "user");
++	const next = lastUser === -1 ? undefined : messages[lastUser + 1];
++	if (next?.role !== "assistant" || !Array.isArray(next.content) || next.content.length === 0) return false;
++	return isThinkingLed(next.content) === false;
++}
+diff --git a/packages/ai/src/providers/anthropic.ts b/packages/ai/src/providers/anthropic.ts
+index e3af18a8669effdfa840a60fc90fb97c5dd8e0bf..bf91e58adaa8998c65fceae38debd80041ce7449 100644
+--- a/packages/ai/src/providers/anthropic.ts
++++ b/packages/ai/src/providers/anthropic.ts
+@@ -5,7 +5,7 @@ import {
+ 	resolveAnthropicApiVersion,
+ } from "@oh-my-pi/pi-catalog/compat/anthropic";
+ import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
+-import { hostMatchesUrl, isVertexRawPredictUrl, modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
++import { hostMatchesUrl, isVertexRawPredictUrl } from "@oh-my-pi/pi-catalog/hosts";
+ import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+ import {
+ 	getSupportedStandardEfforts,
+@@ -174,6 +174,8 @@ import {
+ 	wrapFetchForCopilotFallback,
+ } from "./github-copilot-headers";
+ import { prepareAnthropicImageContext } from "./anthropic-images";
++export { anthropicHostRunsTool, shouldStripThinkingHistory } from "./anthropic-policy";
++import { getUmansWebSearchHeader, shouldStripThinkingHistory, shouldUseUmansGatewayWebSearch } from "./anthropic-policy";
+ import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
+ import { getOpenAIPromptCacheKey } from "./openai-shared";
+ import { applyInferenceHeaders } from "./inference-headers";
+@@ -537,35 +539,6 @@ export function wrapFetchForCch(base: FetchImpl): FetchImpl {
+ 	};
+ }
+ 
+-const UMANS_WEBSEARCH_PROVIDER_HEADER = "X-Umans-Websearch-Provider";
+-const UMANS_WEBSEARCH_TOOL_NAME = "web_search";
+-
+-function getUmansWebSearchHeader(
+-	model: Model<"anthropic-messages">,
+-	headers: Record<string, string> | undefined,
+-): Record<string, string> | undefined {
+-	if (!modelMatchesHost(model, "umans")) return undefined;
+-	const explicit = getHeaderCaseInsensitive(headers, UMANS_WEBSEARCH_PROVIDER_HEADER);
+-	const provider = (explicit !== undefined ? explicit : $env.UMANS_WEBSEARCH_PROVIDER)?.trim().toLowerCase();
+-	return provider === "native" || provider === "exa" ? { [UMANS_WEBSEARCH_PROVIDER_HEADER]: provider } : undefined;
+-}
+-
+-/**
+- * Whether a request to `model` sends the tool `name` for the host to run itself, never dispatching the call to the
+- * client: the same decision `encodeAnthropicToolName` makes on the wire.
+- */
+-export function anthropicHostRunsTool(
+-	model: Model<"anthropic-messages">,
+-	name: string,
+-	headers?: Record<string, string>,
+-): boolean {
+-	const gatewayWebSearch = getUmansWebSearchHeader(model, mergeHeaders(model.headers, headers)) !== undefined;
+-	return shouldUseUmansGatewayWebSearch(name, gatewayWebSearch);
+-}
+-
+-function shouldUseUmansGatewayWebSearch(name: string, enabled: boolean): boolean {
+-	return enabled && name.toLowerCase() === UMANS_WEBSEARCH_TOOL_NAME;
+-}
+ 
+ function encodeAnthropicToolName(
+ 	name: string,
+@@ -4067,36 +4040,6 @@ type AnthropicParamBuildOptions = {
+ 	claudeCodeTurn?: ClaudeCodeTurn;
+ };
+ 
+-/** Whether a turn opens with reasoning (`fallback` is transparent); `undefined` for no or malformed lead. */
+-function isThinkingLed(content: readonly unknown[]): boolean | undefined {
+-	for (const block of content) {
+-		if (block == null || typeof block !== "object") return undefined;
+-		const type = (block as { type?: unknown }).type;
+-		if (type !== "fallback") return type === "thinking" || type === "redactedThinking";
+-	}
+-	return undefined;
+-}
+-
+-/**
+- * Whether the conversation has stopped being thinking-led (the rule
+- * for `compat.stripThinkingHistory`): no assistant turn opens with reasoning, or
+- * the turn after the last user message does not.
+- */
+-function shouldStripThinkingHistory(messages: readonly Message[]): boolean {
+-	let hasAssistant = false;
+-	let anyThinkingLed = false;
+-	for (const message of messages) {
+-		if (message.role !== "assistant" || !Array.isArray(message.content) || message.content.length === 0) continue;
+-		hasAssistant = true;
+-		if (isThinkingLed(message.content)) anyThinkingLed = true;
+-	}
+-	if (hasAssistant && !anyThinkingLed) return true;
+-	const lastUser = messages.findLastIndex(message => message.role === "user");
+-	const next = lastUser === -1 ? undefined : messages[lastUser + 1];
+-	if (next?.role !== "assistant" || !Array.isArray(next.content) || next.content.length === 0) return false;
+-	return isThinkingLed(next.content) === false;
+-}
+-
+ /** Whether earlier effort controls (any control, or above `high`) rule out `thinking: disabled`. */
+ function effortControlsBlockDisabledThinking(
+ 	model: Model<"anthropic-messages">,
+diff --git a/packages/ai/src/speech/index.ts b/packages/ai/src/speech/index.ts
+index 1d3260f4950a74e549b9c9e7813a28fb88f90ecd..1ebdbe25112b1fbb86d9b60d1ba657e1259b82c2 100644
+--- a/packages/ai/src/speech/index.ts
++++ b/packages/ai/src/speech/index.ts
+@@ -1,7 +1,7 @@
+ import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
+ import * as AIError from "../error";
+ import { synthesizeOpenAiSpeech } from "./openai-speech";
+-import type { SpeechFormat, SpeechOptions, SpeechRequest, SpeechResult } from "./types";
++import type { SpeechOptions, SpeechRequest, SpeechResult } from "./types";
+ import { synthesizeXaiSpeech } from "./xai-tts";
+ import { synthesizeXiaomiSpeech } from "./xiaomi-tts";
+ 
+@@ -11,19 +11,7 @@ export * from "./types";
+ export * from "./xai-tts";
+ export * from "./xiaomi-tts";
+ 
+-/** Catalog APIs {@link synthesizeSpeech} serves; the `tts` tool and the gateway gate on these. */
+-export const SPEECH_APIS = ["xai-tts", "openai-speech", "xiaomi-tts"] as const;
+-export type SpeechApi = (typeof SPEECH_APIS)[number];
+-
+-/** Whether a catalog API synthesizes speech through a cloud transport (local inference is tool-only). */
+-export function isSpeechApi(api: Api): api is SpeechApi {
+-	return api === "xai-tts" || api === "openai-speech" || api === "xiaomi-tts";
+-}
+-
+-/** Whether a speech model returns `format`; a model without `speechFormats` accepts every format. */
+-export function speechModelSupportsFormat(model: Model<Api>, format: SpeechFormat): boolean {
+-	return model.speechFormats?.includes(format) ?? true;
+-}
++export * from "./policy";
+ 
+ /**
+  * Synthesize speech through the transport selected by the catalog model's `api`.
+diff --git a/packages/ai/src/speech/policy.ts b/packages/ai/src/speech/policy.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..490e47ddc2a18d38662ff746e46d7b6282c5d887
+--- /dev/null
++++ b/packages/ai/src/speech/policy.ts
+@@ -0,0 +1,16 @@
++import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
++import type { SpeechFormat } from "./types";
++
++/** Catalog APIs {@link synthesizeSpeech} serves; the `tts` tool and the gateway gate on these. */
++export const SPEECH_APIS = ["xai-tts", "openai-speech", "xiaomi-tts"] as const;
++export type SpeechApi = (typeof SPEECH_APIS)[number];
++
++/** Whether a catalog API synthesizes speech through a cloud transport (local inference is tool-only). */
++export function isSpeechApi(api: Api): api is SpeechApi {
++	return api === "xai-tts" || api === "openai-speech" || api === "xiaomi-tts";
++}
++
++/** Whether a speech model returns `format`; a model without `speechFormats` accepts every format. */
++export function speechModelSupportsFormat(model: Model<Api>, format: SpeechFormat): boolean {
++	return model.speechFormats?.includes(format) ?? true;
++}
+diff --git a/packages/coding-agent/src/binja/worker-source.ts b/packages/coding-agent/src/binja/worker-source.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd1b635efbf3441ebec6fb596adc2f3d8e1df303
+--- /dev/null
++++ b/packages/coding-agent/src/binja/worker-source.ts
+@@ -0,0 +1,3 @@
++import source from "./worker.py" with { type: "text" };
++
++export default source;
+diff --git a/packages/coding-agent/src/disasm/backend.ts b/packages/coding-agent/src/disasm/backend.ts
+index 046c13fdb2fcdd32a3388fe28fb6a671f7c401ab..c9e1b748af84e67e5109715a45ca5a2c25756a7e 100644
+--- a/packages/coding-agent/src/disasm/backend.ts
++++ b/packages/coding-agent/src/disasm/backend.ts
+@@ -1,8 +1,5 @@
+ import * as path from "node:path";
+ import { ToolError } from "../tools/tool-errors";
+-import binjaWorker from "../binja/worker.py" with { type: "text" };
+-import ghidraWorker from "../ghidra/worker.py" with { type: "text" };
+-import idaWorker from "../ida/worker.py" with { type: "text" };
+ 
+ /** Every backend id; handle hosts, unit params and eval arguments validate against this list. */
+ export const DISASM_BACKEND_IDS = ["ida", "ghidra", "binja"] as const;
+@@ -53,7 +50,9 @@ export const DISASM_BACKENDS: Record<DisasmBackendId, DisasmBackend> = {
+ 			const ext = path.extname(p).toLowerCase();
+ 			return ext === ".i64" || ext === ".idb";
+ 		},
+-		workerScript: idaWorker,
++		get workerScript() {
++			return (require("../ida/worker-source") as typeof import("../ida/worker-source")).default;
++		},
+ 		workerStageDir: "omp-ida-worker",
+ 		interrupt: "signal",
+ 		projectAlias: false,
+@@ -66,7 +65,9 @@ export const DISASM_BACKENDS: Record<DisasmBackendId, DisasmBackend> = {
+ 		databaseExt: ".gpr",
+ 		databaseName: () => "omp.gpr",
+ 		isDatabasePath: () => false,
+-		workerScript: ghidraWorker,
++		get workerScript() {
++			return (require("../ghidra/worker-source") as typeof import("../ghidra/worker-source")).default;
++		},
+ 		workerStageDir: "omp-ghidra-worker",
+ 		interrupt: "frame",
+ 		projectAlias: true,
+@@ -78,7 +79,9 @@ export const DISASM_BACKENDS: Record<DisasmBackendId, DisasmBackend> = {
+ 		databaseExt: ".bndb",
+ 		databaseName: name => `${name}.bndb`,
+ 		isDatabasePath: p => path.extname(p).toLowerCase() === ".bndb",
+-		workerScript: binjaWorker,
++		get workerScript() {
++			return (require("../binja/worker-source") as typeof import("../binja/worker-source")).default;
++		},
+ 		workerStageDir: "omp-binja-worker",
+ 		interrupt: "signal",
+ 		projectAlias: false,
+diff --git a/packages/coding-agent/src/disasm/prelude-definition.ts b/packages/coding-agent/src/disasm/prelude-definition.ts
+index 0360584d362a4ce75102ffee6054c830de8b4a4c..f79c5a21dc6c1897d515c13c908951e5038f28bf 100644
+--- a/packages/coding-agent/src/disasm/prelude-definition.ts
++++ b/packages/coding-agent/src/disasm/prelude-definition.ts
+@@ -7,12 +7,11 @@ import dsmDocumentation from "../prompts/tools/dsm.md" with { type: "text" };
+ import dsmGuidance from "../prompts/tools/dsm-guidance.md" with { type: "text" };
+ import type { ToolSession } from "../tools";
+ import { resolveToCwd } from "../tools/path-utils";
+-import { parseBinaryView } from "../tools/read-binary";
+ import { cfgToolsMaxTimeout } from "../tools/settings";
+ import { clampTimeout } from "../tools/tool-timeouts";
+ import { cfgDisasmBackend } from "./active";
+ import { DISASM_BACKEND_IDS, DISASM_BACKENDS, type DisasmBackendId, databaseOwner } from "./backend";
+-import { acquireDatabase, type DisasmDatabase, findDatabaseHandle, findOpenDatabase, listDatabases } from "./client";
++import type { DisasmDatabase } from "./client";
+ import dsmJavascript from "./prelude.js" with { type: "text" };
+ import dsmPython from "./prelude.py" with { type: "text" };
+ import { parseDatabaseHandle } from "./protocol";
+@@ -155,6 +154,7 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
+ 			return backend;
+ 		};
+ 		const backend = active();
++		const { acquireDatabase, findDatabaseHandle, findOpenDatabase, listDatabases } = require("./client") as typeof import("./client");
+ 		const remember = async (db: DisasmDatabase, expected = db.handle) => {
+ 			active(backend);
+ 			const reference = await db.retain(expected);
+@@ -250,7 +250,7 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
+ 		const options = { signal, timeoutMs: REQUEST_TIMEOUT_MS };
+ 		switch (params.action) {
+ 			case "view":
+-				return (await db.request<{ text: string }>("view", parseBinaryView(params.view ?? "overview"), options))
++				return (await db.request<{ text: string }>("view", (require("../tools/read-binary") as typeof import("../tools/read-binary")).parseBinaryView(params.view ?? "overview"), options))
+ 					.text;
+ 			case "exec": {
+ 				const seconds = clampTimeout("dsm", params.timeout, cfgToolsMaxTimeout.get(session.settings));
+diff --git a/packages/coding-agent/src/disasm/runtime.ts b/packages/coding-agent/src/disasm/runtime.ts
+index 26257fa97c6a4885940d5ecc7173ea54740df8ad..cb15a5e837adb32f72af39756ed34911c16b8caa 100644
+--- a/packages/coding-agent/src/disasm/runtime.ts
++++ b/packages/coding-agent/src/disasm/runtime.ts
+@@ -1,19 +1,16 @@
+-import { resolveBinjaRuntime } from "../binja/runtime";
+-import { ghidraInstallStatus } from "../ghidra/install";
+-import { resolveGhidraRuntime } from "../ghidra/runtime";
+-import { resolveIdaRuntime } from "../ida/runtime";
++import { ghidraInstallStatus } from "../ghidra/install-status";
+ import type { ToolSession } from "../tools";
+ import type { DisasmBackendId, WorkerRuntime } from "./backend";
+ 
+ /** Resolve a backend's worker interpreter and environment, provisioning Ghidra on first use. */
+-export function resolveWorkerRuntime(session: ToolSession, backend: DisasmBackendId): Promise<WorkerRuntime> {
++export async function resolveWorkerRuntime(session: ToolSession, backend: DisasmBackendId): Promise<WorkerRuntime> {
+ 	switch (backend) {
+ 		case "ida":
+-			return resolveIdaRuntime(session);
++			return (await import("../ida/runtime")).resolveIdaRuntime(session);
+ 		case "ghidra":
+-			return resolveGhidraRuntime(session);
++			return (await import("../ghidra/runtime")).resolveGhidraRuntime(session);
+ 		case "binja":
+-			return resolveBinjaRuntime(session);
++			return (await import("../binja/runtime")).resolveBinjaRuntime(session);
+ 	}
+ }
+ 
+diff --git a/packages/coding-agent/src/eval/shell-bridge.ts b/packages/coding-agent/src/eval/shell-bridge.ts
+index 7f68b330b403de0efe0b82b9b58f3a3b48a2277e..be9e1ccdaa39a8bacff128b41c3252a4a5d3046e 100644
+--- a/packages/coding-agent/src/eval/shell-bridge.ts
++++ b/packages/coding-agent/src/eval/shell-bridge.ts
+@@ -28,7 +28,7 @@ import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
+ import { ovnfsCommand } from "../task/settings";
+ import type { ToolSession } from "../tools";
+ import { owningSessionId } from "../tools/session-id";
+-import { sessionShellSpeech } from "../tts/shell-speech";
++import { sessionShellSpeech } from "../tts/shell-binding";
+ import type { JsStatusEvent } from "./js/shared/types";
+ import type { FileChange } from "../tools/file-changes";
+ 
+diff --git a/packages/coding-agent/src/ghidra/install-status.ts b/packages/coding-agent/src/ghidra/install-status.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..716985b963295bfeb44a5e01ba75c2c73fedbae9
+--- /dev/null
++++ b/packages/coding-agent/src/ghidra/install-status.ts
+@@ -0,0 +1,6 @@
++/** Install progress is observable without loading the provisioner. */
++export const installProgress: { status?: string } = {};
++
++export function ghidraInstallStatus(): string | undefined {
++	return installProgress.status;
++}
+diff --git a/packages/coding-agent/src/ghidra/install.ts b/packages/coding-agent/src/ghidra/install.ts
+index deb38047217b4337a556bab81e1feabce842b65e..b80d4c1ee7b9acc258c616fbbf5428eab5a88769 100644
+--- a/packages/coding-agent/src/ghidra/install.ts
++++ b/packages/coding-agent/src/ghidra/install.ts
+@@ -17,6 +17,8 @@ import { type DownloadTracker, trackDownload, withDownload } from "../downloads/
+ import { ensureManagedVenv } from "../eval/py/venv";
+ import { workerEnvFromParent } from "../subprocess/worker-client";
+ import { downloadFile } from "../downloads/file";
++import { installProgress } from "./install-status";
++export { ghidraInstallStatus } from "./install-status";
+ import { ghidraHostSupported, ghidraNativesPlatform } from "./platform";
+ 
+ /** Pinned release whose PyGhidra and Java APIs are supported by the worker. */
+@@ -31,13 +33,8 @@ export const GHIDRA_RELEASE = {
+ const READY_MARKER = ".omp-ready";
+ const INSTALL_LOCK_OPTIONS = { retries: 3600, retryDelayMs: 1000 };
+ const ARCHIVE_OPTIONS = { limits: { maxMemberSize: 512 * 1024 * 1024 } };
+-let status: string | undefined;
+ let nativesAttempted = false;
+ 
+-/** Current first-use provisioning phase, including waits for another process's install lock. */
+-export function ghidraInstallStatus(): string | undefined {
+-	return status;
+-}
+ 
+ function unavailable(label: string, error: unknown): DisasmUnavailableError {
+ 	if (error instanceof DisasmUnavailableError) return error;
+@@ -78,7 +75,7 @@ export async function hasDecompilerNatives(installDir: string): Promise<boolean>
+ }
+ 
+ async function verifyChecksum(file: string, expected: string, label: string): Promise<void> {
+-	status = `verifying ${label} download`;
++	installProgress.status = `verifying ${label} download`;
+ 	const hasher = new Bun.CryptoHasher("sha256");
+ 	for await (const chunk of Bun.file(file).stream()) hasher.update(chunk);
+ 	if (hasher.digest("hex") !== expected.toLowerCase()) {
+@@ -94,7 +91,7 @@ function downloadProgress(
+ 	return (loaded, total) => {
+ 		tracker.update({ loaded, total });
+ 		const received = (loaded / 1_000_000).toFixed(0);
+-		status =
++		installProgress.status =
+ 			total === undefined
+ 				? `downloading ${label}: ${received} MB`
+ 				: `downloading ${label}: ${received}/${(total / 1_000_000).toFixed(0)} MB`;
+@@ -106,7 +103,7 @@ async function installManagedGhidra(root: string, installDir: string): Promise<v
+ 	let temporary: string | undefined;
+ 	try {
+ 		await withDownload(`Ghidra ${GHIDRA_RELEASE.version}`, async tracker => {
+-			status = `downloading Ghidra ${GHIDRA_RELEASE.version}`;
++			installProgress.status = `downloading Ghidra ${GHIDRA_RELEASE.version}`;
+ 			await downloadFile(
+ 				`https://github.com/NationalSecurityAgency/ghidra/releases/download/${GHIDRA_RELEASE.tag}/${GHIDRA_RELEASE.asset}`,
+ 				archive,
+@@ -114,7 +111,7 @@ async function installManagedGhidra(root: string, installDir: string): Promise<v
+ 			);
+ 			tracker.update({ detail: "verifying checksum" });
+ 			await verifyChecksum(archive, GHIDRA_RELEASE.sha256, "Ghidra");
+-			status = "extracting Ghidra";
++			installProgress.status = "extracting Ghidra";
+ 			tracker.update({ detail: "extracting" });
+ 			temporary = await fs.mkdtemp(path.join(root, ".extract-"));
+ 			await extractArchive({ path: archive, format: "zip" }, temporary, ARCHIVE_OPTIONS);
+@@ -135,7 +132,7 @@ async function installManagedGhidra(root: string, installDir: string): Promise<v
+ async function ensureManagedNatives(installDir: string, javaHome: string, root: string): Promise<void> {
+ 	if (nativesAttempted || (await hasDecompilerNatives(installDir))) return;
+ 	nativesAttempted = true;
+-	status = "building Ghidra natives";
++	installProgress.status = "building Ghidra natives";
+ 	const tracker = trackDownload("Ghidra natives", { detail: "building" });
+ 	let exitCode: number | undefined;
+ 	let stderr = "";
+@@ -166,7 +163,7 @@ async function ensureManagedNatives(installDir: string, javaHome: string, root:
+  * Only managed installs are modified or have their missing native decompiler built.
+  */
+ export async function ensureGhidraInstall(configured: string | undefined, javaHome: string): Promise<string> {
+-	status = "locating Ghidra";
++	installProgress.status = "locating Ghidra";
+ 	try {
+ 		const explicit = configured?.trim();
+ 		if (explicit) {
+@@ -185,7 +182,7 @@ export async function ensureGhidraInstall(configured: string | undefined, javaHo
+ 		const root = getGhidraDir();
+ 		const installDir = path.join(root, GHIDRA_RELEASE.dirName);
+ 		await fs.mkdir(root, { recursive: true });
+-		status = "waiting for Ghidra installation lock";
++		installProgress.status = "waiting for Ghidra installation lock";
+ 		return await withFileLock(
+ 			path.join(root, "install"),
+ 			async () => {
+@@ -203,7 +200,7 @@ export async function ensureGhidraInstall(configured: string | undefined, javaHo
+ 	} catch (error) {
+ 		throw unavailable("Ghidra", error);
+ 	} finally {
+-		status = undefined;
++		installProgress.status = undefined;
+ 	}
+ }
+ 
+@@ -243,7 +240,7 @@ interface JdkRelease {
+ async function latestJdkRelease(): Promise<JdkRelease> {
+ 	const os = process.platform === "darwin" ? "mac" : process.platform === "win32" ? "windows" : "linux";
+ 	const arch = process.arch === "arm64" ? "aarch64" : "x64";
+-	status = "locating JDK 25 download";
++	installProgress.status = "locating JDK 25 download";
+ 	const response = await fetch(
+ 		`https://api.adoptium.net/v3/assets/latest/25/hotspot?architecture=${arch}&image_type=jdk&os=${os}&vendor=eclipse`,
+ 		{ headers: { "User-Agent": USER_AGENT }, signal: AbortSignal.timeout(30_000) },
+@@ -272,7 +269,7 @@ async function latestJdkRelease(): Promise<JdkRelease> {
+ 
+ /** Use JAVA_HOME when it is JDK 25+, otherwise provision and reuse a managed Temurin JDK 25. */
+ export async function ensureJdk(): Promise<string> {
+-	status = "locating JDK 25";
++	installProgress.status = "locating JDK 25";
+ 	try {
+ 		const environment = $env.JAVA_HOME?.trim();
+ 		if (environment && (await isSuitableJdk(environment))) return path.resolve(environment);
+@@ -281,7 +278,7 @@ export async function ensureJdk(): Promise<string> {
+ 		const root = getGhidraDir();
+ 		const jdkRoot = path.join(root, "jdk");
+ 		await fs.mkdir(jdkRoot, { recursive: true });
+-		status = "waiting for JDK installation lock";
++		installProgress.status = "waiting for JDK installation lock";
+ 		return await withFileLock(
+ 			path.join(root, "install"),
+ 			async () => {
+@@ -293,14 +290,14 @@ export async function ensureJdk(): Promise<string> {
+ 				let temporary: string | undefined;
+ 				try {
+ 					return await withDownload("Temurin JDK 25", async tracker => {
+-						status = "downloading JDK 25";
++						installProgress.status = "downloading JDK 25";
+ 						await downloadFile(release.url, archive, {
+ 							timeoutMs: 15 * 60_000,
+ 							onProgress: downloadProgress("JDK 25", tracker),
+ 						});
+ 						tracker.update({ detail: "verifying checksum" });
+ 						await verifyChecksum(archive, release.sha256, "JDK");
+-						status = "extracting JDK 25";
++						installProgress.status = "extracting JDK 25";
+ 						tracker.update({ detail: "extracting" });
+ 						temporary = await fs.mkdtemp(path.join(root, ".jdk-extract-"));
+ 						await extractArchive(
+@@ -330,13 +327,13 @@ export async function ensureJdk(): Promise<string> {
+ 	} catch (error) {
+ 		throw unavailable("JDK", error);
+ 	} finally {
+-		status = undefined;
++		installProgress.status = undefined;
+ 	}
+ }
+ 
+ /** Provision a Python 3.10–3.13 venv using only an installation's bundled PyGhidra wheels. */
+ export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
+-	status = "locating PyGhidra wheels";
++	installProgress.status = "locating PyGhidra wheels";
+ 	try {
+ 		const dist = path.join(installDir, "Ghidra", "Features", "PyGhidra", "pypkg", "dist");
+ 		let wheels: string[];
+@@ -349,7 +346,7 @@ export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
+ 		const wheel = wheels.find(name => /^pyghidra-(.+)-py3-none-any\.whl$/.test(name));
+ 		const version = wheel?.match(/^pyghidra-(.+)-py3-none-any\.whl$/)?.[1];
+ 		if (!version) throw new DisasmUnavailableError(`PyGhidra bundled wheel is missing: ${dist}`);
+-		status = "installing PyGhidra (waiting for installation lock)";
++		installProgress.status = "installing PyGhidra (waiting for installation lock)";
+ 		const python = await withDownload(
+ 			"PyGhidra",
+ 			async tracker =>
+@@ -364,7 +361,7 @@ export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
+ 					},
+ 					phase => {
+ 						if (phase === "download") {
+-							status = "installing PyGhidra";
++							installProgress.status = "installing PyGhidra";
+ 							tracker.update({ detail: "installing bundled wheels" });
+ 						}
+ 					},
+@@ -379,6 +376,6 @@ export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
+ 	} catch (error) {
+ 		throw unavailable("PyGhidra", error);
+ 	} finally {
+-		status = undefined;
++		installProgress.status = undefined;
+ 	}
+ }
+diff --git a/packages/coding-agent/src/ghidra/worker-source.ts b/packages/coding-agent/src/ghidra/worker-source.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd1b635efbf3441ebec6fb596adc2f3d8e1df303
+--- /dev/null
++++ b/packages/coding-agent/src/ghidra/worker-source.ts
+@@ -0,0 +1,3 @@
++import source from "./worker.py" with { type: "text" };
++
++export default source;
+diff --git a/packages/coding-agent/src/ida/worker-source.ts b/packages/coding-agent/src/ida/worker-source.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd1b635efbf3441ebec6fb596adc2f3d8e1df303
+--- /dev/null
++++ b/packages/coding-agent/src/ida/worker-source.ts
+@@ -0,0 +1,3 @@
++import source from "./worker.py" with { type: "text" };
++
++export default source;
+diff --git a/packages/coding-agent/src/modes/controllers/command-controller.ts b/packages/coding-agent/src/modes/controllers/command-controller.ts
+index 01e11171e459dd6fbdf888dca652f9ed87374939..5d4f0c48bde0a37cc22d0020eeea6ab700105181 100644
+--- a/packages/coding-agent/src/modes/controllers/command-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/command-controller.ts
+@@ -28,18 +28,8 @@ import { unsavedModelPresetWarning } from "../../config/model-presets";
+ import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
+ import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
+ import { parseExportArgs } from "../../export/html/args";
+-import { shareSession } from "../../export/share";
++import type { HindsightClientApi, HindsightSessionState } from "../../hindsight";
+ import type { CompactOptions } from "../../extensibility/extensions/types";
+-import {
+-	diffMentalModelContent,
+-	type HindsightClientApi,
+-	type HindsightSessionState,
+-	loadHindsightConfig,
+-	reloadMentalModelsForSession,
+-	resolveSeedsForScope,
+-	seedAlreadyExists,
+-	summarizeMentalModel,
+-} from "../../hindsight";
+ import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../../memory-backend";
+ import { jobDisplayLabel } from "../../async/job-label";
+ import { promptCacheDetails } from "../view-model/status-line/prompt-cache";
+@@ -630,6 +620,7 @@ export class CommandController {
+ 		// Default: encrypted snapshot to a secret gist (preferred) or the share
+ 		// server; the key rides in the link fragment and never leaves the client.
+ 		try {
++			const { shareSession } = await import("../../export/share");
+ 			const result = await shareSession(session.sessionManager, {
+ 				serverUrl: cfgShareServerUrl.get(session.settings),
+ 				store: cfgShareStore.get(session.settings),
+@@ -1293,6 +1284,7 @@ export class CommandController {
+ 	}
+ 
+ 	async #mmList(state: HindsightSessionState): Promise<void> {
++		const { summarizeMentalModel } = await import("../../hindsight/mental-models");
+ 		const client: HindsightClientApi = state.client;
+ 		try {
+ 			const response = await client.listMentalModels(state.bankId, {
+@@ -1333,6 +1325,7 @@ export class CommandController {
+ 	}
+ 
+ 	async #mmRefresh(state: HindsightSessionState, id: string | undefined): Promise<void> {
++		const { reloadMentalModelsForSession } = await import("../../hindsight/backend");
+ 		try {
+ 			if (id) {
+ 				// Single-model refresh is explicit operator intent: bypass the
+@@ -1389,6 +1382,7 @@ export class CommandController {
+ 	}
+ 
+ 	async #mmHistory(state: HindsightSessionState, id: string): Promise<void> {
++		const { diffMentalModelContent } = await import("../../hindsight/mental-models");
+ 		try {
+ 			const [model, history] = await Promise.all([
+ 				state.client.getMentalModel(state.bankId, id, { detail: "content" }),
+@@ -1422,6 +1416,8 @@ export class CommandController {
+ 	}
+ 
+ 	async #mmSeed(state: HindsightSessionState): Promise<void> {
++		const { loadHindsightConfig } = await import("../../hindsight/config");
++		const { resolveSeedsForScope, seedAlreadyExists } = await import("../../hindsight/mental-models");
+ 		try {
+ 			const config = loadHindsightConfig(this.ctx.settings);
+ 			const seeds = resolveSeedsForScope(
+@@ -1470,6 +1466,7 @@ export class CommandController {
+ 	}
+ 
+ 	async #mmReload(state: HindsightSessionState): Promise<void> {
++		const { reloadMentalModelsForSession } = await import("../../hindsight/backend");
+ 		const ok = await reloadMentalModelsForSession(state.session);
+ 		if (ok) {
+ 			this.ctx.showStatus("Mental-model cache reloaded.");
+@@ -1479,6 +1476,7 @@ export class CommandController {
+ 	}
+ 
+ 	async #mmDelete(state: HindsightSessionState, id: string): Promise<void> {
++		const { reloadMentalModelsForSession } = await import("../../hindsight/backend");
+ 		try {
+ 			const removed = await state.client.deleteMentalModel(state.bankId, id);
+ 			if (!removed) {
+diff --git a/packages/coding-agent/src/modes/controllers/event-controller.ts b/packages/coding-agent/src/modes/controllers/event-controller.ts
+index d8cf5a3e602bb8ffaaeb19370eb2eece244ccc5f..39c59f5f27f690a61640d6b77661a5e3583ca6e4 100644
+--- a/packages/coding-agent/src/modes/controllers/event-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/event-controller.ts
+@@ -66,7 +66,6 @@ import { PROPOSE_COMMAND_NAME } from "../../tools/details/resolve";
+ import type { TodoPhase } from "../../tools/details/todo";
+ import { proposeDispatchDetails } from "../../tools/resolve";
+ import { cfgSpeechEnabled, cfgSpeechMode } from "../../tts/settings";
+-import { SpeechEnhancer } from "../../tts/speech-enhancer";
+ import { vocalizer } from "../../tts/vocalizer";
+ import type { TranscriptBlock } from "../../ui/shell";
+ import { toolEditMode } from "../../ui/tools/edit";
+@@ -585,18 +584,22 @@ export class EventController {
+ 					}
+ 				: null,
+ 		);
+-		vocalizer.setEnhancer(
+-			session?.modelRegistry && session.agent && session.settings
+-				? new SpeechEnhancer({
+-						settings: session.settings,
+-						registry: session.modelRegistry,
+-						sessionId: session.sessionId,
+-						metadataResolver: provider => session.agent.metadataForProvider(provider),
+-						getSessionProvider: () => session.model?.provider,
+-						usageLedger: session.sessionManager,
+-					})
+-				: null,
+-		);
++		if (session?.modelRegistry && session.agent && session.settings) {
++			const deps: import("../../tts/speech-enhancer").SpeechEnhancerDeps = {
++				settings: session.settings,
++				registry: session.modelRegistry,
++				sessionId: session.sessionId,
++				metadataResolver: provider => session.agent.metadataForProvider(provider),
++				getSessionProvider: () => session.model?.provider,
++				usageLedger: session.sessionManager,
++			};
++			vocalizer.setEnhancerFactory(() => {
++				const { SpeechEnhancer } = require("../../tts/speech-enhancer") as typeof import("../../tts/speech-enhancer");
++				return new SpeechEnhancer(deps);
++			});
++		} else {
++			vocalizer.setEnhancerFactory(null);
++		}
+ 		this.#streamingReveal = new StreamingRevealController({
+ 			// Extension text renderers get the full text so far on each drawn update (deltas within one
+ 			// frame are coalesced), never a partly revealed prefix from the typing reveal. A terminal that
+diff --git a/packages/coding-agent/src/modes/controllers/tan-command-controller.ts b/packages/coding-agent/src/modes/controllers/tan-command-controller.ts
+index 64f44c51a22667fd9d04219ca8aca2dae2667d62..578537278d90a02d44c84125d63c8dd9f8a045d5 100644
+--- a/packages/coding-agent/src/modes/controllers/tan-command-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/tan-command-controller.ts
+@@ -26,7 +26,7 @@ import type { AgentDefinition, SubagentRunEnd } from "../../task/types";
+ import { cleanTinyMessage, formatTitleConversationContext, MAX_TINY_MESSAGE_CHARS } from "../../tiny/message-preproc";
+ import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../tools/todo";
+ import type { TodoPhase } from "../../tools/details/todo";
+-import { VIBE_TOOL_NAMES } from "../../tools/vibe";
++import { VIBE_TOOL_NAMES } from "../../vibe/registry-access";
+ import type { InteractiveModeContext } from "../types";
+ import { feedback } from "../view-model/chrome/status-notice";
+ 
+diff --git a/packages/coding-agent/src/modes/interactive-mode.ts b/packages/coding-agent/src/modes/interactive-mode.ts
+index 0fd3bd542ba464a7366e610d3f7c83ac59aca3e3..f2eae4276ebae69846cec9363050f5cb06bd8a2b 100644
+--- a/packages/coding-agent/src/modes/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive-mode.ts
+@@ -157,7 +157,7 @@ import {
+ import type { SessionWorktree } from "../worktree/backend";
+ import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
+ import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
+-import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
++import type { DictationTarget, MicCursor, SttCallbacks, STTController, SttState } from "../stt";
+ import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
+ 
+ import {
+@@ -173,8 +173,7 @@ import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/p
+ import { resolveToCwd } from "../tools/path-utils";
+ import type { StreamFrameSource } from "../stream/paint-encoder";
+ import { StreamPublisher } from "../stream/publisher";
+-import { newRecordingPath, SessionRecorder } from "../stream/recording";
+-import { StreamRedactor } from "../stream/redactor";
++import type { SessionRecorder } from "../stream/recording";
+ import {
+ 	type ConfiguredThinkingLevel,
+ 	shortenEmbeddedPaths,
+@@ -187,7 +186,6 @@ import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../
+ import { createTodoHudStateData, getTodoHudVisibility, TODO_HUD_STATE_CUSTOM_TYPE } from "../tools/todo";
+ import { isClosedTodo, type TodoItem, type TodoPhase } from "../tools/details/todo";
+ import type { SpotlightDetails } from "../tools/details/spotlight";
+-import { readArtifactText } from "../spotlight/sink";
+ import { hasSpotlightOriginal } from "./view-model/overlays/spotlight-sheet";
+ import { vocalizer } from "../tts/vocalizer";
+ 
+@@ -234,13 +232,11 @@ import {
+ 	setTerminalTitleSpinnerStyle,
+ 	setTerminalTitleStateEnabled,
+ } from "../utils/title-generator";
+-import {
+-	aggregateVibeWorkerTokensPerSecond,
+-	type VibeOwnerScope,
+-	type VibeParentSession,
+-	VibeSessionRegistry,
+-} from "../vibe/runtime";
+ 
++import type { VibeOwnerScope, VibeParentSession } from "../vibe/runtime";
++import { vibeRegistry as getVibeRegistry, currentVibeRegistry } from "../vibe/registry-access";
++import { VIBE_LIFECYCLE_CUSTOM_TYPE } from "../vibe/lifecycle";
++import type { LinkReply } from "../ui/overlays/pickers/link-browser";
+ import type { VersionUpdate } from "./view-model/prompt/welcome";
+ import type { HookSelectorSlider } from "./view-model/overlays/hook-selector";
+ import type { RewindOpen } from "./view-model/overlays/rewind-selector";
+@@ -496,18 +492,10 @@ import {
+ 	type WorkingSpec,
+ } from "../ui/dock";
+ import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
+-import { CodexResetFireworks, FIREWORKS_SHEET } from "../ui/overlays/panels/codex-reset-fireworks";
+ import { ErrorBanner, type ErrorBannerAction } from "../ui/overlays/panels/error-banner";
+-import { PlanReview, planReviewSheet } from "../ui/overlays/panels/plan-review";
+ import type { SecretPasteAnswer, SecretPasteQuestion } from "../ui/overlays/panels/secret-paste-prompt";
+-import { SpotlightSheet, spotlightOverlay } from "../ui/overlays/panels/spotlight-sheet";
+ import { renderAssistantText } from "../ui/transcript/messages/assistant-message";
+ import { setActiveTodoDescriptions } from "../ui/tools/todo";
+-import { PlanReviewModel } from "../ui/overlays/panels/plan-review-model";
+-import { PLAN_SAVE_SHEET, PlanSave } from "../ui/overlays/panels/plan-save";
+-import { SESSION_INFO_SHEET, SessionInfo } from "../ui/overlays/panels/session-info";
+-import { JOBS_SHEET, JobsPanel } from "../ui/overlays/pickers/jobs-panel";
+-import { hasExtensionLinks, LinkBrowser, type LinkReply } from "../ui/overlays/pickers/link-browser";
+ import { showSheet } from "../ui/overlays/sheet";
+ import {
+ 	type BlockOptions,
+@@ -1476,7 +1464,7 @@ export class InteractiveMode implements InteractiveModeContext {
+ 	#pendingModelSwitch: { model: Model; thinkingLevel?: ConfiguredThinkingLevel } | undefined;
+ 	#pendingPlanModelSwitch = false;
+ 	#planModeHasEntered = false;
+-	#planReview: PlanReviewModel | undefined;
++	#planReview: import("../ui/overlays/panels/plan-review-model").PlanReviewModel | undefined;
+ 	#planReviewOverlayHandle: OverlayHandle | undefined;
+ 	#sessionInfoOverlayHandle: OverlayHandle | undefined;
+ 	#spotlightSheetHandle: OverlayHandle | undefined;
+@@ -1844,9 +1832,10 @@ export class InteractiveMode implements InteractiveModeContext {
+ 		this.statusLine.onResetExpiryNotice = notice => this.showWarning(notice);
+ 		this.statusLine.setAutoCompactEnabled(session.autoCompactionEnabled);
+ 		this.statusLine.setModes({
+-			vibeWorkerTokenRate: () => aggregateVibeWorkerTokensPerSecond(this.session.getAgentId() ?? MAIN_AGENT_ID),
++			vibeWorkerTokenRate: () => currentVibeRegistry ? (require("../vibe/runtime") as typeof import("../vibe/runtime")).aggregateVibeWorkerTokensPerSecond(this.session.getAgentId() ?? MAIN_AGENT_ID) : null,
+ 		});
+ 		this.statusLine.onCodexResetFireworks = event => {
++			const { CodexResetFireworks, FIREWORKS_SHEET } = (require("../ui/overlays/panels/codex-reset-fireworks") as typeof import("../ui/overlays/panels/codex-reset-fireworks"));
+ 			if (this.#fireworks) return;
+ 			const startedAt = Date.now();
+ 			this.#fireworks = showSheet(
+@@ -2653,7 +2642,7 @@ export class InteractiveMode implements InteractiveModeContext {
+ 				sessionId: this.sessionManager.getSessionId(),
+ 				title: path.basename(streamCwd),
+ 				frames: this.#frameSource(),
+-				loadRedactor: () => StreamRedactor.load(streamCwd, cfgStreamRedactPatterns.get(this.settings)),
++				loadRedactor: async () => (await import("../stream/redactor")).StreamRedactor.load(streamCwd, cfgStreamRedactPatterns.get(this.settings)),
+ 				onStatus: status => this.statusLine.setModes({ stream: status ?? undefined }),
+ 				onChat: message => {
+ 					const chat = truncateToWidth(
+@@ -2669,7 +2658,7 @@ export class InteractiveMode implements InteractiveModeContext {
+ 			this.#eventBusUnsubscribers.push(
+ 				cfgStreamRedactPatterns.listen(this.settings, async patterns => {
+ 					const load = ++redactorLoads;
+-					const redactor = await StreamRedactor.load(streamCwd, patterns);
++					const redactor = await (await import("../stream/redactor")).StreamRedactor.load(streamCwd, patterns);
+ 					if (load === redactorLoads) this.#streamPublisher?.setRedactor(redactor);
+ 				}),
+ 			);
+@@ -4117,6 +4106,7 @@ export class InteractiveMode implements InteractiveModeContext {
+ 		if (this.#linkBrowser || this.#linkSchemes.length === 0) return false;
+ 		const runner = this.viewSession.extensionRunner;
+ 		const replies = signal<readonly LinkReply[]>(this.#linkReplies());
++		const { hasExtensionLinks, LinkBrowser } = (require("../ui/overlays/pickers/link-browser") as typeof import("../ui/overlays/pickers/link-browser"));
+ 		if (!hasExtensionLinks(replies.peek(), this.#linkSchemes)) return false;
+ 		const schemes = this.#linkSchemes;
+ 		const handle = this.shell.overlays.show(
+@@ -4584,7 +4574,7 @@ export class InteractiveMode implements InteractiveModeContext {
+ 	async #quiesceVibeForSessionSwitch(): Promise<void> {
+ 		const ownerScope = this.#vibeModeOwnerScope;
+ 		if (!this.vibeModeEnabled || !ownerScope) return;
+-		await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
++		await getVibeRegistry().suspendScope(ownerScope, this.session.asyncJobManager);
+ 		this.#vibeScopeSuspendedForSwitch = true;
+ 	}
+ 
+@@ -4749,7 +4739,7 @@ export class InteractiveMode implements InteractiveModeContext {
+ 			this.#vibeModePreviousTools = undefined;
+ 			this.#vibeModeOwnerScope = undefined;
+ 			if (ownerScope && !options?.vibeScopeAlreadySuspended) {
+-				await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
++				await getVibeRegistry().suspendScope(ownerScope, this.session.asyncJobManager);
+ 			}
+ 			this.#updateVibeModeStatus();
+ 		}
+@@ -4770,9 +4760,9 @@ export class InteractiveMode implements InteractiveModeContext {
+ 		this.#guidedGoalInterviewActive = false;
+ 		const sessionContext = this.sessionManager.buildSessionContext();
+ 		const vibeSession = this.#vibeParentSession();
+-		const targetVibeScope = VibeSessionRegistry.global().ownerScope(vibeSession);
++		const targetVibeScope = this.vibeModeEnabled ? getVibeRegistry().ownerScope(vibeSession) : undefined;
+ 		const preserveVibe =
+-			this.vibeModeEnabled &&
++			targetVibeScope !== undefined &&
+ 			sessionContext.mode === "vibe" &&
+ 			this.#vibeModeOwnerScope?.ownerId === targetVibeScope.ownerId &&
+ 			this.#vibeModeOwnerScope.parentSessionId === targetVibeScope.parentSessionId &&
+@@ -4785,7 +4775,11 @@ export class InteractiveMode implements InteractiveModeContext {
+ 			vibeScopeAlreadySuspended,
+ 			restorePlanModel: Object.keys(sessionContext.models).length === 0,
+ 		});
+-		await VibeSessionRegistry.global().rehydrate(vibeSession);
++		if (currentVibeRegistry || (vibeSession.getSessionFile() && this.sessionManager.getEntries().some(
++			entry => entry.type === "custom" && entry.customType === VIBE_LIFECYCLE_CUSTOM_TYPE,
++		))) {
++			await getVibeRegistry().rehydrate(vibeSession);
++		}
+ 		if (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused") {
+ 			if (!cfgGoalEnabled.get(this.session.settings)) {
+ 				this.session.goalRuntime.clearAccounting();
+@@ -5176,6 +5170,7 @@ export class InteractiveMode implements InteractiveModeContext {
+ 		const onClose = dialogOptions?.onClose;
+ 		this.#planReviewOnHide = onClose ? () => onClose(picked) : undefined;
+ 		const externalEditorKey = this.keybindings.keysFor("app.editor.external")[0];
++		const { PlanReviewModel } = (require("../ui/overlays/panels/plan-review-model") as typeof import("../ui/overlays/panels/plan-review-model"));
+ 		const model = new PlanReviewModel(
+ 			planContent,
+ 			{
+@@ -5205,6 +5200,7 @@ export class InteractiveMode implements InteractiveModeContext {
+ 			{ theme: currentTheme, size: () => this.shell.size() },
+ 		);
+ 		this.#planReview = model;
++		const { PlanReview, planReviewSheet } = (require("../ui/overlays/panels/plan-review") as typeof import("../ui/overlays/panels/plan-review"));
+ 		this.#planReviewOverlayHandle = showSheet(this.shell, planReviewSheet(model), () => jsx(PlanReview, { model }), {
+ 			mouse: "any",
+ 		});
+@@ -5428,6 +5424,7 @@ export class InteractiveMode implements InteractiveModeContext {
+ 		}
+ 		const { promise, resolve } = Promise.withResolvers<PlanSaveOverlayResult | undefined>();
+ 		let result: PlanSaveOverlayResult | undefined;
++		const { PLAN_SAVE_SHEET, PlanSave } = (require("../ui/overlays/panels/plan-save") as typeof import("../ui/overlays/panels/plan-save"));
+ 		const handle = showSheet(
+ 			this.shell,
+ 			PLAN_SAVE_SHEET,
+@@ -5844,7 +5841,7 @@ export class InteractiveMode implements InteractiveModeContext {
+ 		if (this.preciseModeEnabled) return this.showWarning("Exit precise mode first.");
+ 		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
+ 
+-		const vibeRegistry = VibeSessionRegistry.global();
++		const vibeRegistry = getVibeRegistry();
+ 		const ownerScope = vibeRegistry.ownerScope(this.#vibeParentSession());
+ 		vibeRegistry.activateScope(ownerScope);
+ 		// A vibe -> vibe switch passes the target's recorded pre-vibe toolset (the live one is already reduced).
+@@ -5878,7 +5875,7 @@ export class InteractiveMode implements InteractiveModeContext {
+ 		let killed = 0;
+ 		await this.session.withQueueDrainPaused(async () => {
+ 			if (this.session.isStreaming) await this.session.abort();
+-			killed = await VibeSessionRegistry.global().killAll(this.#vibeParentSession(), this.#vibeModeOwnerScope);
++			killed = await getVibeRegistry().killAll(this.#vibeParentSession(), this.#vibeModeOwnerScope);
+ 			await this.session.deactivateVibeTools(this.#vibeModePreviousTools ?? []);
+ 			this.session.setVibeModeState(undefined);
+ 		});
+@@ -7271,6 +7268,8 @@ export class InteractiveMode implements InteractiveModeContext {
+ 	async #showSpotlightSheet(spotlight: SpotlightDetails, reduced: string): Promise<void> {
+ 		if (this.#spotlightSheetHandle || !hasSpotlightOriginal(spotlight)) return;
+ 		const sessionManager = this.viewSession.sessionManager;
++		const { SpotlightSheet, spotlightOverlay } = await import("../ui/overlays/panels/spotlight-sheet");
++		const { readArtifactText } = await import("../spotlight/sink");
+ 		const original = await readArtifactText(sessionManager, spotlight.original.url);
+ 		if (original === null) {
+ 			this.showWarning(`The original of this result is gone (${spotlight.original.url}).`);
+@@ -7297,6 +7296,7 @@ export class InteractiveMode implements InteractiveModeContext {
+ 
+ 	showSessionInfo(info: string, context?: ContextUsage): void {
+ 		this.#hideSessionInfo();
++		const { SESSION_INFO_SHEET, SessionInfo } = (require("../ui/overlays/panels/session-info") as typeof import("../ui/overlays/panels/session-info"));
+ 		this.#sessionInfoOverlayHandle = showSheet(
+ 			this.shell,
+ 			SESSION_INFO_SHEET,
+@@ -7358,6 +7358,7 @@ export class InteractiveMode implements InteractiveModeContext {
+ 		}
+ 		// Output tails and pids change without events: the sheet reads the session again on this tick.
+ 		const tick = signal(0);
++		const { JOBS_SHEET, JobsPanel } = (require("../ui/overlays/pickers/jobs-panel") as typeof import("../ui/overlays/pickers/jobs-panel"));
+ 		this.#jobsSheetTimer = setInterval(() => tick.set(tick.peek() + 1), JOBS_SHEET_REFRESH_MS);
+ 		this.#jobsSheetHandle = showSheet(
+ 			this.shell,
+@@ -7854,7 +7855,7 @@ export class InteractiveMode implements InteractiveModeContext {
+ 			this.showWarning("Speech-to-text is disabled. Enable it in settings: stt.enabled");
+ 			return undefined;
+ 		}
+-		this.#sttController ??= new STTController({
++		this.#sttController ??= new (require("../stt/stt-controller") as typeof import("../stt/stt-controller")).STTController({
+ 			settings: this.settings,
+ 			registry: this.session.modelRegistry,
+ 			getSessionId: () => this.session.sessionId,
+@@ -7880,7 +7881,7 @@ export class InteractiveMode implements InteractiveModeContext {
+ 				if (this.#frame.dictation.peek() !== undefined) this.#frame.dictation.set(state);
+ 				if (state === "recording") {
+ 					this.#micCursor?.dispose();
+-					this.#micCursor = new MicCursor(target);
++					this.#micCursor = new (require("../stt/push-to-talk") as typeof import("../stt/push-to-talk")).MicCursor(target);
+ 				} else if (state === "transcribing") {
+ 					this.#micCursor?.showTranscribing();
+ 				} else {
+@@ -7908,6 +7909,8 @@ export class InteractiveMode implements InteractiveModeContext {
+ 		this.#recorderStarting = true;
+ 		const cwd = this.sessionManager.getCwd();
+ 		try {
++			const { SessionRecorder, newRecordingPath } = await import("../stream/recording");
++			const { StreamRedactor } = await import("../stream/redactor");
+ 			this.#recorder = await SessionRecorder.start({
+ 				frames: this.#frameSource(),
+ 				redactor: await StreamRedactor.load(cwd, cfgStreamRedactPatterns.get(this.settings)),
+diff --git a/packages/coding-agent/src/modes/print-mode.ts b/packages/coding-agent/src/modes/print-mode.ts
+index 3c9445882435f092c702cd249f0bd5f4d673d319..4843ce97d4045a22e44edaca683d8a2ad61fc3a1 100644
+--- a/packages/coding-agent/src/modes/print-mode.ts
++++ b/packages/coding-agent/src/modes/print-mode.ts
+@@ -23,7 +23,7 @@ import { isSilentAbort, USER_INTERRUPT_LABEL } from "../session/messages";
+ import { flushTelemetryExport } from "../telemetry-export";
+ import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
+ import type { SlashCommandRuntime } from "../slash-commands/types";
+-import { SPOTLIGHT_NOTICE_SOURCE } from "../spotlight/session";
++import { SPOTLIGHT_NOTICE_SOURCE } from "../spotlight/notices";
+ import { finalizeSubprocessOutput } from "../task/executor";
+ import type { StructuredSubagentSchemaMode, YieldItem } from "../task/task-details";
+ import {
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-dictation.ts b/packages/coding-agent/src/modes/rpc/rpc-dictation.ts
+index 071995fd407afde01a526ab78f02d7130560efb3..086022f06accf722b5e63ff08c0d679cbb697248 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-dictation.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-dictation.ts
+@@ -1,6 +1,6 @@
+ import { toError } from "@oh-my-pi/pi-utils";
+ import type { AgentSession } from "../../session/agent-session";
+-import { STTController, type SttCallbacks, type SttTarget } from "../../stt";
++import type { STTController, SttCallbacks, SttTarget } from "../../stt";
+ import { RPC_LEVELS_INTERVAL_MS, RpcLevelsThrottle } from "./rpc-levels-throttle";
+ import type { RpcDictationFrame } from "./rpc-types";
+ 
+@@ -36,7 +36,7 @@ export class RpcDictationBridge {
+ 		session: AgentSession,
+ 		output: (frame: RpcDictationFrame) => void,
+ 		createController: RpcDictationControllerFactory = current =>
+-			new STTController({
++			new (require("../../stt/stt-controller") as typeof import("../../stt/stt-controller")).STTController({
+ 				settings: current.settings,
+ 				registry: current.modelRegistry,
+ 				getSessionId: () => current.sessionId,
+diff --git a/packages/coding-agent/src/sdk.ts b/packages/coding-agent/src/sdk.ts
+index a3c7d9fad25199d1a467443ba2877e93ceb2ad28..de50425fbad2489e56b7e2f0bdecb74ef84b65ed 100644
+--- a/packages/coding-agent/src/sdk.ts
++++ b/packages/coding-agent/src/sdk.ts
+@@ -3,7 +3,7 @@ import * as path from "node:path";
+ import { ChangeJournal } from "./commit/selective/journal";
+ import { createCommitPrelude } from "./commit/selective/prelude-definition";
+ import { cfgDisasmBackend } from "./disasm/active";
+-import { createDsmPrelude, releaseDsmReferences } from "./disasm/prelude-definition";
++import { DSM_REFERENCES } from "./disasm/reference-owner";
+ import {
+ 	Agent,
+ 	type AgentEvent,
+@@ -37,7 +37,7 @@ import { resolveApiKeyOnce, withRequestServiceTier } from "@oh-my-pi/pi-ai/auth-
+ import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
+ import { isJudgmentApi } from "@oh-my-pi/pi-ai/judgment";
+ import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+-import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
++import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic-policy";
+ import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
+ import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
+ import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
+@@ -297,7 +297,6 @@ import { completionRecord, journalCompletion } from "./session/model-usage-journ
+ import { extractSessionInit, SessionManager } from "./session/session-manager";
+ import { customSessionStorage } from "./session/session-storage";
+ import { cfgOffline } from "./config/auxiliary-model-policy";
+-import { SHAPE_RULE } from "./spotlight/shape";
+ import { buildCallContext } from "./spotlight/context";
+ import { type CalledToolShaper, shapeCalledTool } from "./spotlight";
+ import {
+@@ -306,8 +305,8 @@ import {
+ 	SPOTLIGHT_INTENT_DESCRIPTION,
+ 	SPOTLIGHT_INTENT_GUIDANCE,
+ 	SPOTLIGHT_NOTICE_SOURCE,
+-	startSpotlightExperiment,
+-} from "./spotlight/session";
++} from "./spotlight/notices";
++import { cfgSpotlightExperimentEnabled } from "./spotlight/settings";
+ import {
+ 	collectMountedMCPToolRoutes,
+ 	projectMountedMCPToolCommandGuidance,
+@@ -424,7 +423,6 @@ import { wrapToolWithMetaNotice } from "./tools/output-meta";
+ import { isFilesystemSourcePath } from "./tools/path-utils";
+ import { isAutoQaEnabled } from "./tools/report-tool-issue";
+ import { queueResolveHandler } from "./tools/resolve";
+-import { ttsTool } from "./tools/tts";
+ import type { ActiveRepoContext } from "./modes/view-model/status-line/host";
+ import { resolveActiveRepoContext } from "./utils/active-repo-context";
+ import { EventBus, emitSubagentFrame } from "./utils/event-bus";
+@@ -434,7 +432,7 @@ import { formatLocalCalendarDate } from "./utils/local-date";
+ import { persistSessionMediaFile } from "./utils/media-file";
+ import { normalizePromptPath } from "./utils/prompt-path";
+ import { buildNamedToolChoice } from "./utils/tool-choice";
+-import { VibeSessionRegistry } from "./vibe/runtime";
++import { currentVibeRegistry } from "./vibe/registry-access";
+ import { registerLocalInferenceApi } from "./tiny/local-inference-api";
+ import { shutdownTinyTitleClient } from "./tiny/title-client";
+ import { buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
+@@ -3252,9 +3250,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 		// and its shaping replaces the native read summarizer / bash minimizer for the session.
+ 		// Helper sessions (security scan, spec generation) stay out of it.
+ 		const spotlightExperiment =
+-			options.bindProcessState === false
++			options.bindProcessState === false || !cfgSpotlightExperimentEnabled.get(settings)
+ 				? undefined
+-				: startSpotlightExperiment(settings, sessionManager, () => toolSession.getActiveModel?.()?.provider);
++				: (require("./spotlight/session") as typeof import("./spotlight/session")).startSpotlightExperiment(settings, sessionManager, () => toolSession.getActiveModel?.()?.provider);
+ 		if (spotlightExperiment) toolSession.spotlight = spotlightExperiment;
+ 		let browserPrelude: EvalPreludeDefinition | undefined;
+ 		let computerPrelude: EvalPreludeDefinition | undefined;
+@@ -3297,7 +3295,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 				builtins.push(commitPrelude);
+ 			}
+ 			if (cfgDisasmBackend.get(settings) !== undefined) {
+-				dsmPrelude ??= createDsmPrelude(toolSession);
++				dsmPrelude ??= (require("./disasm/prelude-definition") as typeof import("./disasm/prelude-definition")).createDsmPrelude(toolSession);
+ 				builtins.push(dsmPrelude);
+ 			}
+ 			const enabled = getEnabledEvalPreludes(builtins);
+@@ -4584,7 +4582,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			if (cfgGenerateImageEnabled.get(settings) && imageGenRequested) {
+ 				wanted.push(imageGenTool as unknown as CustomTool);
+ 			}
+-			if (cfgSpeechgenEnabled.get(settings)) wanted.push(ttsTool as unknown as CustomTool);
++			if (cfgSpeechgenEnabled.get(settings)) wanted.push((require("./tools/tts") as typeof import("./tools/tts")).ttsTool as unknown as CustomTool);
+ 			const wantedNames = new Set(wanted.map(tool => tool.name));
+ 			for (const [name, entry] of settingsGatedCustomEntries) {
+ 				if (wantedNames.has(name)) continue;
+@@ -5193,7 +5191,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 				ovnfs: ovnfsCommand(settings),
+ 				secretsEnabled: isSecretsPasteEnabled(cfgSecretsEnabled.get(settings)),
+ 				// Shaping needs `read` to bring cut lines back; without it nothing is shaped (`shapingExperiment`).
+-				resultShaping: spotlightExperiment && toolNames.includes("read") ? SHAPE_RULE : undefined,
++				resultShaping: spotlightExperiment && toolNames.includes("read") ? (require("./spotlight/shape") as typeof import("./spotlight/shape")).SHAPE_RULE : undefined,
+ 				workspaceTree: workspaceTreePromise ?? emptyWorkspaceTree,
+ 				includeWorkspaceTree,
+ 				memoryBackend: memoryBackend?.id,
+@@ -6918,7 +6916,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 						// adopted subagent sessions, revivers. Tear it down while shared
+ 						// resources (kernels, MCP, LSP) are still live. Subagent disposal
+ 						// must NOT touch the global lifecycle.
+-						const vibeRegistry = VibeSessionRegistry.global();
++						const vibeRegistry = currentVibeRegistry;
+ 						const vibeParentSession = {
+ 							getAgentId: () => resolvedAgentId,
+ 							getSessionId: () => sessionManager.getSessionId(),
+@@ -6928,7 +6926,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 							settings,
+ 							getActiveModelString,
+ 						};
+-						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
++						await vibeRegistry?.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
+ 						await AgentLifecycleManager.global().dispose();
+ 					}
+ 					await originalDispose(disposeOptions);
+@@ -6955,7 +6953,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 						for (const callback of disposeCallbacks) callback();
+ 					} finally {
+ 						disposeCallbacks.clear();
+-						await releaseDsmReferences(toolSession);
++						if (toolSession[DSM_REFERENCES]) await (await import("./disasm/prelude-definition")).releaseDsmReferences(toolSession);
+ 					}
+ 					// Drop refs so the process-global postmortem list doesn't retain
+ 					// the bridge closure past explicit dispose.
+diff --git a/packages/coding-agent/src/session/cwd-rescope.ts b/packages/coding-agent/src/session/cwd-rescope.ts
+index 28634cd4ce8fbebb22997ac8d18e99497f1d3c29..f98e436cb70d5433c799bc55daa53d335d08114f 100644
+--- a/packages/coding-agent/src/session/cwd-rescope.ts
++++ b/packages/coding-agent/src/session/cwd-rescope.ts
+@@ -1,6 +1,5 @@
+ import type { Settings } from "../config/settings";
+ import { clearClaudePluginRootsCache } from "../discovery/helpers";
+-import { memoryBeforeCwdMove, rebindMemoryBackendForCwd } from "../hindsight/backend";
+ import { discoverTitleSystemPromptFile, resolvePromptInput } from "../system-prompt";
+ import type { AgentSession } from "./agent-session";
+ 
+@@ -35,6 +34,7 @@ export async function rescopeSessionToCwd(
+ ): Promise<string | undefined> {
+ 	let memoryWarning: string | undefined;
+ 	if (settings) {
++		const { memoryBeforeCwdMove, rebindMemoryBackendForCwd } = await import("../hindsight/backend");
+ 		// A forward move reads memory before the reload, whose memory scope hooks can already tear the running
+ 		// backend down. A return reads none: what runs now is the rejected destination's.
+ 		const memoryBefore = options?.restore ? undefined : await memoryBeforeCwdMove(session);
+diff --git a/packages/coding-agent/src/slash-commands/builtin-collaboration.ts b/packages/coding-agent/src/slash-commands/builtin-collaboration.ts
+index 5a4519ff45b77273d9183e317a5d99eff0197130..fe6957de48ea3de3303911b74407f038601ae648 100644
+--- a/packages/coding-agent/src/slash-commands/builtin-collaboration.ts
++++ b/packages/coding-agent/src/slash-commands/builtin-collaboration.ts
+@@ -7,7 +7,6 @@ import type { CollabHost } from "../collab/host";
+ import { type CollabHostSnapshot, listCollabHosts } from "../collab/registry";
+ import { settings } from "../config/settings";
+ import { parseExportArgs } from "../export/html/args";
+-import { shareSession } from "../export/share";
+ import type { InteractiveModeContext } from "../modes/types";
+ import { feedback } from "../modes/view-model/chrome/status-notice";
+ import type { AgentSession } from "../session/agent-session";
+@@ -305,6 +304,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
+ 		description: "Share session via an encrypted link (share server or secret gist)",
+ 		handle: async (_command, runtime) => {
+ 			try {
++				const { shareSession } = await import("../export/share");
+ 				const result = await shareSession(runtime.sessionManager, {
+ 					serverUrl: cfgShareServerUrl.get(runtime.settings),
+ 					store: cfgShareStore.get(runtime.settings),
+diff --git a/packages/coding-agent/src/slash-commands/builtin-control.ts b/packages/coding-agent/src/slash-commands/builtin-control.ts
+index 8599e222c9e9695d76c2f11dcf8ed136112410c7..b10b131ffe418bfec63a04a4cdb4600dac24aa38 100644
+--- a/packages/coding-agent/src/slash-commands/builtin-control.ts
++++ b/packages/coding-agent/src/slash-commands/builtin-control.ts
+@@ -3,7 +3,7 @@ import { AgentRegistry } from "../registry/agent-registry";
+ import type { AgentSession } from "../session/agent-session";
+ import type { AgentSessionHandle } from "../session/agent-session-handle";
+ import { clearApprovalGrants } from "../tools/approval-cache";
+-import { VibeSessionRegistry } from "../vibe/runtime";
++import { currentVibeRegistry } from "../vibe/registry-access";
+ import { clearSubmittedText } from "./helpers/draft";
+ import { shutdownHandlerTui } from "./builtin-lifecycle";
+ import { commandConsumed, usage } from "./helpers/parse";
+@@ -24,7 +24,7 @@ function advisorUnsettledCount(session: AgentSessionHandle): number {
+ }
+ 
+ function turnIsUnsettled(session: AgentSessionHandle): boolean {
+-	return !session.agent.isPaused && !VibeSessionRegistry.global().isBlockedOnPausedWorkers(session);
++	return !session.agent.isPaused && !currentVibeRegistry?.isBlockedOnPausedWorkers(session);
+ }
+ 
+ /**
+diff --git a/packages/coding-agent/src/spotlight/client.ts b/packages/coding-agent/src/spotlight/client.ts
+index 787fe65a059ef9765b84a86bb2f237a141c6971d..20f762fd068d0bcca1261005c4b4fbfe8cabfe9c 100644
+--- a/packages/coding-agent/src/spotlight/client.ts
++++ b/packages/coding-agent/src/spotlight/client.ts
+@@ -1,5 +1,6 @@
+ import { summarizeHtmlErrorBody } from "@oh-my-pi/pi-ai/error";
+ import { decodeJwtPayload, jwtExpiryMs } from "@oh-my-pi/pi-ai/registry/engine/common";
++import { SpotlightError } from "./error";
+ import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
+ import { STENCIL_SPOTLIGHT_MODELS, stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
+ import { CLIENT_IDENTITY, isRecord, logger, USER_AGENT, withFileLock } from "@oh-my-pi/pi-utils";
+@@ -227,18 +228,7 @@ export interface SpotlightReply {
+ }
+ 
+ /** A failed ranking: no credential, transport failure, timeout, or a non-200 answer. */
+-export class SpotlightError extends Error {
+-	constructor(
+-		message: string,
+-		/** HTTP status (including a locally enforced 413), or 0 for non-HTTP errors. */
+-		readonly status: number,
+-		/** The error code the service sent, if any. */
+-		readonly code: string | null,
+-	) {
+-		super(message);
+-		this.name = "SpotlightError";
+-	}
+-}
++export { SpotlightError } from "./error";
+ 
+ export interface SpotlightClientOptions {
+ 	url?: string;
+diff --git a/packages/coding-agent/src/spotlight/error.ts b/packages/coding-agent/src/spotlight/error.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e46bcfb0e0b963373ab74f4bb176e0a21b0556f
+--- /dev/null
++++ b/packages/coding-agent/src/spotlight/error.ts
+@@ -0,0 +1,12 @@
++export class SpotlightError extends Error {
++	constructor(
++		message: string,
++		/** HTTP status, or 0 when the request never got an answer. */
++		readonly status: number,
++		/** The error code the service sent, if any. */
++		readonly code: string | null,
++	) {
++		super(message);
++		this.name = "SpotlightError";
++	}
++}
+diff --git a/packages/coding-agent/src/spotlight/index.ts b/packages/coding-agent/src/spotlight/index.ts
+index 04f119a5d230dc150219b574c9fc478cb8e03be3..cb685c3b4191321c8bbff13df860f04241cab840 100644
+--- a/packages/coding-agent/src/spotlight/index.ts
++++ b/packages/coding-agent/src/spotlight/index.ts
+@@ -26,9 +26,8 @@ import { formatOutputNotice, type OutputMeta } from "../tools/output-meta-format
+ import { isRecord, logger } from "@oh-my-pi/pi-utils";
+ import type { ToolSession } from "../tools";
+ import { buildCallContext, callCommand, callSummary } from "./context";
+-import { RecordingScorer, SCORE_FREE_SCORER } from "./scorer";
+-import { SpotlightExperiment } from "./session";
+-import { countTokens, noteCall, type ShapedBlock, shapeBlock, syncSeen, traceUnchanged } from "./shape";
++import type { SpotlightExperiment } from "./session";
++import type { ShapedBlock } from "./shape";
+ import {
+ 	type ShapedLines,
+ 	type ShapedTool,
+@@ -71,7 +70,7 @@ export function shapesOutput(session: Pick<ToolSession, "spotlight" | "isToolAct
+ export function shapingExperiment(
+ 	session: Pick<ToolSession, "spotlight" | "isToolActive">,
+ ): SpotlightExperiment | undefined {
+-	if (!(session.spotlight instanceof SpotlightExperiment)) return undefined;
++	if (!session.spotlight || !(session.spotlight instanceof (require("./session") as typeof import("./session")).SpotlightExperiment)) return undefined;
+ 	return session.isToolActive?.("read") === false ? undefined : session.spotlight;
+ }
+ 
+@@ -153,6 +152,8 @@ export async function shapeToolBlocks(
+ 	const texts: (string | undefined)[] = blocks.map(() => undefined);
+ 	const experiment = shapingExperiment(session);
+ 	if (!experiment?.shapesTool(call.tool)) return { texts };
++	const { RecordingScorer, SCORE_FREE_SCORER } = (require("./scorer") as typeof import("./scorer"));
++	const { countTokens, noteCall, shapeBlock, syncSeen, traceUnchanged } = (require("./shape") as typeof import("./shape"));
+ 	experiment.claimCall(toolCallId);
+ 	// Drawn before shaping, so held-out and score-free results are random shares of the results shaping would cut.
+ 	const coins = experiment.drawCoins();
+diff --git a/packages/coding-agent/src/spotlight/notices.ts b/packages/coding-agent/src/spotlight/notices.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..705bc0ae40c4c276ed47674057a1d3fba9f460e0
+--- /dev/null
++++ b/packages/coding-agent/src/spotlight/notices.ts
+@@ -0,0 +1,26 @@
++import intentField from "../prompts/spotlight/intent-field.md" with { type: "text" };
++import intentGuidance from "../prompts/spotlight/intent-guidance.md" with { type: "text" };
++
++/**
++ * Schema description of the tool-call intent field `i` in experiment sessions. Spotlight ranks output against the
++ * full intent, while the UI shows its brief label; `PI_INTENT_DESC` still overrides it.
++ */
++export const SPOTLIGHT_INTENT_DESCRIPTION: string = intentField.trim();
++
++/**
++ * System-prompt guidance for `i` in experiment sessions (see {@link SPOTLIGHT_INTENT_DESCRIPTION});
++ * `PI_INTENT_PROMPT` still overrides it.
++ */
++export const SPOTLIGHT_INTENT_GUIDANCE: string = intentGuidance.trim();
++
++/** The `source` of the experiment's session notices. */
++export const SPOTLIGHT_NOTICE_SOURCE = "spotlight";
++
++/** The warning a session shows when Spotlight finds no Stencil credential. */
++export const NO_CREDENTIAL_NOTICE =
++	"No Stencil credential: Spotlight ranking is off, and tool output is cut by the unranked fallback rules. To restore it, run /login and choose Stencil, sign in to Stencil in Tern, or set STENCIL_API_KEY.";
++
++/** The warning a session shows when Stencil Cloud refuses the account Spotlight (403 `waitlisted`/`forbidden`, or a 402). */
++export function accessDeniedNotice(reason: string): string {
++	return `Spotlight ranking is off: ${reason} Tool output is cut by the unranked fallback rules; omp asks again in a few hours, or as soon as you sign in to another Stencil account.`;
++}
+diff --git a/packages/coding-agent/src/spotlight/session.ts b/packages/coding-agent/src/spotlight/session.ts
+index 2d9b506720ec47f17abdb6d4932fff1ac153e2ae..d771c54ed6e39b65a739ef711108c6da15a0b136 100644
+--- a/packages/coding-agent/src/spotlight/session.ts
++++ b/packages/coding-agent/src/spotlight/session.ts
+@@ -3,8 +3,6 @@ import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+ import type { Settings } from "../config/settings";
+ import type { CustomEntry } from "../session/session-entries";
+ import type { SessionManager } from "../session/session-manager";
+-import intentField from "../prompts/spotlight/intent-field.md" with { type: "text" };
+-import intentGuidance from "../prompts/spotlight/intent-guidance.md" with { type: "text" };
+ import { createSpotlightClient, spotlightAllowed } from "./access";
+ import type { SpotlightClient } from "./client";
+ import {
+@@ -24,17 +22,7 @@ import {
+ 	type SpotlightThinking,
+ } from "./types";
+ 
+-/**
+- * Schema description of the tool-call intent field `i` in experiment sessions. Spotlight ranks output against the
+- * full intent, while the UI shows its brief label; `PI_INTENT_DESC` still overrides it.
+- */
+-export const SPOTLIGHT_INTENT_DESCRIPTION: string = intentField.trim();
+-
+-/**
+- * System-prompt guidance for `i` in experiment sessions (see {@link SPOTLIGHT_INTENT_DESCRIPTION});
+- * `PI_INTENT_PROMPT` still overrides it.
+- */
+-export const SPOTLIGHT_INTENT_GUIDANCE: string = intentGuidance.trim();
++export { SPOTLIGHT_INTENT_DESCRIPTION, SPOTLIGHT_INTENT_GUIDANCE, SPOTLIGHT_NOTICE_SOURCE, NO_CREDENTIAL_NOTICE, accessDeniedNotice } from "./notices";
+ 
+ /** The journal fields of a `spotlight:session` entry: what the session shapes with, and the coin shares in effect. */
+ export interface SpotlightSessionEntry extends SpotlightShares {
+@@ -67,18 +55,6 @@ export interface SpotlightExperimentOptions extends Partial<SpotlightShares> {
+ 	tools?: readonly string[];
+ }
+ 
+-/** The `source` of the experiment's session notices. */
+-export const SPOTLIGHT_NOTICE_SOURCE = "spotlight";
+-
+-/** The warning a session shows when Spotlight finds no Stencil credential. */
+-export const NO_CREDENTIAL_NOTICE =
+-	"No Stencil credential: Spotlight ranking is off, and tool output is cut by the unranked fallback rules. To restore it, run /login and choose Stencil, sign in to Stencil in Tern, or set STENCIL_API_KEY.";
+-
+-/** The warning a session shows when Stencil Cloud refuses the account Spotlight (403 `waitlisted`/`forbidden`, or a 402). */
+-export function accessDeniedNotice(reason: string): string {
+-	return `Spotlight ranking is off: ${reason} Tool output is cut by the unranked fallback rules; Spotlight resumes within a minute of the account getting an active plan, otherwise omp asks again in a few hours, or as soon as you sign in to another Stencil account.`;
+-}
+-
+ /**
+  * The experiment's state for one session: the Spotlight client, the coin shares, and the per-session shaping state
+  * (lines already shown, cuts made) shaping reads and updates.
+diff --git a/packages/coding-agent/src/tools/bash.ts b/packages/coding-agent/src/tools/bash.ts
+index 250d6060821d4ebb4a0e5e7dca7841b3298ea4a4..e4a4e416538dd9eb691b6c9483cb5c4f7c012dc7 100644
+--- a/packages/coding-agent/src/tools/bash.ts
++++ b/packages/coding-agent/src/tools/bash.ts
+@@ -134,7 +134,7 @@ import {
+ } from "../exec/settings";
+ import { cfgDisplayShellVisualization } from "../modes/settings";
+ import { cfgWorktreeClone, ovnfsCommand } from "../task/settings";
+-import { sessionShellSpeech } from "../tts/shell-speech";
++import { sessionShellSpeech } from "../tts/shell-binding";
+ import { nativeShapingOff, shapeToolText, shapingExperiment } from "../spotlight";
+ import { SPOTLIGHT_FULL_OUTPUT_MAX_BYTES } from "../spotlight/types";
+ import type { SpotlightDetails } from "./details/spotlight";
+diff --git a/packages/coding-agent/src/tools/jfind/cascade.ts b/packages/coding-agent/src/tools/jfind/cascade.ts
+index ae2f630d156a04e87eeb2b7b8c560ea83de52e04..5a85b868b70a81e1b1a94ad1890c1b27ecddfc15 100644
+--- a/packages/coding-agent/src/tools/jfind/cascade.ts
++++ b/packages/coding-agent/src/tools/jfind/cascade.ts
+@@ -23,7 +23,8 @@ import type { FindCoverage, FindHit, FindLexicalMatch, FindStats, FindTimeout }
+ import { formatBytes, ptree, untilAborted } from "@oh-my-pi/pi-utils";
+ import { ToolError } from "../tool-errors";
+ import type { InternalUrlFilesystem } from "../../internal-urls/url-filesystem";
+-import { type SpotlightClient, SpotlightError } from "../../spotlight/client";
++import type { SpotlightClient } from "../../spotlight/client";
++import { SpotlightError } from "../../spotlight/error";
+ import type { SpotlightThinking } from "../../spotlight/types";
+ import type { Semaphore } from "../../task/parallel";
+ import { throwIfAborted } from "../tool-errors";
+diff --git a/packages/coding-agent/src/tools/read-binary.ts b/packages/coding-agent/src/tools/read-binary.ts
+index 62cc71703a866893658ea5bd55fb29f1298ab987..25c1869d82a5115ac3162e305d7edf3cf0dda673 100644
+--- a/packages/coding-agent/src/tools/read-binary.ts
++++ b/packages/coding-agent/src/tools/read-binary.ts
+@@ -1,15 +1,9 @@
++import { cfgDisasmBackend } from "../disasm/active";
++import { DISASM_BACKEND_IDS, type DisasmBackendId, databaseOwner } from "../disasm/backend";
++import { isExecutableFile, SLICE_SEPARATOR } from "../disasm/store";
+ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+ import type { ReadToolDetails } from "./details/read";
+ import { ToolError } from "./tool-errors";
+-import {
+-	cfgDisasmBackend,
+-	DISASM_BACKEND_IDS,
+-	type DisasmBackendId,
+-	databaseOwner,
+-	isExecutableFile,
+-	SLICE_SEPARATOR,
+-} from "../disasm";
+-import { acquireDatabase } from "../disasm/client";
+ import { readBinaryMetadata } from "../disasm/metadata";
+ import type { ToolSession } from "../sdk";
+ import { formatPathRelativeToCwd, resolveReadPath } from "./path-utils";
+@@ -133,7 +127,7 @@ async function renderBinary(
+ 		);
+ 	}
+ 	const view = parseBinaryView(target.view);
+-	const db = await acquireDatabase(session, target.backend, target.absolutePath, { arch: target.arch, signal });
++	const db = await (await import("../disasm/client")).acquireDatabase(session, target.backend, target.absolutePath, { arch: target.arch, signal });
+ 	const { text } = await db.request<{ text: string }>("view", view, { signal, timeoutMs: VIEW_TIMEOUT_MS });
+ 	const entityLabel = `binary ${view.kind}`;
+ 	if (view.kind !== "overview") return { text, entityLabel };
+diff --git a/packages/coding-agent/src/tools/read.ts b/packages/coding-agent/src/tools/read.ts
+index a772c095c6d14a4c77fa8ea6f4b9059a1eea8274..1808527051c0fee017b9f35a4f80f2c4fcf57168 100644
+--- a/packages/coding-agent/src/tools/read.ts
++++ b/packages/coding-agent/src/tools/read.ts
+@@ -27,7 +27,9 @@ import {
+ 	readImageMetadata,
+ } from "@oh-my-pi/pi-utils";
+ import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
+-import { cfgDisasmBackend, databaseOwner, isExecutableFile } from "../disasm";
++import { cfgDisasmBackend } from "../disasm/active";
++import { databaseOwner } from "../disasm/backend";
++import { isExecutableFile } from "../disasm/store";
+ import { normalizeToLF } from "../edit/normalize";
+ import { isRemoteTextWritable, writeRemoteMirror } from "../edit/remote-mirror";
+ import { writeResourceBackingFile } from "../internal-urls/filesystem-resource";
+@@ -191,7 +193,6 @@ import {
+ 	shapingExperiment,
+ } from "../spotlight";
+ import type { ShapeInput } from "../spotlight/types";
+-import { readBinary, resolveBinaryViewPath } from "./read-binary";
+ import { readSqlite, resolveSqliteReadPath } from "./read-sqlite";
+ import {
+ 	type JsonSelector,
+@@ -2789,8 +2790,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>,
+ 			if (question === undefined && !isVideoPath(literalSplit.path)) {
+ 				const binaryParsed = parseSel(literalSplit.sel);
+ 				if (!isRawSelector(binaryParsed)) {
+-					const binaryView = await resolveBinaryViewPath(this.session, literalSplit.path);
+-					if (binaryView) return readBinary(this.session, binaryView, binaryParsed, signal);
++					const binaryView = await (await import("./read-binary")).resolveBinaryViewPath(this.session, literalSplit.path);
++					if (binaryView) return (await import("./read-binary")).readBinary(this.session, binaryView, binaryParsed, signal);
+ 				}
+ 			}
+ 
+@@ -2975,7 +2976,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>,
+ 			(databaseOwner(absolutePath) !== undefined || (await isExecutableFile(absolutePath)))
+ 		) {
+ 			const backend = cfgDisasmBackend.get(this.session.settings);
+-			return readBinary(this.session, { backend, absolutePath, view: "" }, parsed, signal);
++			return (await import("./read-binary")).readBinary(this.session, { backend, absolutePath, view: "" }, parsed, signal);
+ 		}
+ 
+ 		const ext = path.extname(absolutePath).toLowerCase();
+diff --git a/packages/coding-agent/src/tools/tts.ts b/packages/coding-agent/src/tools/tts.ts
+index f62af36bb260a72c3eda439c9c2ab86dc0b23826..69cba1ca277e1511271c64f514a221eb247d3ca1 100644
+--- a/packages/coding-agent/src/tools/tts.ts
++++ b/packages/coding-agent/src/tools/tts.ts
+@@ -15,9 +15,7 @@ import {
+ import { prompt } from "@oh-my-pi/pi-utils";
+ import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
+ import { cfgOffline } from "../config/auxiliary-model-policy";
+-import type { ModelRegistry } from "../config/model-registry";
+-import { resolveRoleChain, type RoleChainCandidate } from "../config/model-resolver";
+-import { roleCandidatePool } from "../config/model-roles";
++import { resolveSpeechCandidates, XAI_BUILTIN_VOICES } from "../tts/candidates";
+ import { settings, type Settings } from "../config/settings";
+ import type { CustomTool } from "../extensibility/custom-tools/types";
+ import ttsDescription from "../prompts/tools/tts.md" with { type: "text" };
+@@ -27,10 +25,7 @@ import { ttsClient } from "../tts/tts-client";
+ import { encodeWav } from "../tts/wav";
+ import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
+ 
+-// Built-in voices per xAI Tier-1 docs (2026-05-16). xAI also accepts custom voice IDs,
+-// so the schema does NOT enum-restrict voice_id; this constant drives the description and
+-// the voices the shell's `say` matches by name.
+-export const XAI_BUILTIN_VOICES = ["ara", "eve", "leo", "rex", "sal"] as const;
++export { resolveSpeechCandidates, XAI_BUILTIN_VOICES } from "../tts/candidates";
+ 
+ type TtsCodec = "mp3" | "wav";
+ 
+@@ -59,24 +54,6 @@ interface TtsToolDetails {
+ 	backend: "local-inference" | SpeechApi;
+ }
+ 
+-/** Resolve speech candidates while preserving every explicitly configured slot. */
+-export function resolveSpeechCandidates(
+-	settingsInstance: Settings,
+-	modelRegistry: ModelRegistry,
+-	wantsMp3: boolean,
+-): RoleChainCandidate[] {
+-	const pool = roleCandidatePool("speech", settingsInstance, modelRegistry);
+-	const candidates = resolveRoleChain("speech", settingsInstance, pool);
+-	if (!wantsMp3) return candidates;
+-
+-	const nonExplicit = candidates.filter(candidate => !candidate.explicit);
+-	const cloudFirst = [
+-		...nonExplicit.filter(candidate => candidate.model.api !== "local-inference"),
+-		...nonExplicit.filter(candidate => candidate.model.api === "local-inference"),
+-	];
+-	let next = 0;
+-	return candidates.map(candidate => (candidate.explicit ? candidate : cloudFirst[next++]!));
+-}
+ 
+ /**
+  * `outputPath`, or its sibling ending in `.${codec}` when it names another
+diff --git a/packages/coding-agent/src/tools/vibe.ts b/packages/coding-agent/src/tools/vibe.ts
+index 08ee6628a787ae7b8d035f3d186bc7e4896d131e..16402424c8a754fc19d2994b1e889fd13f5a2359 100644
+--- a/packages/coding-agent/src/tools/vibe.ts
++++ b/packages/coding-agent/src/tools/vibe.ts
+@@ -15,7 +15,7 @@ import type { VibeScreenSnapshot, VibeToolDetails, VibeWaitOutcome } from "./det
+ import type { Tool, ToolSession } from "./index";
+ import { ToolError } from "./tool-errors";
+ 
+-export const VIBE_TOOL_NAMES = ["vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list"] as const;
++export { VIBE_TOOL_NAMES } from "../vibe/registry-access";
+ 
+ /**
+  * The worker registry every vibe call goes through. Sessions that only advertise vibe tools
+diff --git a/packages/coding-agent/src/tts/candidates.ts b/packages/coding-agent/src/tts/candidates.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1924f6e1aff039efefd6a02b87b8d100874454b3
+--- /dev/null
++++ b/packages/coding-agent/src/tts/candidates.ts
+@@ -0,0 +1,28 @@
++import type { ModelRegistry } from "../config/model-registry";
++import { resolveRoleChain, type RoleChainCandidate } from "../config/model-resolver";
++import { roleCandidatePool } from "../config/model-roles";
++import type { Settings } from "../config/settings";
++
++// Built-in voices per xAI Tier-1 docs (2026-05-16). xAI also accepts custom voice IDs,
++// so the schema does NOT enum-restrict voice_id; this constant drives the description and
++// the voices the shell's `say` matches by name.
++export const XAI_BUILTIN_VOICES = ["ara", "eve", "leo", "rex", "sal"] as const;
++
++/** Resolve speech candidates while preserving every explicitly configured slot. */
++export function resolveSpeechCandidates(
++	settingsInstance: Settings,
++	modelRegistry: ModelRegistry,
++	wantsMp3: boolean,
++): RoleChainCandidate[] {
++	const pool = roleCandidatePool("speech", settingsInstance, modelRegistry);
++	const candidates = resolveRoleChain("speech", settingsInstance, pool);
++	if (!wantsMp3) return candidates;
++
++	const nonExplicit = candidates.filter(candidate => !candidate.explicit);
++	const cloudFirst = [
++		...nonExplicit.filter(candidate => candidate.model.api !== "local-inference"),
++		...nonExplicit.filter(candidate => candidate.model.api === "local-inference"),
++	];
++	let next = 0;
++	return candidates.map(candidate => (candidate.explicit ? candidate : cloudFirst[next++]!));
++}
+diff --git a/packages/coding-agent/src/tts/shell-binding.ts b/packages/coding-agent/src/tts/shell-binding.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4557941872ed544554a18b8c99f4bad9e9f752d3
+--- /dev/null
++++ b/packages/coding-agent/src/tts/shell-binding.ts
+@@ -0,0 +1,13 @@
++import type { ShellSpeech } from "@oh-my-pi/pi-natives";
++import type { ToolSession } from "../tools";
++
++/** Keep one host for all requests and cancellation IDs on a shell binding. */
++export function sessionShellSpeech(session: ToolSession): ShellSpeech {
++	let speech: ShellSpeech | undefined;
++	return {
++		handler(error, request) {
++			speech ??= (require("./shell-speech") as typeof import("./shell-speech")).createSessionShellSpeech(session);
++			return speech.handler(error, request);
++		},
++	};
++}
+diff --git a/packages/coding-agent/src/tts/shell-speech.ts b/packages/coding-agent/src/tts/shell-speech.ts
+index 43689eca7c095c05684fa5852befb1b81b4ebde4..b053adff18f0860fa2f21254a9433cbe1d48a785 100644
+--- a/packages/coding-agent/src/tts/shell-speech.ts
++++ b/packages/coding-agent/src/tts/shell-speech.ts
+@@ -27,7 +27,7 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
+ import type { ModelRegistry } from "../config/model-registry";
+ import type { Settings } from "../config/settings";
+ import type { ToolSession } from "../tools";
+-import { resolveSpeechCandidates, XAI_BUILTIN_VOICES } from "../tools/tts";
++import { resolveSpeechCandidates, XAI_BUILTIN_VOICES } from "./candidates";
+ import { isTtsModelCached } from "./downloader";
+ import {
+ 	DEFAULT_TTS_VOICE,
+@@ -312,7 +312,9 @@ export class ShellSpeechHost {
+ }
+ 
+ /** The speech binding a shell run of `session` hands to its `say` builtin. */
+-export function sessionShellSpeech(session: ToolSession): ShellSpeech {
++export { sessionShellSpeech } from "./shell-binding";
++
++export function createSessionShellSpeech(session: ToolSession): ShellSpeech {
+ 	return new ShellSpeechHost({
+ 		settings: session.settings,
+ 		modelRegistry: session.modelRegistry,
+diff --git a/packages/coding-agent/src/tts/vocalizer.ts b/packages/coding-agent/src/tts/vocalizer.ts
+index 11622744244e82317beaf673c75b23ea163279b4..50f8b9d46751424d3047e0004e601c26c4cc0fcd 100644
+--- a/packages/coding-agent/src/tts/vocalizer.ts
++++ b/packages/coding-agent/src/tts/vocalizer.ts
+@@ -40,20 +40,18 @@
+  * questions); the event controller wires the per-session model source and
+  * enhancer via {@link Vocalizer.setModelSource} and {@link Vocalizer.setEnhancer}.
+  */
++import { isSpeechApi, speechModelSupportsFormat } from "@oh-my-pi/pi-ai/speech/policy";
+ import type { Api, ApiKeyResolver, Model } from "@oh-my-pi/pi-ai";
+-import { isSpeechApi, speechModelSupportsFormat } from "@oh-my-pi/pi-ai/speech";
+ import type { ModelBrowserRegistry } from "../modes/view-model/overlays/model-browser";
+ import { logger } from "@oh-my-pi/pi-utils";
+ import { cfgOffline } from "../config/auxiliary-model-policy";
+ import { resolveRoleChain } from "../config/model-resolver";
+ import { roleCandidatePool } from "../config/model-roles";
+ import { type Settings, settings } from "../config/settings";
+-import { createCloudSpeechStream } from "./cloud-stream";
+ import { DEFAULT_TTS_VOICE, TTS_LOCAL_MODELS } from "./models";
+-import { SpeakableStream } from "./speakable";
+-import { BlockAccumulator, type SpeechEnhancer } from "./speech-enhancer";
+-import { createStreamingPlayer, DUCK_GAIN } from "./streaming-player";
+-import { type TtsStreamHandle, ttsClient } from "./tts-client";
++import type { SpeakableStream } from "./speakable";
++import type { BlockAccumulator, SpeechEnhancer } from "./speech-enhancer";
++import type { TtsStreamHandle } from "./tts-client";
+ 
+ import { cfgSpeechCloud, cfgSpeechEnabled, cfgSpeechEnhanced, cfgSpeechSpeed, cfgSpeechVoice } from "./settings";
+ 
+@@ -150,6 +148,7 @@ export class Vocalizer {
+ 	#enhanced: EnhancedUtterance | null = null;
+ 	/** Per-session rewrite service; wired by the event controller, null elsewhere. */
+ 	#enhancer: SpeechEnhancer | null = null;
++	#enhancerFactory: (() => SpeechEnhancer) | null = null;
+ 	/** Live per-session settings and registry used to resolve the speech role. */
+ 	#modelSource: VocalizerModelSource | null = null;
+ 	/** Cloud speech models (`provider/id`) that failed permanently, mapped to when they may be tried again. */
+@@ -171,15 +170,21 @@ export class Vocalizer {
+ 	#slotWaiters: Array<() => void> = [];
+ 	#createPlayer: () => VocalizerPlayer;
+ 
+-	constructor(createPlayer: () => VocalizerPlayer = createStreamingPlayer) {
++	constructor(createPlayer: () => VocalizerPlayer = () => (require("./streaming-player") as typeof import("./streaming-player")).createStreamingPlayer()) {
+ 		this.#createPlayer = createPlayer;
+ 	}
+ 
+ 	/** Wire (or drop) the per-session enhanced-rewrite service. */
+ 	setEnhancer(enhancer: SpeechEnhancer | null): void {
++		this.#enhancerFactory = null;
+ 		this.#enhancer = enhancer;
+ 	}
+ 
++	setEnhancerFactory(factory: (() => SpeechEnhancer) | null): void {
++		this.#enhancer = null;
++		this.#enhancerFactory = factory;
++	}
++
+ 	/** Wire (or drop) the live per-session model source that resolves the speech role. */
+ 	setModelSource(source: VocalizerModelSource | null): void {
+ 		this.clear();
+@@ -224,11 +229,15 @@ export class Vocalizer {
+ 		const speechSettings = this.#modelSource?.settings ?? settings;
+ 		if (!this.enforceProviderPolicy() || this.#suspensions > 0 || !cfgSpeechEnabled.get(speechSettings)) return;
+ 		if (!text) return;
++		if (this.#enhancerFactory && cfgSpeechEnhanced.get(speechSettings)) {
++			this.#enhancer = this.#enhancerFactory();
++			this.#enhancerFactory = null;
++		}
+ 		if (this.#enhanced || (!this.#speakable && this.#enhancer && cfgSpeechEnhanced.get(speechSettings))) {
+ 			this.#pushEnhanced(text);
+ 			return;
+ 		}
+-		this.#speakable ??= new SpeakableStream();
++		this.#speakable ??= new (require("./speakable") as typeof import("./speakable")).SpeakableStream();
+ 		const speakable = this.#speakable;
+ 		this.#pushSegments(speakable.push(text));
+ 		this.#armIdle(() => {
+@@ -307,7 +316,7 @@ export class Vocalizer {
+ 	/** Lower the volume while the user is speaking (push-to-talk), so speech doesn't drown them out. */
+ 	duck(): void {
+ 		this.#ducked = true;
+-		for (const player of this.#livePlayers) player.setGain(DUCK_GAIN);
++		for (const player of this.#livePlayers) player.setGain((require("./streaming-player") as typeof import("./streaming-player")).DUCK_GAIN);
+ 	}
+ 
+ 	/** Restore full volume once the user stops speaking. */
+@@ -350,8 +359,8 @@ export class Vocalizer {
+ 		const abort = new AbortController();
+ 		this.#liveAborts.add(abort);
+ 		return {
+-			blocks: new BlockAccumulator(),
+-			speakable: new SpeakableStream(),
++			blocks: new (require("./speech-enhancer") as typeof import("./speech-enhancer")).BlockAccumulator(),
++			speakable: new (require("./speakable") as typeof import("./speakable")).SpeakableStream(),
+ 			pending: [],
+ 			pendingChars: 0,
+ 			dispatchedFirst: false,
+@@ -448,7 +457,7 @@ export class Vocalizer {
+ 		// A local head streams through the worker; a cloud head synthesizes per segment.
+ 		const handle =
+ 			source && first && first.api !== "local-inference"
+-				? createCloudSpeechStream({
++				? (require("./cloud-stream") as typeof import("./cloud-stream")).createCloudSpeechStream({
+ 						chain,
+ 						resolveApiKey: model => source.registry.resolver(model, source.getSessionId?.()),
+ 						localVoice: voice,
+@@ -457,9 +466,9 @@ export class Vocalizer {
+ 							this.#cloudCooldowns.set(`${model.provider}/${model.id}`, Date.now() + CLOUD_FAILURE_COOLDOWN_MS),
+ 						signal: abort.signal,
+ 					})
+-				: ttsClient.synthesizeStream(first?.id ?? TTS_LOCAL_MODELS[0].key, { voice, speed, signal: abort.signal });
++				: (require("./tts-client") as typeof import("./tts-client")).ttsClient.synthesizeStream(first?.id ?? TTS_LOCAL_MODELS[0].key, { voice, speed, signal: abort.signal });
+ 		const player = this.#createPlayer();
+-		player.setGain(this.#ducked ? DUCK_GAIN : 1);
++		player.setGain(this.#ducked ? (require("./streaming-player") as typeof import("./streaming-player")).DUCK_GAIN : 1);
+ 		this.#liveAborts.add(abort);
+ 		this.#livePlayers.add(player);
+ 		this.#chain = this.#chain.then(async () => {
+diff --git a/packages/coding-agent/src/vibe/registry-access.ts b/packages/coding-agent/src/vibe/registry-access.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c9d54eb5baefa7b161b0432a3b7c65916a7aa1e
+--- /dev/null
++++ b/packages/coding-agent/src/vibe/registry-access.ts
+@@ -0,0 +1,14 @@
++import type { VibeSessionRegistry } from "./runtime";
++
++export const VIBE_TOOL_NAMES = ["vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list"] as const;
++
++/** Undefined until the process actually uses Vibe. Idle observers must not create a registry. */
++export let currentVibeRegistry: VibeSessionRegistry | undefined;
++
++export function setCurrentVibeRegistry(registry: VibeSessionRegistry | undefined): void {
++	currentVibeRegistry = registry;
++}
++
++export function vibeRegistry(): VibeSessionRegistry {
++	return currentVibeRegistry ?? (require("./runtime") as typeof import("./runtime")).VibeSessionRegistry.global();
++}
+diff --git a/packages/coding-agent/src/vibe/runtime.ts b/packages/coding-agent/src/vibe/runtime.ts
+index cca7cb6e1e28058e0642121ee3310e84bc0ad622..d79abd3ec8055c571bd193d1a3f93273d2445bcb 100644
+--- a/packages/coding-agent/src/vibe/runtime.ts
++++ b/packages/coding-agent/src/vibe/runtime.ts
+@@ -1,3 +1,4 @@
++import { currentVibeRegistry, setCurrentVibeRegistry } from "./registry-access";
+ import {
+ 	type VibeSessionState,
+ 	type VibeScreenSnapshot,
+@@ -260,18 +261,16 @@ export class VibeTurnError extends Error {}
+  * records after a process restart; live turn jobs remain process-local.
+  */
+ export class VibeSessionRegistry {
+-	static #global: VibeSessionRegistry | undefined;
+-
+ 	static global(): VibeSessionRegistry {
+-		if (!VibeSessionRegistry.#global) {
+-			VibeSessionRegistry.#global = new VibeSessionRegistry();
+-		}
+-		return VibeSessionRegistry.#global;
++		if (currentVibeRegistry) return currentVibeRegistry;
++		const registry = new VibeSessionRegistry();
++		setCurrentVibeRegistry(registry);
++		return registry;
+ 	}
+ 
+ 	/** Reset the global registry. Test-only. */
+ 	static resetGlobalForTests(): void {
+-		VibeSessionRegistry.#global = undefined;
++		setCurrentVibeRegistry(undefined);
+ 	}
+ 
+ 	/**
+diff --git a/packages/coding-agent/test/interactive-mode-vibe-toggle.test.ts b/packages/coding-agent/test/interactive-mode-vibe-toggle.test.ts
+index 0c103bbe9aa45e355d69b7e2076d9e6478743efb..1c269ca19205b484c4201d7ac6bc1908808a8445 100644
+--- a/packages/coding-agent/test/interactive-mode-vibe-toggle.test.ts
++++ b/packages/coding-agent/test/interactive-mode-vibe-toggle.test.ts
+@@ -18,6 +18,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
+ import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+ import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
+ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
++import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
++import { VIBE_LIFECYCLE_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle";
+ import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
+ import * as vcs from "@oh-my-pi/pi-natives/vcs";
+ import { createAssistantMessage } from "./helpers/agent-session-setup";
+@@ -264,6 +266,35 @@ describe("InteractiveMode vibe mode toggle", () => {
+ 		expect(incoming).toHaveLength(2);
+ 	});
+ 
++	it("restores journaled workers on plain-mode startup but not workers with a tombstone", async () => {
++		const manager = h.session.sessionManager;
++		const ownerId = h.session.getAgentId() ?? MAIN_AGENT_ID;
++		const ids = ["restored-probe", "retired-probe"];
++		const child = SessionManager.create(h.dir, h.dir);
++		child.appendSessionInit({ systemPrompt: ["fixture"], tools: ["read"], task: "fixture", spawns: "" });
++		await child.ensureOnDisk();
++		await child.close();
++		for (const id of ids) {
++			const childSessionFile = `${id}.jsonl`;
++			const event = { version: 1, id, ownerId, parentSessionId: manager.getSessionId() };
++			await Bun.write(path.join(manager.getArtifactsDir()!, childSessionFile), Bun.file(child.getSessionFile()!));
++			manager.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, {
++				...event, action: "spawn", cli: "fast", agent: "sonic", childSessionFile, createdAt: 1,
++			});
++			manager.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, { ...event, action: "turn-started", turn: 1 });
++			if (id === "retired-probe") {
++				manager.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, { ...event, action: "tombstone", reason: "explicit-kill" });
++			}
++		}
++		try {
++			await h.mode.init({ suppressWelcomeIntro: true });
++			expect(h.mode.vibeModeEnabled).toBe(false);
++			expect(VibeSessionRegistry.global().listIdsByOwner(ownerId)).toEqual(["restored-probe"]);
++		} finally {
++			for (const id of ids) AgentRegistry.global().unregister(id);
++		}
++	});
++
+ 	it("preserves workers, Todo access, mode metadata and the active model on a same-session reload", async () => {
+ 		const sessionFile = await persistVibe();
+ 		const registry = VibeSessionRegistry.global();
+diff --git a/packages/coding-agent/test/modes/controllers/memory-command.test.ts b/packages/coding-agent/test/modes/controllers/memory-command.test.ts
+index d3e8fa4d1a6e011a0c41fe08f9cd61057676a456..8ec052fcee25edc2cf1fdb39f77d588b37b8f556 100644
+--- a/packages/coding-agent/test/modes/controllers/memory-command.test.ts
++++ b/packages/coding-agent/test/modes/controllers/memory-command.test.ts
+@@ -3,7 +3,26 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+ import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
+ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+ 
+-describe("CommandController /memory stats and /memory diagnose", () => {
++describe("CommandController /memory", () => {
++	it("lists mental models on the active bank on the first command", async () => {
++		const listMentalModels = vi.fn(async () => ({ items: [] }));
++		const showStatus = vi.fn();
++		const state = { bankId: "fixture", config: { mentalModelsEnabled: true }, client: { listMentalModels } };
++		const session = {
++			settings: Settings.isolated({ "memory.backend": "hindsight" }),
++			sessionManager: { getCwd: () => "/tmp/project" },
++			getHindsightSessionState: () => state,
++		};
++		const ctx = {
++			session,
++			commandSession: () => session,
++			showStatus,
++		} as unknown as InteractiveModeContext;
++		await new CommandController(ctx).handleMemoryCommand("/memory mm list");
++		expect(listMentalModels).toHaveBeenCalledWith("fixture", { detail: "metadata" });
++		expect(showStatus).toHaveBeenCalledWith("No mental models on bank fixture.");
++	});
++
+ 	it.each([
+ 		["off", "/memory stats", "Memory backend is off — there is nothing to show."],
+ 		["off", "/memory diagnose", "Memory backend is off — there is nothing to show."],
+diff --git a/packages/coding-agent/test/tts/cloud-vocalizer.test.ts b/packages/coding-agent/test/tts/cloud-vocalizer.test.ts
+index 67ba5245dc43b1a9efce091bf399359152ee7ed3..389813787944752510e8637b65988bd992b6f010 100644
+--- a/packages/coding-agent/test/tts/cloud-vocalizer.test.ts
++++ b/packages/coding-agent/test/tts/cloud-vocalizer.test.ts
+@@ -7,6 +7,8 @@ import * as speech from "@oh-my-pi/pi-ai/speech";
+ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
++import { cfgSpeechEnhanced } from "@oh-my-pi/pi-coding-agent/tts/settings";
++import { SpeechEnhancer } from "@oh-my-pi/pi-coding-agent/tts/speech-enhancer";
+ import { AudioChunkChannel, ttsClient } from "@oh-my-pi/pi-coding-agent/tts/tts-client";
+ import { resolveVocalizerSpeechChain, Vocalizer, type VocalizerPlayer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
+ import { encodeWav } from "@oh-my-pi/pi-coding-agent/tts/wav";
+@@ -137,6 +139,32 @@ describe("resolveVocalizerSpeechChain", () => {
+ });
+ 
+ describe("cloud speech vocalizer", () => {
++	test("the first enabled utterance uses the session enhancer after an audio suspension", async () => {
++		const settings = cloudSettings();
++		cfgSpeechEnhanced.set(settings, true);
++		const playback = Promise.withResolvers<void>();
++		let calls = 0;
++		const synthesize: typeof speech.synthesizeSpeech = async (_model, request) => {
++			expect(request.text).toBe("Rewritten sentence.");
++			if (++calls === 2) playback.resolve();
++			return wavResult([0.1], 24_000);
++		};
++		const { vocalizer } = cloudVocalizer(settings, synthesize);
++		const rewrite = spyOn(SpeechEnhancer.prototype, "rewrite").mockResolvedValue("Rewritten sentence.");
++		const make = vi.fn(() => new SpeechEnhancer({ settings, registry: gatewayRegistry(settings), sessionId: "test" }));
++		vocalizer.setEnhancerFactory(make);
++		const release = vocalizer.suspend();
++		vocalizer.speak("Ignored sentence.");
++		expect(make).not.toHaveBeenCalled();
++		release();
++		vocalizer.speak("First sentence.");
++		vocalizer.speak("Second sentence.");
++		await playback.promise;
++		await vocalizer.idle();
++		expect(make).toHaveBeenCalledTimes(1);
++		expect(rewrite).toHaveBeenCalledTimes(2);
++	});
++
+ 	test("fails over mid-utterance and resamples the fallback to the utterance's first rate", async () => {
+ 		const settings = cloudSettings(["gw/gemini-tts"]);
+ 		const localStream = stubLocalStream();

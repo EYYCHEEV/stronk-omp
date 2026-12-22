@@ -1,0 +1,543 @@
+diff --git a/packages/coding-agent/src/export/ttsr.ts b/packages/coding-agent/src/export/ttsr.ts
+index 4a18dddaed35b61433b808e25f80a556ea79bebd..ef77ac0877516b8203d89e414839033c26c2802f 100644
+--- a/packages/coding-agent/src/export/ttsr.ts
++++ b/packages/coding-agent/src/export/ttsr.ts
+@@ -64,7 +64,7 @@ export const JUDGED_RULE_THRESHOLD = 0.7;
+ export const JUDGED_CONTENT_MAX_TOKENS = 32_000;
+ 
+ /** Longest prefix of `text` within `maxTokens` Jev tokens, never ending on half a surrogate pair. */
+-function jevPrefix(text: string, maxTokens: number): string {
++export function jevPrefix(text: string, maxTokens: number): string {
+ 	if (countTokens(text, Encoding.Jev) <= maxTokens) return text;
+ 	// Counts grow with length up to whole-word jitter, so bisect; `lo` always fits, `hi` never does.
+ 	let lo = 0;
+diff --git a/packages/coding-agent/src/extensibility/extensions/runner.ts b/packages/coding-agent/src/extensibility/extensions/runner.ts
+index 8cc8f5f5f5cc6dd3ca0350bfef4517238807d1ce..93379cb66369e157b7ebd661d79a833fd5cf3625 100644
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -16,6 +16,7 @@ import type {
+ 	AssistantMessage,
+ 	CredentialDisabledEvent,
+ 	ImageContent,
++	Judge,
+ 	Model,
+ 	ProviderResponseMetadata,
+ 	TextContent,
+@@ -36,6 +37,7 @@ import type { ModelRegistry } from "../../config/model-registry";
+ import { type Settings, withActiveSettings } from "../../config/settings";
+ import { getExtensionNameFromPath } from "../../discovery/helpers";
+ import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
++import { journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../../judgment";
+ import type { MemoryRuntimeContext } from "../../memory-backend";
+ import { type Theme, theme } from "@oh-my-pi/pi-tui/theme";
+ import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
+@@ -158,6 +160,7 @@ export interface ToolCallPreflight {
+ 		context?: AgentToolContext,
+ 	) => Promise<AgentToolResult | undefined> | AgentToolResult | undefined;
+ 	cancel?: (toolCallId: string) => void;
++	judge?: (purpose: string, settings?: Settings) => Judge | undefined;
+ }
+ 
+ export const EXTENSION_HANDLER_TIMEOUT_MS = 30_000;
+@@ -1038,6 +1041,26 @@ export class ExtensionRunner {
+ 		return this.settings;
+ 	}
+ 
++	/**
++	 * Resolve a {@link Judge} for session-owned preflight checks (`toolInterceptor`),
++	 * billed to this session's usage ledger and backed by the shared judgment cache.
++	 */
++	getJudge(purpose = "tool-interceptor", settingsOverride?: Settings): Judge | undefined {
++		const preflightJudge = this.#toolCallPreflight?.judge?.(purpose, settingsOverride);
++		if (preflightJudge) return preflightJudge;
++		const effectiveSettings = settingsOverride ?? this.settings;
++		if (!effectiveSettings || !this.modelRegistry) return undefined;
++		return resolveJudge({
++			settings: effectiveSettings,
++			registry: this.modelRegistry,
++			sessionModel: this.#getModel(),
++			sessionId: this.sessionManager?.getSessionId?.(),
++			purpose,
++			onUsage: journalJudgmentUsage(this.sessionManager),
++			cache: sharedJudgmentCache(),
++		});
++	}
++
+ 	initialize(
+ 		actions: ExtensionActions,
+ 		contextActions: ExtensionContextActions,
+diff --git a/packages/coding-agent/src/extensibility/extensions/wrapper.ts b/packages/coding-agent/src/extensibility/extensions/wrapper.ts
+index 9b8e386e55f620e8bb9ef45dc0bb6c486ff4e240..297571ea7f8ba1ee53257da5b252c11707d6c1eb 100644
+--- a/packages/coding-agent/src/extensibility/extensions/wrapper.ts
++++ b/packages/coding-agent/src/extensibility/extensions/wrapper.ts
+@@ -29,6 +29,8 @@ import { withToolApprovalScope } from "../../tools/approval-scope";
+ import { defaultLoadModeForToolName } from "../../tools/essential-tools";
+ import { withFileMutationSession } from "../../tools/file-write-fallback";
+ import { throwIfAborted } from "../../tools/tool-errors";
++import { checkToolInterception } from "../../tools/tool-interceptor";
++import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
+ import { normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
+ import { applyToolProxy } from "../tool-proxy";
+ import {
+@@ -448,6 +450,36 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
+ 				(resolved.policy === "prompt" && !acpBypass && !sessionApproved && (explicitPrompt || !xdevBypass)),
+ 			reason: resolved.reason,
+ 		};
++		const interceptorEnabled = approvalSettings ? cfgToolInterceptorEnabled.get(approvalSettings) : false;
++		if (interceptorEnabled && approvalSettings && !xdevBypass) {
++			const aliases = [resolved.policyKey, this.tool.customWireName].filter(
++				(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== this.tool.name,
++			);
++			const interception = await untilAborted(signal, () =>
++				checkToolInterception(this.tool.name, resolvedArgs, {
++					availableTools: context?.toolNames,
++					toolAliases: aliases,
++					policy: approvalCheck.required ? "prompt" : "allow",
++					rules: cfgToolInterceptorRules.get(approvalSettings),
++					judge: () => this.runner.getJudge?.("tool-interceptor", approvalSettings),
++					signal,
++				}),
++			);
++			if (interception.block) {
++				cancelPreflight();
++				throw denyError(
++					{
++						policy: "deny",
++						tier: resolved.tier,
++						override: true,
++						source: "tool",
++						reason: interception.message,
++						...(resolved.policyKey ? { policyKey: resolved.policyKey } : {}),
++					},
++					this.tool.name,
++				);
++			}
++		}
+ 
+ 		if (approvalCheck.required) {
+ 			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index d17e0a4b4bb23d32d16bc1cbf0a763e0b0f01819..b96ca812fda4a62afae562514126f5b7f464de94 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -2933,6 +2933,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			before: (toolCallId, tool, args) => this.#ttsr.beforeBridgedToolCall(toolCallId, tool, args),
+ 			after: (toolCallId, result, context) => this.#ttsr.afterBridgedToolCall(toolCallId, result, context),
+ 			cancel: toolCallId => this.#ttsr.cancelBridgedToolCall(toolCallId),
++			judge: (purpose, settingsOverride) =>
++				resolveJudge({
++					settings: settingsOverride ?? this.settings,
++					registry: this.#modelRegistry,
++					sessionModel: this.model,
++					sessionId: this.sessionId,
++					metadataResolver: provider => this.agent.metadataForProvider(provider),
++					purpose,
++					onUsage: journalJudgmentUsage(this.sessionManager),
++					telemetry: this.agent.telemetry,
++					cache: sharedJudgmentCache(),
++					costGate: this.#costGate,
++				}),
+ 		});
+ 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
+ 		this.agent.setOnModelCallSystemPrompt(prompt => {
+diff --git a/packages/coding-agent/src/tools/index.ts b/packages/coding-agent/src/tools/index.ts
+index 76b224eb816078f033aadd68670b9c74f91d6277..219188e9803ea3d1f991eaea9885bc192a1ea1c7 100644
+--- a/packages/coding-agent/src/tools/index.ts
++++ b/packages/coding-agent/src/tools/index.ts
+@@ -140,6 +140,7 @@ export * from "./debug";
+ export * from "./essential-tools";
+ export * from "./eval";
+ export * from "./eval-backends";
++export * from "./tool-interceptor";
+ export * from "./file-mutation-queue";
+ export * from "./file-write-fallback";
+ export * from "./gh";
+diff --git a/packages/coding-agent/src/tools/settings.ts b/packages/coding-agent/src/tools/settings.ts
+index 9b32f94fd2b0cd10bf439f39c31b7b113bdf1574..d3e5af36fb1a1f5bd2c5b36ad47f3290a2efedfd 100644
+--- a/packages/coding-agent/src/tools/settings.ts
++++ b/packages/coding-agent/src/tools/settings.ts
+@@ -9,6 +9,91 @@ import { cfgTaskMaxRecursionDepth } from "../task/settings";
+ 
+ const EMPTY_STRING_ARRAY: string[] = [];
+ 
++/**
++ * One tool-interceptor rule (`toolInterceptor.rules`).
++ *
++ * Applies to tools matching `tools` (omitted matches all tools, `*` wildcards supported).
++ * - `pattern` alone: blocks synchronously when the regex matches.
++ * - `question` alone: asks the `judge` model role whether the yes/no question holds (`P(yes) >= threshold`).
++ * - `pattern` + `question`: `pattern` is a fast regex prefilter; the judge is queried only when `pattern` matches.
++ */
++export interface ToolInterceptorRule {
++	/** Tool name(s) or `*` glob pattern(s) this rule applies to (e.g. `"eval"`, `["eval", "bash"]`, `"mcp__*"`). */
++	tools?: string | readonly string[];
++	/** Optional replacement tool that must be active in the session for the rule to fire. */
++	suggestedTool?: string;
++	/** Optional resolved approval policy filter (`"prompt"` or `"allow"`). */
++	whenPolicy?: "prompt" | "allow";
++	/** Optional JavaScript regex pattern (standalone match when `question` is omitted, or prefilter when `question` is set). */
++	pattern?: string;
++	/** Optional regex flags for `pattern` (e.g. `"i"`, `"m"`). */
++	flags?: string;
++	/** Natural-language yes/no question evaluated by the session's `judge` model role. */
++	question?: string;
++	/** Minimum yes-probability (0–1) for `question` to block. Default: 0.7 (`JUDGED_RULE_THRESHOLD`). */
++	threshold?: number;
++	/** Guidance message returned to the agent when the call is intercepted. */
++	message: string;
++}
++
++export const DEFAULT_TOOL_INTERCEPTOR_RULES: ToolInterceptorRule[] = [
++	{
++		tools: ["eval"],
++		pattern: "\\btool\\.(?:read|write|edit|apply_patch|grep|glob|bash)\\s*\\(",
++		question:
++			"Is this code merely wrapping one or a few direct session tool calls (`tool.<name>(...)`, including `xd://` device writes) that could be invoked directly as tool calls, rather than orchestrating them inside a programmatic loop or reusable `@tool` definition?",
++		message:
++			"Do not call dedicated session tools (read, write, edit, grep, glob, bash) through `eval`'s tool bridge when a direct tool call suffices; invoke the tool directly.",
++	},
++	{
++		tools: ["eval"],
++		suggestedTool: "bash",
++		pattern:
++			"(?:^|[^\\w.])sh\\s*(?:\\(|`)|\\bsubprocess\\.|\\bos\\.(?:system|popen)\\s*\\(|\\bBun\\.(?:spawn(?:Sync)?|\\$)|\\bchild_process\\b|\\bexec(?:File)?(?:Sync)?\\s*\\(",
++		question:
++			"Is this code merely running one or a few shell commands that could be executed directly with the bash tool (rather than programmatically parsing or aggregating command output, looping over dynamic inputs, or driving a benchmark or test harness)?",
++		message: "Do not use `eval` to run standalone shell commands; use the `bash` tool directly.",
++	},
++	{
++		tools: ["eval"],
++		suggestedTool: "read",
++		pattern:
++			"^(?=[\\s\\S]*(?:\\bjson\\s*\\.\\s*loads?\\s*\\(|\\bJSON\\s*\\.\\s*parse\\s*\\(|\\bBun\\.JSONL\\b))(?=[\\s\\S]*(?:(?:^|[^\\w.])(?:read|output|(?:io\\.)?open)\\s*\\(|\\.\\s*read_(?:text|bytes)\\s*\\(|\\bBun\\.file\\s*\\(|\\breadFile(?:Sync)?\\s*\\())",
++		question:
++			"Is this code only reading a single JSON or JSONL file or artifact to extract, filter, or inspect fields—without joining multiple sources, computing statistical aggregations, or mutating persistent kernel state—such that a single read tool call with a ?q=<jq filter> selector handles it directly?",
++		message:
++			"Do not use `eval` to parse or filter a single JSON file or artifact; use the `read` tool with a jq query selector (e.g. path: 'file.json?q=<filter>' or 'artifact://<id>?q=<filter>').",
++	},
++	{
++		tools: ["eval"],
++		suggestedTool: "read",
++		pattern:
++			"(?:^|[^\\w.])read\\s*\\(|(?:^|[^\\w.])(?:io\\.)?open\\s*\\(|\\.\\s*read_(?:text|bytes)\\s*\\(|\\bBun\\.file\\s*\\(|\\breadFile(?:Sync)?\\s*\\(",
++		question:
++			"Is this code merely reading, slicing, or printing a file's contents without performing non-trivial computation, statistical aggregation, cross-file analysis, or testing that the read tool cannot do?",
++		message:
++			"Do not use `eval` to read or slice a file; use the `read` tool (with line selectors or query selectors) instead.",
++	},
++	{
++		tools: ["eval"],
++		suggestedTool: "glob",
++		pattern:
++			"\\bglob\\.i?glob\\s*\\(|\\bos\\.(?:walk|listdir|scandir)\\s*\\(|\\.\\s*(?:r?glob|iterdir)\\s*\\(|\\bnew\\s+Bun\\.Glob\\s*\\(|\\breaddir(?:Sync)?\\s*\\(",
++		question:
++			"Is this code merely listing or walking directories to find file paths that the glob tool could find (rather than reading and analyzing or aggregating the contents of many files in bulk)?",
++		message: "Use the `glob` tool instead of listing or walking directories in `eval`.",
++	},
++	{
++		tools: ["eval"],
++		suggestedTool: "write",
++		pattern:
++			"(?:^|[^\\w.])write\\s*\\(|\\.\\s*write_(?:text|bytes)\\s*\\(|(?:^|[^\\w.])(?:io\\.)?open\\s*\\([^()\\n]*,\\s*(?:mode\\s*=\\s*)?(?:[\"'][waxWAX][^\"']*[\"']|[\"'][^\"']*\\+[^\"']*[\"'])|\\bBun\\.write\\s*\\(|\\b(?:writeFile|appendFile)(?:Sync)?\\s*\\(",
++		question:
++			"Is this code writing or modifying text files in the project or workspace that should be written with the write or edit tool (rather than writing to an internal URL such as out://, local://, or agent://, generating binary/plot/image data, or creating an isolated temporary test fixture)?",
++		message: "Use the `write` or `edit` tool instead of writing or modifying workspace text files in `eval`.",
++	},
++];
++
+ export const cfgToolsArtifactSpillThreshold = register({
+ 	id: "tools.artifactSpillThreshold",
+ 	type: "number",
+@@ -371,6 +456,27 @@ export const cfgToolsRestrictedFolders = register({
+ 	},
+ });
+ 
++// Tool interceptor
++export const cfgToolInterceptorEnabled = register({
++	id: "toolInterceptor.enabled",
++	type: "boolean",
++	default: false,
++	ui: {
++		tab: "interaction",
++		group: "Approvals",
++		label: "Tool Interceptor",
++		description: "Block tool calls that match interceptor patterns or judge questions before prompting for approval",
++	},
++});
++
++export const cfgToolInterceptorRules = register({
++	id: "toolInterceptor.rules",
++	type: "array",
++	default: DEFAULT_TOOL_INTERCEPTOR_RULES,
++	pathScoped: { valuesKey: "rules", itemType: "object" },
++	merge: "prepend",
++});
++
+ // Todo tool
+ // Todo settings deliberately have no `protocolDefault`: protocol embedders need project-level opt-outs
+ // for reminder/prelude prompt injection.
+diff --git a/packages/coding-agent/src/tools/tool-interceptor.ts b/packages/coding-agent/src/tools/tool-interceptor.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0df9f0c2e994b1043363426c8672e58e1b030edf
+--- /dev/null
++++ b/packages/coding-agent/src/tools/tool-interceptor.ts
+@@ -0,0 +1,259 @@
++/**
++ * Tool intent interceptor - redirects or blocks tool calls using regex patterns
++ * and/or batched judge questions (`toolInterceptor.rules`).
++ */
++import type { Judge, JudgmentState, NoulQuestion } from "@oh-my-pi/pi-ai";
++import { isRecord, logger } from "@oh-my-pi/pi-utils";
++import { jevPrefix, JUDGED_CONTENT_MAX_TOKENS, JUDGED_RULE_THRESHOLD } from "../export/ttsr";
++import type { ApprovalPolicy } from "./approval";
++import type { InterceptionResult } from "./bash-interceptor";
++import { unwrapHashlineHeaderPath } from "./hashline-header-path";
++import { DEFAULT_TOOL_INTERCEPTOR_RULES, type ToolInterceptorRule } from "./settings";
++
++export interface CheckToolInterceptionOptions {
++	/** Tool names available in the current session (gates `suggestedTool` when provided). */
++	availableTools?: readonly string[];
++	/** Additional tool identities for the call (e.g. `policyKey` for an `xd://` device or `customWireName`). */
++	toolAliases?: readonly string[];
++	/** Effective approval policy for the call (`"allow"` or `"prompt"`), used to filter `whenPolicy` rules. */
++	policy?: ApprovalPolicy;
++	/** Interceptor rules to evaluate in order. Defaults to `DEFAULT_TOOL_INTERCEPTOR_RULES`. */
++	rules?: readonly ToolInterceptorRule[];
++	/** Judge instance or lazy resolver, called only when at least one `question` rule survives prefiltering. */
++	judge?: Judge | (() => Judge | undefined);
++	/** Cancellation signal forwarded to `judge.judge()`. */
++	signal?: AbortSignal;
++}
++
++function normalizeTargetPatterns(rule: ToolInterceptorRule): readonly string[] {
++	const raw = rule.tools;
++	if (typeof raw === "string") {
++		const trimmed = raw.trim();
++		return trimmed.length > 0 ? [trimmed] : ["*"];
++	}
++	if (Array.isArray(raw)) {
++		const items = raw
++			.filter((item): item is string => typeof item === "string")
++			.map(item => item.trim())
++			.filter(Boolean);
++		return items.length > 0 ? items : ["*"];
++	}
++	return ["*"];
++}
++
++function matchesToolPattern(name: string, pattern: string): boolean {
++	if (pattern === "*") return true;
++	if (!pattern.includes("*")) return name === pattern;
++	return new Bun.Glob(pattern).match(name);
++}
++
++function ruleAppliesToTool(rule: ToolInterceptorRule, names: readonly string[]): boolean {
++	const patterns = normalizeTargetPatterns(rule);
++	return patterns.some(pattern => names.some(name => matchesToolPattern(name, pattern)));
++}
++
++function ruleAppliesToPolicy(rule: ToolInterceptorRule, policy: ApprovalPolicy | undefined): boolean {
++	if (rule.whenPolicy !== "prompt" && rule.whenPolicy !== "allow") return true;
++	return policy === rule.whenPolicy;
++}
++
++const PRIMARY_ARG_KEYS = ["code", "command", "input", "content", "path", "query"] as const;
++const XD_HELP_CONTENT_RE = /^\s*(\?|help)?\s*$/i;
++
++function normalizeXdPath(args: unknown): string | undefined {
++	if (!isRecord(args) || typeof args.path !== "string") return undefined;
++	const unwrapped = unwrapHashlineHeaderPath(args.path.trim()).trim();
++	return unwrapped.startsWith("xd://") ? unwrapped : undefined;
++}
++
++function isXdHelpQuery(args: unknown): boolean {
++	if (!normalizeXdPath(args) || !isRecord(args)) return false;
++	return typeof args.content === "string" && XD_HELP_CONTENT_RE.test(args.content);
++}
++
++function unwrapXdArgs(args: unknown): unknown {
++	if (normalizeXdPath(args) && isRecord(args) && typeof args.content === "string") {
++		try {
++			const parsed: unknown = JSON.parse(args.content);
++			if (isRecord(parsed)) return parsed;
++		} catch {
++			// Keep outer args when content is not a JSON object
++		}
++	}
++	return args;
++}
++
++function extractCandidateStrings(args: unknown): string[] {
++	const candidates: string[] = [];
++	const push = (value: string) => {
++		if (!candidates.includes(value)) candidates.push(value);
++		const trimmed = value.trim();
++		if (trimmed !== value && !candidates.includes(trimmed)) candidates.push(trimmed);
++	};
++
++	if (typeof args === "string") {
++		push(args);
++		return candidates;
++	}
++	if (isRecord(args)) {
++		if (typeof args.code === "string") {
++			push(args.code);
++			return candidates;
++		}
++		if (typeof args.command === "string") {
++			push(args.command);
++			return candidates;
++		}
++		for (const key of PRIMARY_ARG_KEYS) {
++			const value = args[key];
++			if (typeof value === "string") push(value);
++		}
++		try {
++			const { i: _intent, title: _title, ...rest } = args;
++			push(JSON.stringify(rest));
++		} catch {
++			// Ignore non-serializable values
++		}
++	}
++	return candidates;
++}
++
++function matchesRulePattern(rule: ToolInterceptorRule, candidates: readonly string[]): boolean {
++	if (!rule.pattern) return false;
++	let regex: RegExp;
++	try {
++		regex = new RegExp(rule.pattern, rule.flags ?? "");
++	} catch {
++		return false;
++	}
++	for (const candidate of candidates) {
++		regex.lastIndex = 0;
++		if (regex.test(candidate)) return true;
++	}
++	return false;
++}
++
++function resolveEffectiveToolName(toolName: string, args: unknown, aliases?: readonly string[]): string {
++	const xdPath = normalizeXdPath(args);
++	if (xdPath) {
++		if (aliases && aliases.length > 0 && aliases[0]) return aliases[0];
++		const xdTarget = xdPath.slice("xd://".length).split(/[/?#]/, 1)[0]?.trim();
++		if (xdTarget) return xdTarget;
++	}
++	return toolName;
++}
++
++function buildToolJudgmentState(toolName: string, args: unknown): JudgmentState {
++	if (isRecord(args)) {
++		if (toolName === "eval" && typeof args.code === "string") {
++			return {
++				tool: toolName,
++				...(typeof args.language === "string" ? { language: args.language } : {}),
++				...(typeof args.title === "string" ? { title: args.title } : {}),
++				code: jevPrefix(args.code, JUDGED_CONTENT_MAX_TOKENS),
++			};
++		}
++		let serialized = "";
++		try {
++			serialized = JSON.stringify(args, null, 2);
++		} catch {
++			serialized = String(args);
++		}
++		return {
++			tool: toolName,
++			arguments: jevPrefix(serialized, JUDGED_CONTENT_MAX_TOKENS),
++		};
++	}
++	return {
++		tool: toolName,
++		arguments: jevPrefix(typeof args === "string" ? args : String(args ?? ""), JUDGED_CONTENT_MAX_TOKENS),
++	};
++}
++
++/**
++ * Evaluate tool interceptor rules (both `pattern` and `question` rules) for a tool call.
++ *
++ * - Rules with `pattern` only block immediately when matched (0ms, no judge call).
++ * - Rules with `question` only are batched into a single `judge.judge()` call.
++ * - Rules with both `pattern` and `question` use `pattern` as a fast prefilter and
++ *   only query the judge when `pattern` matches.
++ */
++export async function checkToolInterception(
++	toolName: string,
++	args: unknown,
++	options: CheckToolInterceptionOptions = {},
++): Promise<InterceptionResult> {
++	if (isXdHelpQuery(args)) return { block: false };
++	const rules = options.rules ?? DEFAULT_TOOL_INTERCEPTOR_RULES;
++	const names = [toolName, ...(options.toolAliases ?? [])].filter(Boolean);
++	const availableTools = options.availableTools;
++	const effectiveArgs = unwrapXdArgs(args);
++	let candidates: string[] | undefined;
++	const judgedCandidates: Array<{ rule: ToolInterceptorRule; question: string; suggestedTool?: string }> = [];
++
++	for (const rule of rules) {
++		if (!ruleAppliesToPolicy(rule, options.policy)) continue;
++		if (!ruleAppliesToTool(rule, names)) continue;
++		const suggestedTool = rule.suggestedTool?.trim() || undefined;
++		if (suggestedTool && availableTools && !availableTools.includes(suggestedTool)) continue;
++
++		const hasPattern = typeof rule.pattern === "string" && rule.pattern.length > 0;
++		const question = typeof rule.question === "string" ? rule.question.trim() : "";
++		const hasQuestion = question.length > 0;
++
++		if (!hasPattern && !hasQuestion) continue;
++
++		if (hasPattern) {
++			candidates ??= extractCandidateStrings(effectiveArgs);
++			if (!matchesRulePattern(rule, candidates)) continue;
++			if (!hasQuestion) {
++				return {
++					block: true,
++					message: rule.message,
++					suggestedTool,
++				};
++			}
++		}
++
++		if (hasQuestion) {
++			judgedCandidates.push({ rule, question, suggestedTool });
++		}
++	}
++
++	if (judgedCandidates.length === 0) return { block: false };
++
++	const judge = typeof options.judge === "function" ? options.judge() : options.judge;
++	if (!judge) return { block: false };
++
++	const questions: Record<string, NoulQuestion> = {};
++	for (const [index, candidate] of judgedCandidates.entries()) {
++		questions[`q${index}`] = { type: "noul", instructions: candidate.question };
++	}
++
++	try {
++		const state = buildToolJudgmentState(
++			resolveEffectiveToolName(toolName, args, options.toolAliases),
++			effectiveArgs,
++		);
++		const { answers } = await judge.judge(
++			{ state, questions },
++			options.signal ? { signal: options.signal } : undefined,
++		);
++		for (const [index, candidate] of judgedCandidates.entries()) {
++			const threshold = candidate.rule.threshold ?? JUDGED_RULE_THRESHOLD;
++			const probability = answers[`q${index}`]?.noul ?? 0;
++			if (probability >= threshold) {
++				return {
++					block: true,
++					message: candidate.rule.message,
++					suggestedTool: candidate.suggestedTool,
++				};
++			}
++		}
++	} catch (error) {
++		if (options.signal?.aborted) throw error;
++		logger.debug("toolInterceptor judge failed", { tool: toolName, error: String(error) });
++	}
++
++	return { block: false };
++}

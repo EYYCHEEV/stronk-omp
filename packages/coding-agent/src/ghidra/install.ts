@@ -17,6 +17,8 @@ import { type DownloadTracker, trackDownload, withDownload } from "../downloads/
 import { ensureManagedVenv } from "../eval/py/venv";
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import { downloadFile } from "../downloads/file";
+import { installProgress } from "./install-status";
+export { ghidraInstallStatus } from "./install-status";
 import { ghidraHostSupported, ghidraNativesPlatform } from "./platform";
 
 /** Pinned release whose PyGhidra and Java APIs are supported by the worker. */
@@ -31,13 +33,8 @@ export const GHIDRA_RELEASE = {
 const READY_MARKER = ".omp-ready";
 const INSTALL_LOCK_OPTIONS = { retries: 3600, retryDelayMs: 1000 };
 const ARCHIVE_OPTIONS = { limits: { maxMemberSize: 512 * 1024 * 1024 } };
-let status: string | undefined;
 let nativesAttempted = false;
 
-/** Current first-use provisioning phase, including waits for another process's install lock. */
-export function ghidraInstallStatus(): string | undefined {
-	return status;
-}
 
 function unavailable(label: string, error: unknown): DisasmUnavailableError {
 	if (error instanceof DisasmUnavailableError) return error;
@@ -78,7 +75,7 @@ export async function hasDecompilerNatives(installDir: string): Promise<boolean>
 }
 
 async function verifyChecksum(file: string, expected: string, label: string): Promise<void> {
-	status = `verifying ${label} download`;
+	installProgress.status = `verifying ${label} download`;
 	const hasher = new Bun.CryptoHasher("sha256");
 	for await (const chunk of Bun.file(file).stream()) hasher.update(chunk);
 	if (hasher.digest("hex") !== expected.toLowerCase()) {
@@ -94,7 +91,7 @@ function downloadProgress(
 	return (loaded, total) => {
 		tracker.update({ loaded, total });
 		const received = (loaded / 1_000_000).toFixed(0);
-		status =
+		installProgress.status =
 			total === undefined
 				? `downloading ${label}: ${received} MB`
 				: `downloading ${label}: ${received}/${(total / 1_000_000).toFixed(0)} MB`;
@@ -106,7 +103,7 @@ async function installManagedGhidra(root: string, installDir: string): Promise<v
 	let temporary: string | undefined;
 	try {
 		await withDownload(`Ghidra ${GHIDRA_RELEASE.version}`, async tracker => {
-			status = `downloading Ghidra ${GHIDRA_RELEASE.version}`;
+			installProgress.status = `downloading Ghidra ${GHIDRA_RELEASE.version}`;
 			await downloadFile(
 				`https://github.com/NationalSecurityAgency/ghidra/releases/download/${GHIDRA_RELEASE.tag}/${GHIDRA_RELEASE.asset}`,
 				archive,
@@ -114,7 +111,7 @@ async function installManagedGhidra(root: string, installDir: string): Promise<v
 			);
 			tracker.update({ detail: "verifying checksum" });
 			await verifyChecksum(archive, GHIDRA_RELEASE.sha256, "Ghidra");
-			status = "extracting Ghidra";
+			installProgress.status = "extracting Ghidra";
 			tracker.update({ detail: "extracting" });
 			temporary = await fs.mkdtemp(path.join(root, ".extract-"));
 			await extractArchive({ path: archive, format: "zip" }, temporary, ARCHIVE_OPTIONS);
@@ -135,7 +132,7 @@ async function installManagedGhidra(root: string, installDir: string): Promise<v
 async function ensureManagedNatives(installDir: string, javaHome: string, root: string): Promise<void> {
 	if (nativesAttempted || (await hasDecompilerNatives(installDir))) return;
 	nativesAttempted = true;
-	status = "building Ghidra natives";
+	installProgress.status = "building Ghidra natives";
 	const tracker = trackDownload("Ghidra natives", { detail: "building" });
 	let exitCode: number | undefined;
 	let stderr = "";
@@ -166,7 +163,7 @@ async function ensureManagedNatives(installDir: string, javaHome: string, root: 
  * Only managed installs are modified or have their missing native decompiler built.
  */
 export async function ensureGhidraInstall(configured: string | undefined, javaHome: string): Promise<string> {
-	status = "locating Ghidra";
+	installProgress.status = "locating Ghidra";
 	try {
 		const explicit = configured?.trim();
 		if (explicit) {
@@ -185,7 +182,7 @@ export async function ensureGhidraInstall(configured: string | undefined, javaHo
 		const root = getGhidraDir();
 		const installDir = path.join(root, GHIDRA_RELEASE.dirName);
 		await fs.mkdir(root, { recursive: true });
-		status = "waiting for Ghidra installation lock";
+		installProgress.status = "waiting for Ghidra installation lock";
 		return await withFileLock(
 			path.join(root, "install"),
 			async () => {
@@ -203,7 +200,7 @@ export async function ensureGhidraInstall(configured: string | undefined, javaHo
 	} catch (error) {
 		throw unavailable("Ghidra", error);
 	} finally {
-		status = undefined;
+		installProgress.status = undefined;
 	}
 }
 
@@ -243,7 +240,7 @@ interface JdkRelease {
 async function latestJdkRelease(): Promise<JdkRelease> {
 	const os = process.platform === "darwin" ? "mac" : process.platform === "win32" ? "windows" : "linux";
 	const arch = process.arch === "arm64" ? "aarch64" : "x64";
-	status = "locating JDK 25 download";
+	installProgress.status = "locating JDK 25 download";
 	const response = await fetch(
 		`https://api.adoptium.net/v3/assets/latest/25/hotspot?architecture=${arch}&image_type=jdk&os=${os}&vendor=eclipse`,
 		{ headers: { "User-Agent": USER_AGENT }, signal: AbortSignal.timeout(30_000) },
@@ -272,7 +269,7 @@ async function latestJdkRelease(): Promise<JdkRelease> {
 
 /** Use JAVA_HOME when it is JDK 25+, otherwise provision and reuse a managed Temurin JDK 25. */
 export async function ensureJdk(): Promise<string> {
-	status = "locating JDK 25";
+	installProgress.status = "locating JDK 25";
 	try {
 		const environment = $env.JAVA_HOME?.trim();
 		if (environment && (await isSuitableJdk(environment))) return path.resolve(environment);
@@ -281,7 +278,7 @@ export async function ensureJdk(): Promise<string> {
 		const root = getGhidraDir();
 		const jdkRoot = path.join(root, "jdk");
 		await fs.mkdir(jdkRoot, { recursive: true });
-		status = "waiting for JDK installation lock";
+		installProgress.status = "waiting for JDK installation lock";
 		return await withFileLock(
 			path.join(root, "install"),
 			async () => {
@@ -293,14 +290,14 @@ export async function ensureJdk(): Promise<string> {
 				let temporary: string | undefined;
 				try {
 					return await withDownload("Temurin JDK 25", async tracker => {
-						status = "downloading JDK 25";
+						installProgress.status = "downloading JDK 25";
 						await downloadFile(release.url, archive, {
 							timeoutMs: 15 * 60_000,
 							onProgress: downloadProgress("JDK 25", tracker),
 						});
 						tracker.update({ detail: "verifying checksum" });
 						await verifyChecksum(archive, release.sha256, "JDK");
-						status = "extracting JDK 25";
+						installProgress.status = "extracting JDK 25";
 						tracker.update({ detail: "extracting" });
 						temporary = await fs.mkdtemp(path.join(root, ".jdk-extract-"));
 						await extractArchive(
@@ -330,13 +327,13 @@ export async function ensureJdk(): Promise<string> {
 	} catch (error) {
 		throw unavailable("JDK", error);
 	} finally {
-		status = undefined;
+		installProgress.status = undefined;
 	}
 }
 
 /** Provision a Python 3.10–3.13 venv using only an installation's bundled PyGhidra wheels. */
 export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
-	status = "locating PyGhidra wheels";
+	installProgress.status = "locating PyGhidra wheels";
 	try {
 		const dist = path.join(installDir, "Ghidra", "Features", "PyGhidra", "pypkg", "dist");
 		let wheels: string[];
@@ -349,7 +346,7 @@ export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
 		const wheel = wheels.find(name => /^pyghidra-(.+)-py3-none-any\.whl$/.test(name));
 		const version = wheel?.match(/^pyghidra-(.+)-py3-none-any\.whl$/)?.[1];
 		if (!version) throw new DisasmUnavailableError(`PyGhidra bundled wheel is missing: ${dist}`);
-		status = "installing PyGhidra (waiting for installation lock)";
+		installProgress.status = "installing PyGhidra (waiting for installation lock)";
 		const python = await withDownload(
 			"PyGhidra",
 			async tracker =>
@@ -364,7 +361,7 @@ export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
 					},
 					phase => {
 						if (phase === "download") {
-							status = "installing PyGhidra";
+							installProgress.status = "installing PyGhidra";
 							tracker.update({ detail: "installing bundled wheels" });
 						}
 					},
@@ -379,6 +376,6 @@ export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
 	} catch (error) {
 		throw unavailable("PyGhidra", error);
 	} finally {
-		status = undefined;
+		installProgress.status = undefined;
 	}
 }

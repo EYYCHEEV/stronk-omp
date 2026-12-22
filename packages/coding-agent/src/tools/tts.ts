@@ -15,9 +15,7 @@ import {
 import { prompt } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import type { ModelRegistry } from "../config/model-registry";
-import { resolveRoleChain, type RoleChainCandidate } from "../config/model-resolver";
-import { roleCandidatePool } from "../config/model-roles";
+import { resolveSpeechCandidates, XAI_BUILTIN_VOICES } from "../tts/candidates";
 import { settings, type Settings } from "../config/settings";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import ttsDescription from "../prompts/tools/tts.md" with { type: "text" };
@@ -27,10 +25,7 @@ import { ttsClient } from "../tts/tts-client";
 import { encodeWav } from "../tts/wav";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
 
-// Built-in voices per xAI Tier-1 docs (2026-05-16). xAI also accepts custom voice IDs,
-// so the schema does NOT enum-restrict voice_id; this constant drives the description and
-// the voices the shell's `say` matches by name.
-export const XAI_BUILTIN_VOICES = ["ara", "eve", "leo", "rex", "sal"] as const;
+export { resolveSpeechCandidates, XAI_BUILTIN_VOICES } from "../tts/candidates";
 
 type TtsCodec = "mp3" | "wav";
 
@@ -59,24 +54,6 @@ interface TtsToolDetails {
 	backend: "local-inference" | SpeechApi;
 }
 
-/** Resolve speech candidates while preserving every explicitly configured slot. */
-export function resolveSpeechCandidates(
-	settingsInstance: Settings,
-	modelRegistry: ModelRegistry,
-	wantsMp3: boolean,
-): RoleChainCandidate[] {
-	const pool = roleCandidatePool("speech", settingsInstance, modelRegistry);
-	const candidates = resolveRoleChain("speech", settingsInstance, pool);
-	if (!wantsMp3) return candidates;
-
-	const nonExplicit = candidates.filter(candidate => !candidate.explicit);
-	const cloudFirst = [
-		...nonExplicit.filter(candidate => candidate.model.api !== "local-inference"),
-		...nonExplicit.filter(candidate => candidate.model.api === "local-inference"),
-	];
-	let next = 0;
-	return candidates.map(candidate => (candidate.explicit ? candidate : cloudFirst[next++]!));
-}
 
 /**
  * `outputPath`, or its sibling ending in `.${codec}` when it names another

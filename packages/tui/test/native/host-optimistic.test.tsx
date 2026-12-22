@@ -227,9 +227,10 @@ describe("startHost in a plain terminal", () => {
 			),
 		}));
 		surface.focus(field);
-		const host = await launch(surface, stdin, { probeTimeoutMs: 50 }, () => {
-			stdin.emit("data", Buffer.from("hi"));
-			stdin.emit("data", Buffer.from(DA1 + DA1 + DA1));
+		let initial = "";
+		const host = await launch(surface, stdin, { probeTimeoutMs: 50, write: chunk => { initial += chunk; } }, () => {
+			expect(initial).toContain("\x1b[6n");
+			stdin.emit("data", Buffer.from("hi" + DA1.repeat(3) + "\x1b[7;4R"));
 		});
 		expect(host.native).toBe(false);
 		expect(text()).toBe("hi");

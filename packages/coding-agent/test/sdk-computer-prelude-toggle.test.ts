@@ -44,8 +44,8 @@ describe("AgentSession eval preludes", () => {
 		return { session, mock };
 	}
 
-	it("updates enabled preludes without registering browser or computer tools", async () => {
-		const settings = Settings.isolated({ "browser.enabled": false, ...QUIET });
+	it("starts browser off and independently updates preludes without standalone tools", async () => {
+		const settings = Settings.isolated(QUIET);
 		const { session } = await start(settings);
 		for (const tool of ["computer", "browser"]) {
 			expect(session.getAllToolNames()).not.toContain(tool);
