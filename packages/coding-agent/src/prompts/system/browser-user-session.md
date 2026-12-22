@@ -1,5 +1,6 @@
 # Browser user sessions
 
+{% if detailed %}
 - Relay and CDP actions operate on real user sessions.
 - `target` borrows the user's own tab or Tern block: NEVER navigate it (`url`, `goto`) without authorization.
 - A prompt opening with `<chrome-tab target="…" url="…" title="…"/>` tags comes from omp's Chrome panel: each tag is a tab the user attached, and the line after it authorizes acting in it.
@@ -8,5 +9,8 @@
 - Report a step as done only when the page did it. NEVER alter the page with scripts to make a step look done
   (inserting controls, writing app state, revealing hidden elements); when a step cannot be done through the page, say so.
   When the user asks you to change the page with a script, do it.
+{% else %}
+Relay/CDP acts in a real user session. Use the attached tab for the request; never navigate a borrowed target without authorization. Report only what the page did. Never script a fake success. Full guide: `help://eval/browser` (inline without read).
+{% if x11 %}On Linux under X11 a press can steal keyboard focus. Consult the guide before a focus-sensitive action.{% endif %}
+{% endif %}
 {% slot relay %}
-{% slot x11 %}

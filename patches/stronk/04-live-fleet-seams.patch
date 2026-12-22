@@ -1,0 +1,1986 @@
+diff --git a/packages/agent/src/agent.ts b/packages/agent/src/agent.ts
+index 92014b098f186a2d59cb226ce45de544539394bc..c6503a5c209471ee2af157b7b068f73b2e45c0d6 100644
+--- a/packages/agent/src/agent.ts
++++ b/packages/agent/src/agent.ts
+@@ -1480,6 +1480,9 @@ export class Agent {
+ 	 * {@link setBeforeModelCall}, the first gate installed while a run is in
+ 	 * flight takes effect on the next run.
+ 	 */
++	/** Session admission before a direct SDK prompt or a replay can append/dequeue input. */
++	beforeSessionWork?: (signal?: AbortSignal) => void | Promise<void>;
++
+ 	addBeforeModelCall(fn: AgentBeforeModelCall): () => void {
+ 		this.#additionalBeforeModelCalls.add(fn);
+ 		return () => {
+@@ -2017,6 +2020,8 @@ export class Agent {
+ 		imagesOrOptions?: ImageContent[] | AgentPromptOptions,
+ 		options?: AgentPromptOptions,
+ 	) {
++		const admission = this.beforeSessionWork?.();
++		if (admission) await admission;
+ 		if (this.#state.isStreaming) {
+ 			throw new AgentBusyError();
+ 		}
+@@ -2084,6 +2089,8 @@ export class Agent {
+ 	}
+ 
+ 	async #continue(signal?: AbortSignal, options?: AgentContinueOptions) {
++		const admission = this.beforeSessionWork?.(signal);
++		if (admission) await admission;
+ 		if (this.#state.isStreaming) {
+ 			throw new AgentBusyError();
+ 		}
+diff --git a/packages/ai/src/auth-storage.ts b/packages/ai/src/auth-storage.ts
+index 43632c0760c6974f49b91c07dfbd72aaab883dc4..915a9f1d5b54895b13d199419e1f4db050094e31 100644
+--- a/packages/ai/src/auth-storage.ts
++++ b/packages/ai/src/auth-storage.ts
+@@ -32,7 +32,7 @@ import { KeyCascade, KeyOverrides } from "./auth/cascade";
+ import { CredentialHealth } from "./auth/health";
+ import { OAuthAccounts } from "./auth/oauth";
+ import { AccountPolicies } from "./auth/policy";
+-import { CredentialPool } from "./auth/pool";
++import { CredentialPool, launchBound } from "./auth/pool";
+ import { OAuthRefresher } from "./auth/refresh";
+ import { ResetCredits } from "./auth/resets";
+ import { RateLimits } from "./auth/rotation";
+@@ -230,6 +230,11 @@ export class AuthStorage {
+ 	 * Legacy redirect for callers of the pre-namespace flat API (e.g. repo scripts).
+ 	 * @deprecated Use {@link AuthStorage.keys}`.get`.
+ 	 */
++	bindLaunchAccount(provider: string, id: number): void {
++		if (!(this.#backend instanceof LocalAuthStorageBackend)) throw new Error("--oauth-account requires a local credential owner");
++		this.#backend.bindLaunchAccount(provider, id);
++	}
++
+ 	getApiKey(provider: string, sessionId?: string, options?: AuthApiKeyOptions): Promise<string | undefined> {
+ 		return this.keys.get(provider, sessionId, options);
+ 	}
+@@ -301,7 +306,13 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
+ 		this.#policies.replace(config.accountPolicies, config.defaultReservePct, stored);
+ 	}
+ 
++	bindLaunchAccount(provider: string, id: number): void {
++		if (this.#overrides.has(provider)) throw new Error("--oauth-account conflicts with a configured key");
++		this.#modules.pool.bindLaunchAccount(provider, id);
++	}
++
+ 	async replaceStore(store: AuthCredentialStore, options: { sourceLabel?: string } = {}): Promise<void> {
++		if (launchBound()) throw new Error("Cannot replace the credential store during an account-bound launch");
+ 		const next = this.#compose(store, options.sourceLabel ?? this.#options.sourceLabel);
+ 		try {
+ 			await next.pool.reload();
+diff --git a/packages/ai/src/auth/affinity.ts b/packages/ai/src/auth/affinity.ts
+index d8a443090ded1b0c37040376535a916de449fa91..276cf212991075ed2b237f0e9f3a10ff5ad5b8c0 100644
+--- a/packages/ai/src/auth/affinity.ts
++++ b/packages/ai/src/auth/affinity.ts
+@@ -1,3 +1,4 @@
++import { launchBound } from "./pool";
+ import { logger } from "@oh-my-pi/pi-utils";
+ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+ import { getEnvApiKey } from "../env-api-key";
+@@ -94,7 +95,7 @@ export class SessionAffinity implements SessionsApi {
+ 
+ 	/** True when {@link restrict} limits `sessionId` for `provider`. */
+ 	isRestricted(provider: string, sessionId: string | undefined): boolean {
+-		return sessionId !== undefined && this.#restrictions.get(provider)?.has(sessionId) === true;
++		return launchBound(provider) || (sessionId !== undefined && this.#restrictions.get(provider)?.has(sessionId) === true);
+ 	}
+ 
+ 	/**
+diff --git a/packages/ai/src/auth/cascade.ts b/packages/ai/src/auth/cascade.ts
+index 56c536c470913023d0f0547fc773e2b9c92c9255..657f8ff0871a952a6f42c742ee0c46e26ccc7e98 100644
+--- a/packages/ai/src/auth/cascade.ts
++++ b/packages/ai/src/auth/cascade.ts
+@@ -1,3 +1,4 @@
++import { launchBound } from "./pool";
+ import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+ import { $env, $envExact, logger } from "@oh-my-pi/pi-utils";
+ import {
+@@ -93,6 +94,7 @@ export class KeyOverrides {
+ 	 * Used for CLI --api-key flag.
+ 	 */
+ 	setRuntime(provider: string, apiKey: string): void {
++		if (launchBound(provider)) throw new Error("--oauth-account conflicts with --api-key for this provider");
+ 		this.#runtimeOverrides.set(provider, apiKey);
+ 	}
+ 
+@@ -119,6 +121,7 @@ export class KeyOverrides {
+ 	 * resolves to its literal text) cannot shadow the key the user logged in with.
+ 	 */
+ 	setConfig(provider: string, apiKeyConfig: string, options?: { fallback?: boolean }): void {
++		if (launchBound(provider) && !options?.fallback) throw new Error("--oauth-account conflicts with a configured key for this provider");
+ 		if (options?.fallback) {
+ 			this.#configOverrides.delete(provider);
+ 			this.#configFallbacks.set(provider, apiKeyConfig);
+@@ -539,6 +542,7 @@ export class KeyCascade implements KeysApi {
+ 		// A provider turned off in its auth rules is reached by no key source:
+ 		// runtime, models.yml, stored, env or broker.
+ 		if (providerPauseReason(provider) !== undefined) return undefined;
++		if (launchBound(provider) && this.#deps.overrides.has(provider)) throw new Error("--oauth-account conflicts with a configured key");
+ 		const restricted = this.#deps.affinity.isRestricted(provider, sessionId);
+ 		// Runtime override takes highest priority
+ 		const runtimeKey = restricted ? undefined : this.#deps.overrides.runtimeKey(provider);
+diff --git a/packages/ai/src/auth/pool.ts b/packages/ai/src/auth/pool.ts
+index ad46c63bd008123f6ff7ca7ca313ac8dde40a60e..92f2ade437a8f0d15b22e6c75c94e123a4c434e9 100644
+--- a/packages/ai/src/auth/pool.ts
++++ b/packages/ai/src/auth/pool.ts
+@@ -1,7 +1,7 @@
+ import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+ import { providerPauseReason, providerPauseRevision } from "../registry/oauth";
+ import { logger } from "@oh-my-pi/pi-utils";
+-import { credentialDataMatches, resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
++import { SqliteAuthCredentialStore, credentialDataMatches, resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
+ import type { BlockStoreHealth } from "./blocks";
+ import type { AccountPolicies } from "./policy";
+ import type { CredentialSources } from "./sources";
+@@ -24,6 +24,12 @@ import type {
+ } from "./types";
+ import type { UsageCredential } from "../usage";
+ 
++// Immutable for the lifetime of the launch. Other AuthStorage instances must not widen it.
++let launchAccount: { provider: string; id: number; store: string | object } | undefined;
++export function launchBound(provider?: string): boolean {
++	return launchAccount !== undefined && (provider === undefined || launchAccount.provider === provider);
++}
++
+ const OAUTH_BEARER_FINGERPRINT_HISTORY_LIMIT = 8;
+ const MAX_PENDING_DISABLED_EVENTS = 32;
+ 
+@@ -110,6 +116,7 @@ export class CredentialPool implements CredentialsApi {
+ 	#loaded: Map<string, StoredCredential[]> = new Map();
+ 	/** {@link providerPauseRevision} `#data` was filtered against. */
+ 	#pauseRevision = providerPauseRevision();
++	#binding = launchAccount;
+ 	/** Recent bearer fingerprints resolved for each durable OAuth row; used only for delayed usage-limit attribution. */
+ 	#oauthBearerFingerprints: Map<string, Map<number, string[]>> = new Map();
+ 	#credentialDisabledListeners: Set<(event: CredentialDisabledEvent) => void | Promise<void>> = new Set();
+@@ -357,6 +364,18 @@ export class CredentialPool implements CredentialsApi {
+ 	 * @param provider - Provider name (e.g., "anthropic", "openai")
+ 	 * @returns Array of stored credentials, empty if none exist
+ 	 */
++	bindLaunchAccount(provider: string, id: number): void {
++		if (!(this.#store instanceof SqliteAuthCredentialStore)) throw new Error("--oauth-account requires a local SQLite credential store");
++		const store = this.#store.accountStoreIdentity;
++		const row = this.#store.listAuthCredentials(provider).find(row => row.id === id);
++		if (row?.credential.type !== "oauth" || row.disabledCause || providerPauseReason(provider) !== undefined)
++			throw new Error("--oauth-account does not name an active OAuth account");
++		if (launchAccount && (launchAccount.provider !== provider || launchAccount.id !== id || launchAccount.store !== store))
++			throw new Error("--oauth-account cannot change during a launch");
++		launchAccount ??= { provider, id, store };
++		this.#syncPause();
++	}
++
+ 	entries(provider: string): StoredCredential[] {
+ 		this.#syncPause();
+ 		return this.#data.get(provider) ?? [];
+@@ -388,14 +407,17 @@ export class CredentialPool implements CredentialsApi {
+ 	 */
+ 	#syncPause(): void {
+ 		const revision = providerPauseRevision();
+-		if (revision === this.#pauseRevision) return;
++		if (revision === this.#pauseRevision && this.#binding === launchAccount) return;
++		this.#binding = launchAccount;
+ 		this.#pauseRevision = revision;
+ 		for (const [provider, stored] of this.#loaded) this.#cache(provider, stored);
+ 	}
+ 
+ 	/** Caches `stored` for `provider` unless it is paused, bumping the generation on change. */
+ 	#cache(provider: string, stored: StoredCredential[], localMutation = true): void {
+-		const credentials = providerPauseReason(provider) === undefined ? stored : [];
++		const binding = launchAccount;
++		const credentials = providerPauseReason(provider) !== undefined ? [] : binding?.provider === provider
++			? stored.filter(row => this.#store instanceof SqliteAuthCredentialStore && this.#store.accountStoreIdentity === binding.store && row.id === binding.id && row.credential.type === "oauth") : stored;
+ 		const current = this.#data.get(provider) ?? [];
+ 		if (storedCredentialArraysEqual(current, credentials)) return;
+ 		const trackedBearerFingerprints = this.#oauthBearerFingerprints.get(provider);
+diff --git a/packages/ai/src/auth/refresh.ts b/packages/ai/src/auth/refresh.ts
+index b914996d75cb53484be2819d42d321fd413bf68a..9f5168945e5a4644b854802a57e98c2a84e1bf02 100644
+--- a/packages/ai/src/auth/refresh.ts
++++ b/packages/ai/src/auth/refresh.ts
+@@ -480,7 +480,10 @@ export class OAuthRefresher {
+ 			rows.map(row => ({ id: row.id, credential: row.credential })),
+ 		);
+ 		const row = rows.find(
+-			entry => entry.credential.type === "oauth" && (credentialId === undefined || entry.id === credentialId),
++			entry =>
++				this.#deps.pool.entries(provider).some(visible => visible.id === entry.id) &&
++				entry.credential.type === "oauth" &&
++				(credentialId === undefined || entry.id === credentialId),
+ 		);
+ 		if (row?.credential.type !== "oauth") {
+ 			return { settled: { credential: undefined, refreshed: false, removed: false } };
+diff --git a/packages/ai/src/auth/select.ts b/packages/ai/src/auth/select.ts
+index 43cfae47579f28abcf3a033cedb739372e50e703..4f5b5ae93ad53c0eb11993042ad363b23077449c 100644
+--- a/packages/ai/src/auth/select.ts
++++ b/packages/ai/src/auth/select.ts
+@@ -17,7 +17,7 @@ import {
+ 	type CredentialBlocks,
+ } from "./blocks";
+ import type { AccountPolicies } from "./policy";
+-import { authCredentialEquals, type CredentialPool } from "./pool";
++import { authCredentialEquals, launchBound, type CredentialPool } from "./pool";
+ import {
+ 	orderUsageRankedCandidates,
+ 	planPriority,
+@@ -1194,6 +1194,7 @@ export class CredentialSelector {
+ 
+ 		let checkPoolExhaustion = this.#deps.affinity.isRestricted(provider, sessionId);
+ 		for (const pass of passes) {
++			if (pass.allowBlocked && launchBound(provider)) break;
+ 			if (pass.allowBlocked && checkPoolExhaustion) {
+ 				checkPoolExhaustion = false;
+ 				const reason = this.#deps.blocks.describeOrgPolicyPoolExhaustion(
+@@ -1256,7 +1257,8 @@ export class CredentialSelector {
+ 			provider,
+ 			latestRows.map(row => ({ id: row.id, credential: row.credential })),
+ 		);
+-		return latestRows;
++		const allowed = new Set(this.#deps.pool.entries(provider).map(row => row.id));
++		return latestRows.filter(row => allowed.has(row.id));
+ 	}
+ 
+ 	/** Point `selection` at row `credentialId` in `latestRows`; false when it is gone or no longer OAuth. */
+diff --git a/packages/ai/src/auth/sqlite-credential-store.ts b/packages/ai/src/auth/sqlite-credential-store.ts
+index 439d746dc8b0f711c4a61887efbf03df2f413f82..bc99e58f67d8a582440f824ef75f7263f8a43fd7 100644
+--- a/packages/ai/src/auth/sqlite-credential-store.ts
++++ b/packages/ai/src/auth/sqlite-credential-store.ts
+@@ -513,6 +513,8 @@ export interface SqliteAuthCredentialStoreOptions {
+  */
+ export class SqliteAuthCredentialStore implements AuthCredentialStore {
+ 	#db: Database;
++	/** Durable OAuth row ids belong to one database, not just a provider name. */
++	readonly accountStoreIdentity: string | object;
+ 	readonly #borrowConnection: boolean;
+ 	readonly #statements: Statement[] = [];
+ 	#cipher: CredentialCipher | undefined;
+@@ -564,6 +566,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
+ 
+ 	constructor(db: Database, options: SqliteAuthCredentialStoreOptions = {}) {
+ 		this.#db = db;
++		this.accountStoreIdentity = db.filename && db.filename !== ":memory:" ? path.resolve(db.filename) : db;
+ 		this.#borrowConnection = options.borrowConnection === true;
+ 		this.#cipher = options.cipher;
+ 		this.#sealedIdentityKeysPending = options.cipher === undefined;
+diff --git a/packages/ai/src/auth/usage.ts b/packages/ai/src/auth/usage.ts
+index 9f1e8487bf608de8b5f04a827a487bce6c0e4bc5..53e35eb45fb907c3fb004cc2f287fb94128d8815 100644
+--- a/packages/ai/src/auth/usage.ts
++++ b/packages/ai/src/auth/usage.ts
+@@ -1,3 +1,4 @@
++import { launchBound } from "./pool";
+ import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+ import {
+ 	discoverGitHubCopilotAccount,
+@@ -886,6 +887,7 @@ export class UsageService implements UsageApi {
+ 			const configKey = this.#deps.overrides.configKey(providerId);
+ 			const oauthTokenEnv = authPolicyFor(providerId)?.oauthTokenEnv;
+ 			let entries = this.#deps.pool.entries(providerId);
++			if (launchBound(providerId) && (!entries.length || runtimeKey || configKey !== undefined)) continue;
+ 			if (entries.length > 0 && !runtimeKey && configKey === undefined) {
+ 				const dedupedEntries = await this.#deps.pool.pruneDuplicates(providerId, entries);
+ 				if (dedupedEntries.length !== entries.length) {
+@@ -939,7 +941,7 @@ export class UsageService implements UsageApi {
+ 					hasUsableStoredOAuthCredential = true;
+ 				}
+ 				const oauthToken = $pickenv(...oauthTokenEnv);
+-				if (!hasUsableStoredOAuthCredential && oauthToken) {
++				if (!launchBound(providerId) && !hasUsableStoredOAuthCredential && oauthToken) {
+ 					const request = usageRequest(provider, { type: "oauth", accessToken: oauthToken }, baseUrl);
+ 					if (!providerImpl.supports || providerImpl.supports(request)) requests.push(request);
+ 				}
+diff --git a/packages/coding-agent/src/cli.ts b/packages/coding-agent/src/cli.ts
+index c9a46681bfd64505aca0112fa5affaa3f266712b..899bb9ed4d1ce475ebae06a59e7bf1485720a6c1 100755
+--- a/packages/coding-agent/src/cli.ts
++++ b/packages/coding-agent/src/cli.ts
+@@ -1,4 +1,5 @@
+ #!/usr/bin/env bun
++import { denyEvaluationIngress } from "@oh-my-pi/pi-utils";
+ // Strip macOS malloc-stack-logging vars in the parent entrypoint, before any
+ // subprocess/worker spawn. libmalloc reads MallocStackLogging /
+ // MallocStackLoggingNoCompact during malloc bootstrap (pre-main) in every child
+@@ -531,6 +532,7 @@ function canRestartFromTerminal(argv: string[]): boolean {
+ 
+ /** Run the CLI with the given argv (no `process.argv` prefix). */
+ export async function runCli(argv: string[]): Promise<void> {
++	denyEvaluationIngress("unattested CLI startup");
+ 	// `omp zsh|bash|sh [args...]`: the whole argv belongs to the shell (`--help`,
+ 	// `--profile`, `-c` included), so it dispatches before profile bootstrap,
+ 	// prepaint, network setup and the command table.
+diff --git a/packages/coding-agent/src/cli/args.ts b/packages/coding-agent/src/cli/args.ts
+index f0dca3de1c396f1c16845bb1ad1ca91c4d7eec29..1b98e3cff9b657dc1e2729a34e7d10cf9ef4e957 100644
+--- a/packages/coding-agent/src/cli/args.ts
++++ b/packages/coding-agent/src/cli/args.ts
+@@ -28,6 +28,7 @@ export type Mode = "text" | "json" | "rpc" | "acp" | "rpc-ui";
+ 
+ export interface Args extends TableFlagFields {
+ 	profile?: string;
++	oauthAccount?: { provider: string; credentialId: number };
+ 	alias?: string;
+ 	/** Objective for a fresh interactive goal session. */
+ 	goal?: string;
+diff --git a/packages/coding-agent/src/cli/flag-tables.ts b/packages/coding-agent/src/cli/flag-tables.ts
+index 591f348745153a1e0799cc8474601d827ea3513d..2bde11e40110ef3cd791da13117b5ab18af85722 100644
+--- a/packages/coding-agent/src/cli/flag-tables.ts
++++ b/packages/coding-agent/src/cli/flag-tables.ts
+@@ -211,6 +211,11 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
+ 	...settersFor(LIST_FIELDS, field => (result, value) => {
+ 		(result[field] ??= []).push(value);
+ 	}),
++	"--oauth-account": assign("oauthAccount", value => {
++		const match = /^([a-z0-9][a-z0-9._-]*):([1-9]\d*)$/i.exec(value.trim());
++		if (!match || !Number.isSafeInteger(Number(match[2]))) throw new CliUsageError("--oauth-account expects <provider>:<positive row id>");
++		return { provider: match[1]!.toLowerCase(), credentialId: Number(match[2]) };
++	}),
+ 	"--mode": oneOf("mode", MODES),
+ 	"--goal": assign("goal", value => {
+ 		if (!value.trim()) throw new CliUsageError("--goal requires a non-empty objective.");
+diff --git a/packages/coding-agent/src/eval/executor-base.ts b/packages/coding-agent/src/eval/executor-base.ts
+index 18c20e639acc36effc6b62a3654211606021a049..5f84e2590a3f95ce1151c8778a04e1748352370b 100644
+--- a/packages/coding-agent/src/eval/executor-base.ts
++++ b/packages/coding-agent/src/eval/executor-base.ts
+@@ -1,3 +1,4 @@
++import { denyEvaluationIngress } from "@oh-my-pi/pi-utils";
+ import { logger, toError } from "@oh-my-pi/pi-utils";
+ import { Settings } from "../config/settings";
+ import {
+@@ -552,6 +553,7 @@ export async function executeWithKernelBase<
+ 	TOptions extends KernelExecutorBaseOptions,
+ 	TEnv extends KernelEnvPatch = Record<string, string | null>,
+ >(params: ExecuteWithKernelBaseParams<TOptions, TEnv>): Promise<KernelExecutionResult> {
++	denyEvaluationIngress("raw kernel evaluation");
+ 	const {
+ 		kernel,
+ 		code,
+diff --git a/packages/coding-agent/src/eval/js/executor.ts b/packages/coding-agent/src/eval/js/executor.ts
+index 181e72efac5897157851ce78788124b5770d4831..33cac58678afab8c3faf6c0dae6e569451f5cbc6 100644
+--- a/packages/coding-agent/src/eval/js/executor.ts
++++ b/packages/coding-agent/src/eval/js/executor.ts
+@@ -1,3 +1,4 @@
++import { denyEvaluationIngress } from "@oh-my-pi/pi-utils";
+ import { type ArtifactAllocator, OutputSink } from "../../tools/streaming-output";
+ import type { ToolSession } from "../../tools";
+ import { formatTimeoutNotice } from "../../tools/details/bash";
+@@ -90,6 +91,7 @@ function formatPackageInstallTimeoutAnnotation(installDeadlineReached: boolean):
+ }
+ 
+ export async function executeJs(code: string, options: JsExecutorOptions): Promise<EvalCellResult> {
++	denyEvaluationIngress("JavaScript evaluation");
+ 	const display = new DisplayOutputCollector();
+ 	const displayOutputs = display.outputs;
+ 	const outputSink = new OutputSink({
+diff --git a/packages/coding-agent/src/eval/py/executor.ts b/packages/coding-agent/src/eval/py/executor.ts
+index daaef2ac93ce62d8796fe96532799683fe1b0ecf..690ec8b5fbc1a18fe6a6c7a544edb84090098b3b 100644
+--- a/packages/coding-agent/src/eval/py/executor.ts
++++ b/packages/coding-agent/src/eval/py/executor.ts
+@@ -1,3 +1,4 @@
++import { denyEvaluationIngress } from "@oh-my-pi/pi-utils";
+ import * as fs from "node:fs";
+ import * as path from "node:path";
+ 
+@@ -584,6 +585,7 @@ export async function executePythonWithKernel(
+ }
+ 
+ export async function executePython(code: string, options?: PythonExecutorOptions): Promise<PythonResult> {
++	denyEvaluationIngress("Python evaluation");
+ 	const cwd = normalizeKernelSessionCwd(options?.cwd ?? getProjectDir());
+ 	const deadlineMs = getExecutionDeadlineMs(options);
+ 	// What the cell's Python writes is recorded as the agent's edits.
+diff --git a/packages/coding-agent/src/extensibility/extensions/loader.ts b/packages/coding-agent/src/extensibility/extensions/loader.ts
+index fede44cd9d328ef25db5057ddda817f0be1d0e19..0b3e8779120b5ab440a3405618d373b3592197ee 100644
+--- a/packages/coding-agent/src/extensibility/extensions/loader.ts
++++ b/packages/coding-agent/src/extensibility/extensions/loader.ts
+@@ -1,3 +1,4 @@
++import type { RuntimeRequirementDeclaration, SessionPersistenceReceipt } from "../../session/runtime-requirements";
+ /**
+  * Extension loader - loads TypeScript extension modules using native Bun import.
+  */
+@@ -20,6 +21,7 @@ import { type KeyId } from "../../config/keybindings/key-id";
+ import { hasFsCode, isEacces, isEnoent, logger } from "@oh-my-pi/pi-utils";
+ import { type ExtensionModule, extensionModuleCapability } from "../../capability/extension-module";
+ import { type Hook, hookCapability } from "../../capability/hook";
++import { STATUS_LINE_SEGMENT_IDS } from "../../config/status-line-schema";
+ import { isServiceTierFamily, isServiceTierForFamily } from "../../config/service-tier";
+ import { loadCapability } from "../../discovery";
+ import { getExtensionNameFromPath } from "../../discovery/helpers";
+@@ -50,6 +52,7 @@ import type {
+ 	ExtensionContext,
+ 	ExtensionFactory,
+ 	ExtensionRuntime as IExtensionRuntime,
++	ExtensionStatusSegmentDefinition,
+ 	LoadExtensionsResult,
+ 	MessageRenderer,
+ 	PreparedExtension,
+@@ -65,6 +68,40 @@ import type {
+ 
+ installLegacyPiSpecifierShim();
+ 
++type Origin = Readonly<{ path: string; sha256: string }>;
++const importedOrigins = new WeakMap<ExtensionFactory, Origin>();
++const ambiguousFactories = new WeakSet<ExtensionFactory>();
++const preparedOrigins = new WeakMap<PreparedExtension, Origin & { factory: ExtensionFactory }>();
++const activeOrigins = new WeakMap<Extension, Origin>();
++const entryDigest = async (file: string) => new Bun.CryptoHasher("sha256").update(await Bun.file(file).arrayBuffer()).digest("hex");
++
++export async function runtimeOrigin(extension: Extension): Promise<Origin | undefined> {
++	const origin = activeOrigins.get(extension);
++	if (!origin || extension.resolvedPath !== origin.path) return undefined;
++	try {
++		return (await entryDigest(origin.path)) === origin.sha256 && activeOrigins.get(extension) === origin ? origin : undefined;
++	} catch { return undefined; }
++}
++const extensionBuses = new WeakMap<Extension, EventBus>();
++const segmentOwners = new WeakMap<IExtensionRuntime, Set<string>>();
++
++function disposeRegistrations(extension: Extension, runtime: IExtensionRuntime): void {
++	const bus = extensionBuses.get(extension);
++	if (!bus) return;
++	activeOrigins.delete(extension);
++	extensionBuses.delete(extension);
++	bus.disposeSubscriptions(extension);
++	for (const registration of extension.statusSegments?.values() ?? []) {
++		segmentOwners.get(runtime)?.delete(registration.definition.id);
++		registration.disposeUI?.();
++	}
++	extension.statusSegments?.clear();
++}
++
++export function disposeLoadedExtensions(result: Pick<LoadExtensionsResult, "extensions" | "runtime">): void {
++	for (const extension of result.extensions) disposeRegistrations(extension, result.runtime);
++}
++
+ type HandlerFn = (...args: unknown[]) => Promise<unknown>;
+ type LoadedExtensionModule = ExtensionFactory | { default?: ExtensionFactory };
+ 
+@@ -230,6 +267,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
+ 		private readonly cwd: string,
+ 		public readonly events: EventBus,
+ 	) {
++		extensionBuses.set(extension, events);
+ 		// Extensions destructure `pi.on` or forward API methods as callbacks, so every
+ 		// prototype method must keep its receiver when detached. Walk the prototype
+ 		// rather than listing methods: a new method is bound without touching this.
+@@ -309,6 +347,35 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
+ 		this.extension.messageRenderers.set(customType, renderer as MessageRenderer);
+ 	}
+ 
++	registerStatusSegment(definition: ExtensionStatusSegmentDefinition): () => void {
++		if (!extensionBuses.has(this.extension)) throw new Error("Extension has been disposed");
++		let ids = segmentOwners.get(this.runtime);
++		if (!ids) segmentOwners.set(this.runtime, ids = new Set());
++		if (ids.has(definition.id) || STATUS_LINE_SEGMENT_IDS.some(id => id === definition.id)) {
++			throw new Error(`Duplicate or reserved status segment: ${definition.id}`);
++		}
++		const key = `${this.extension.path}:${definition.id}`;
++		const entries = this.extension.statusSegments ??= new Map();
++		const registration = { definition, disposeUI: this.runtime.statusUI?.registerStatusSegment?.(key, definition) };
++		entries.set(key, registration);
++		ids.add(definition.id);
++		return () => {
++			if (entries.get(key) !== registration) return;
++			entries.delete(key);
++			ids.delete(definition.id);
++			registration.disposeUI?.();
++		};
++	}
++
++	requireRuntime(declaration: RuntimeRequirementDeclaration): Promise<SessionPersistenceReceipt> {
++		if (!this.runtime.bindRuntimeRequirement) throw new Error("This extension host cannot persist a runtime requirement");
++		return this.runtime.bindRuntimeRequirement(this.extension, declaration);
++	}
++
++	requestStatusLineRender(): void {
++		if (extensionBuses.has(this.extension)) this.runtime.statusUI?.requestStatusLineRender?.();
++	}
++
+ 	registerAssistantThinkingRenderer(renderer: AssistantThinkingRenderer): void {
+ 		this.extension.assistantThinkingRenderers.push(renderer);
+ 	}
+@@ -407,6 +474,11 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
+ 		return this.runtime.flagValues.get(name);
+ 	}
+ 
++	sendMessageWithReceipt(...args: Parameters<ExtensionAPI["sendMessageWithReceipt"]>) {
++		if (!this.runtime.sendMessageWithReceipt) throw new ExtensionRuntimeNotInitializedError();
++		return this.runtime.sendMessageWithReceipt(...args);
++	}
++
+ 	sendMessage<T = unknown>(
+ 		message: CustomMessagePayload<T>,
+ 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
+@@ -514,14 +586,16 @@ function createExtension(extensionPath: string, resolvedPath: string): Extension
+  */
+ async function runExtensionFactory(
+ 	factory: ExtensionFactory,
+-	api: ExtensionAPI,
++	api: ConcreteExtensionAPI,
+ 	runtime: IExtensionRuntime,
++	extension: Extension,
+ ): Promise<void> {
+ 	const providerRegistrationCheckpoint = [...runtime.pendingProviderRegistrations];
+ 
+ 	try {
+-		await factory(api);
++		await api.events.runWithSubscriptionOwner(extension, () => factory(api));
+ 	} catch (error) {
++		disposeRegistrations(extension, runtime);
+ 		runtime.pendingProviderRegistrations.splice(
+ 			0,
+ 			runtime.pendingProviderRegistrations.length,
+@@ -535,6 +609,7 @@ async function runExtensionFactory(
+ export async function importExtensionModule(extensionPath: string, cwd: string): Promise<PreparedExtension> {
+ 	const resolvedPath = resolvePath(extensionPath, cwd);
+ 	try {
++		const digest = await entryDigest(resolvedPath);
+ 		const module = (await withHostGuard(() => loadLegacyPiModule(resolvedPath))) as LoadedExtensionModule;
+ 		const factory = getExtensionFactory(module);
+ 
+@@ -547,7 +622,15 @@ export async function importExtensionModule(extensionPath: string, cwd: string):
+ 			};
+ 		}
+ 
+-		return { path: extensionPath, factory, resolvedPath, error: null };
++		const prepared = { path: extensionPath, factory, resolvedPath, error: null };
++		const prior = importedOrigins.get(factory);
++		if (digest !== await entryDigest(resolvedPath) || (prior && (prior.path !== resolvedPath || prior.sha256 !== digest))) ambiguousFactories.add(factory);
++		if (!ambiguousFactories.has(factory)) {
++			const origin = Object.freeze({ path: resolvedPath, sha256: digest });
++			importedOrigins.set(factory, origin);
++			preparedOrigins.set(prepared, { ...origin, factory });
++		}
++		return prepared;
+ 	} catch (err) {
+ 		const message = err instanceof Error ? err.message : String(err);
+ 		return { path: extensionPath, factory: null, resolvedPath, error: `Failed to load extension: ${message}` };
+@@ -568,8 +651,12 @@ async function bindExtension(
+ 	try {
+ 		const extension = createExtension(extensionPath, imported.resolvedPath);
+ 		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
+-		await withHostGuard(() => runExtensionFactory(factory, api, runtime));
++		await withHostGuard(() => runExtensionFactory(factory, api, runtime, extension));
+ 
++		const origin = preparedOrigins.get(imported);
++		if (origin && origin.factory === factory && origin.path === extension.resolvedPath && !ambiguousFactories.has(factory)) {
++			activeOrigins.set(extension, Object.freeze({ path: origin.path, sha256: origin.sha256 }));
++		}
+ 		return { extension, error: null };
+ 	} catch (err) {
+ 		const message = err instanceof Error ? err.message : String(err);
+@@ -589,7 +676,7 @@ export async function loadExtensionFromFactory(
+ ): Promise<Extension> {
+ 	const extension = createExtension(name, name);
+ 	const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
+-	await runExtensionFactory(factory, api, runtime);
++	await runExtensionFactory(factory, api, runtime, extension);
+ 	return extension;
+ }
+ 
+diff --git a/packages/coding-agent/src/extensibility/extensions/runner.ts b/packages/coding-agent/src/extensibility/extensions/runner.ts
+index 1ba2b97083d1af952f2fbe3a5dea6d1b2affd425..cbefe7816b6a0bcdb7ba1b12b67e50d8e21df137 100644
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -677,7 +677,7 @@ export class ExtensionRunner {
+ 	#skillsView(): readonly Readonly<Skill>[] {
+ 		return this.#getSkillsFn().map(readonlySkillCopy);
+ 	}
+-	#setSkillHiddenFn: ExtensionContextActions["setSkillHidden"] = async () => {};
++	#setSkillHiddenFn: NonNullable<ExtensionContextActions["setSkillHidden"]> = async () => {};
+ 	#getContextBreakdownFn: () => Promise<ContextBreakdown | undefined> = async () => undefined;
+ 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
+ 	#startLiveFn?: ExtensionContextActions["startLive"];
+@@ -1047,6 +1047,8 @@ export class ExtensionRunner {
+ 	): void {
+ 		// Copy actions into the shared runtime (all extension APIs reference this)
+ 		this.runtime.sendMessage = actions.sendMessage;
++		this.runtime.bindRuntimeRequirement = actions.bindRuntimeRequirement;
++		this.runtime.sendMessageWithReceipt = actions.sendMessageWithReceipt;
+ 		this.runtime.sendUserMessage = actions.sendUserMessage;
+ 		this.runtime.appendEntry = actions.appendEntry;
+ 		this.runtime.getActiveTools = actions.getActiveTools;
+@@ -1086,8 +1088,8 @@ export class ExtensionRunner {
+ 		this.#getContextUsageFn = contextActions.getContextUsage;
+ 		this.#compactFn = contextActions.compact;
+ 		this.#getSystemPromptFn = contextActions.getSystemPrompt;
+-		this.#getSkillsFn = contextActions.getSkills;
+-		this.#setSkillHiddenFn = contextActions.setSkillHidden;
++		this.#getSkillsFn = contextActions.getSkills ?? (() => []);
++		this.#setSkillHiddenFn = contextActions.setSkillHidden ?? (async () => { throw new Error("This host cannot change skill visibility"); });
+ 		this.#getContextBreakdownFn = contextActions.getContextBreakdown ?? (async () => undefined);
+ 		this.#runEphemeralTurnFn = contextActions.runEphemeralTurn;
+ 		this.#startLiveFn = contextActions.startLive;
+@@ -1108,6 +1110,13 @@ export class ExtensionRunner {
+ 			uiContext && this.#trackUserWait
+ 				? trackUserWaits(uiContext, this.#trackUserWait)
+ 				: (uiContext ?? noOpUIContext);
++		this.runtime.statusUI = this.#uiContext;
++		for (const ext of this.getLoadedExtensions()) {
++			for (const [key, registration] of ext.statusSegments ?? []) {
++				registration.disposeUI?.();
++				registration.disposeUI = this.#uiContext.registerStatusSegment?.(key, registration.definition);
++			}
++		}
+ 		this.#ownedUi.clear();
+ 		this.#mode = mode;
+ 		this.#initialized = true;
+diff --git a/packages/coding-agent/src/extensibility/extensions/types.ts b/packages/coding-agent/src/extensibility/extensions/types.ts
+index 4ee39eadbe680cff518c2072b232d62eaa28dcad..00d1f848b4419a7ea0171ef3a0e81b00b0783b00 100644
+--- a/packages/coding-agent/src/extensibility/extensions/types.ts
++++ b/packages/coding-agent/src/extensibility/extensions/types.ts
+@@ -1,3 +1,4 @@
++import type { RuntimeRequirementDeclaration, SessionPersistenceReceipt } from "../../session/runtime-requirements";
+ /**
+  * Extension system types.
+  *
+@@ -113,7 +114,7 @@ import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/age
+ import type { ExtensionAgentAccess } from "./agent-run";
+ import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
+ import type { CompactMode } from "../../session/compaction";
+-import type { CustomMessagePayload } from "../../session/messages";
++import type { CustomMessagePayload, MessageAdmission } from "../../session/messages";
+ import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
+ import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
+ import type { TodoOperation, TodoPhase } from "../../tools/details/todo";
+@@ -122,6 +123,7 @@ import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../
+ import type { EventBus } from "../../utils/event-bus";
+ import type {
+ 	AgentEndEvent,
++	AgentActivityStateEvent,
+ 	AgentStartEvent,
+ 	AutoCompactionEndEvent,
+ 	AutoCompactionStartEvent,
+@@ -150,6 +152,7 @@ import type {
+ 	SessionCompactingResult,
+ 	SessionEvent,
+ 	SessionShutdownEvent,
++	SessionReadyEvent,
+ 	SessionStartEvent,
+ 	SessionStopEvent,
+ 	SessionStopEventResult,
+@@ -537,6 +540,8 @@ export interface ExtensionUIContext {
+ 
+ 	/** Set status text in the footer/status bar. Pass undefined to clear. */
+ 	setStatus(key: string, text: string | undefined): void;
++	registerStatusSegment?(key: string, definition: ExtensionStatusSegmentDefinition): () => void;
++	requestStatusLineRender?(): void;
+ 
+ 	/** Set the working/loading message shown during streaming. Call with no argument to restore default. */
+ 	setWorkingMessage(message?: string): void;
+@@ -1450,6 +1455,7 @@ export type {
+ 	SessionCompactingEvent,
+ 	SessionEvent,
+ 	SessionShutdownEvent,
++	SessionReadyEvent,
+ 	SessionStartEvent,
+ 	SessionSwitchEvent,
+ 	SessionTreeEvent,
+@@ -1522,6 +1528,7 @@ export interface BeforeSubagentSpawnEvent {
+ 
+ export type {
+ 	AgentEndEvent,
++	AgentActivityStateEvent,
+ 	AgentStartEvent,
+ 	SessionStopEvent,
+ 	SessionStopEventResult,
+@@ -1987,6 +1994,7 @@ export type ExtensionEvent =
+ 	| AfterProviderResponseEvent
+ 	| BeforeAgentStartEvent
+ 	| BeforeSubagentSpawnEvent
++	| AgentActivityStateEvent
+ 	| AgentStartEvent
+ 	| AgentEndEvent
+ 	| SessionStopEvent
+@@ -2207,7 +2215,17 @@ export type ShortcutConflict =
+  *
+  * Methods retain their extension binding when destructured or passed as callbacks.
+  */
++export interface ExtensionStatusSegmentDefinition {
++	id: string;
++	placement: { afterBuiltin: string; fallback: "anchor-side-end-else-right" };
++	color?: string;
++	render(): string | undefined;
++}
++
+ export interface ExtensionAPI {
++	requireRuntime(declaration: RuntimeRequirementDeclaration): Promise<SessionPersistenceReceipt>;
++	registerStatusSegment(definition: ExtensionStatusSegmentDefinition): () => void;
++	requestStatusLineRender(): void;
+ 	// =========================================================================
+ 	// Module Access
+ 	// =========================================================================
+@@ -2232,6 +2250,8 @@ export interface ExtensionAPI {
+ 	// =========================================================================
+ 
+ 	on(event: "resources_discover", handler: ExtensionHandler<ResourcesDiscoverEvent, ResourcesDiscoverResult>): void;
++	on(event: "session_ready", handler: ExtensionHandler<SessionReadyEvent>): void;
++	on(event: "agent_activity_state", handler: ExtensionHandler<AgentActivityStateEvent>): void;
+ 	on(event: "session_start", handler: ExtensionHandler<SessionStartEvent>): void;
+ 	on(
+ 		event: "session_before_switch",
+@@ -2514,6 +2534,11 @@ export interface ExtensionAPI {
+ 	 * the in-flight tool batch; when the session is idle it starts a turn regardless of `triggerTurn`
+ 	 * (plan mode folds it into context instead).
+ 	 */
++	sendMessageWithReceipt<T = unknown>(
++		message: CustomMessagePayload<T>,
++		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
++	): Promise<MessageAdmission>;
++
+ 	sendMessage<T = unknown>(
+ 		message: CustomMessagePayload<T>,
+ 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
+@@ -2833,6 +2858,8 @@ export interface ExtensionRuntimeState {
+ 
+ /** Action implementations for ExtensionAPI methods. */
+ export interface ExtensionActions {
++	bindRuntimeRequirement?: (extension: Extension, declaration: RuntimeRequirementDeclaration) => Promise<SessionPersistenceReceipt>;
++	sendMessageWithReceipt?: ExtensionAPI["sendMessageWithReceipt"];
+ 	sendMessage: SendMessageHandler;
+ 	sendUserMessage: SendUserMessageHandler;
+ 	appendEntry: AppendEntryHandler;
+@@ -2870,8 +2897,8 @@ export interface ExtensionContextActions {
+ 	getContextUsage: () => ContextUsage | undefined;
+ 	compact: (instructionsOrOptions?: string | CompactOptions) => Promise<void>;
+ 	getSystemPrompt: () => string[];
+-	getSkills: () => readonly Skill[];
+-	setSkillHidden: (name: string, hidden: boolean) => Promise<void>;
++	getSkills?: () => readonly Skill[];
++	setSkillHidden?: (name: string, hidden: boolean) => Promise<void>;
+ 	getContextBreakdown?: () => Promise<ContextBreakdown | undefined>;
+ 	runEphemeralTurn?: (options: EphemeralTurnOptions) => Promise<EphemeralTurnResult>;
+ 	startLive?: (options: ExtensionLiveStartOptions) => Promise<ExtensionLiveSession>;
+@@ -2894,12 +2921,14 @@ export interface ExtensionCommandContextActions {
+ 
+ /** Full runtime = state + actions, including host-compatible service-tier fallbacks. */
+ export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionActions {
++	statusUI?: Pick<ExtensionUIContext, "registerStatusSegment" | "requestStatusLineRender">;
+ 	getServiceTiers: GetServiceTiersHandler;
+ 	setServiceTier: SetServiceTierHandler;
+ }
+ 
+ /** Loaded extension with all registered items. */
+ export interface Extension {
++	statusSegments?: Map<string, { definition: ExtensionStatusSegmentDefinition; disposeUI?: () => void }>;
+ 	path: string;
+ 	resolvedPath: string;
+ 	label?: string;
+diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
+index 85abaf426c11fbab2adaa5ad97498943ef9c42c4..9184e1a7d31f5bef9186dcb047b0959e2b57629f 100644
+--- a/packages/coding-agent/src/main.ts
++++ b/packages/coding-agent/src/main.ts
+@@ -1934,6 +1934,12 @@ export async function runRootCommand(
+ 			exitWithError(`Error: ${message}`);
+ 		}
+ 
++		if (parsedArgs.oauthAccount) {
++			const { provider, credentialId } = parsedArgs.oauthAccount;
++			try { authStorage.bindLaunchAccount(provider, credentialId); }
++			catch (error) { exitWithError(error instanceof Error ? error.message : "--oauth-account unavailable"); }
++		}
++
+ 		// Runtime overrides (not persisted). `--auto-approve`/`--yolo` without `--approval-mode` sets yolo so
+ 		// setup-time checks see it too.
+ 		const approvalMode = parsedArgs.approvalMode || (parsedArgs.autoApprove ? "yolo" : undefined);
+diff --git a/packages/coding-agent/src/modes/acp/acp-agent.ts b/packages/coding-agent/src/modes/acp/acp-agent.ts
+index 785afaa09bc635c0b375c7c848ff9cec04cd2ae5..0c674db50d74eca1c6bb0606407f6f3ff0941e27 100644
+--- a/packages/coding-agent/src/modes/acp/acp-agent.ts
++++ b/packages/coding-agent/src/modes/acp/acp-agent.ts
+@@ -3566,6 +3566,8 @@ export class AcpAgent implements Agent {
+ 
+ 		extensionRunner.initialize(
+ 			{
++				bindRuntimeRequirement: (extension, declaration) => record.session.requireRuntime(extension, declaration),
++				sendMessageWithReceipt: (message, options) => record.session.sendCustomMessageWithReceipt(message, options),
+ 				sendMessage: (message, options) => {
+ 					record.session.sendCustomMessage(message, options).catch((error: unknown) => {
+ 						logger.warn("ACP extension sendMessage failed", { error });
+@@ -3650,6 +3652,7 @@ export class AcpAgent implements Agent {
+ 			"rpc",
+ 		);
+ 		await extensionRunner.emit({ type: "session_start" });
++		await extensionRunner.emit({ type: "session_ready", sessionId: record.session.sessionId });
+ 		record.extensionsConfigured = true;
+ 	}
+ 
+diff --git a/packages/coding-agent/src/modes/controllers/extension-ui-controller.ts b/packages/coding-agent/src/modes/controllers/extension-ui-controller.ts
+index 2117325d01dd8dfdc3015c3e4981223b88d4db8b..e8d403f808535a342221ff4c4dfecd6f1069ba05 100644
+--- a/packages/coding-agent/src/modes/controllers/extension-ui-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/extension-ui-controller.ts
+@@ -278,6 +278,8 @@ export class ExtensionUiController {
+ 			rerenderMessage: timestamp => this.#rerenderAssistantMessage(timestamp),
+ 			refreshTranscript: ids => this.ctx.refreshTranscriptPresentation(new Set(ids)),
+ 			getLinkClicksAvailable: extensionLinkClicksAvailable,
++			registerStatusSegment: this.ctx.statusLine.registerExtensionSegment?.bind(this.ctx.statusLine),
++			requestStatusLineRender: () => this.ctx.statusLine.refresh(),
+ 			setStatus: (key, text) => this.setHookStatus(key, text),
+ 			setWorkingMessage: message => this.ctx.setWorkingMessage(message),
+ 			setWidget: (key, content, options) => this.setHookWidget(key, content, options),
+@@ -387,7 +389,9 @@ export class ExtensionUiController {
+ 		const session = this.ctx.session;
+ 		const sessionManager = this.ctx.sessionManager;
+ 		const actions: ExtensionActions = {
+-			sendMessage: this.#sendExtensionMessage,
++			sendMessage: (message, options) => this.#sendExtensionMessage(message, options, false),
++			bindRuntimeRequirement: (extension, declaration) => this.ctx.session.requireRuntime(extension, declaration),
++			sendMessageWithReceipt: (message, options) => this.#sendExtensionMessage(message, options, true),
+ 			sendUserMessage: this.#sendExtensionUserMessage,
+ 			appendEntry: (customType, data) => {
+ 				sessionManager.appendCustomEntry(customType, data);
+@@ -504,6 +508,7 @@ export class ExtensionUiController {
+ 			this.showExtensionError(error.extensionPath, error.error);
+ 		});
+ 		await extensionRunner.emit({ type: "session_start" });
++		await extensionRunner.emit({ type: "session_ready", sessionId: session.sessionId });
+ 	}
+ 
+ 	/** The tool calls' `context.ui` (`undefined` before init); `/tree` `ask` re-answer (issue #5642) reuses it. */
+@@ -1899,7 +1904,11 @@ export class ExtensionUiController {
+ 		return true;
+ 	}
+ 
+-	#sendExtensionMessage: SendMessageHandler = (message, options) => {
++	#sendExtensionMessage(message: Parameters<SendMessageHandler>[0], options: Parameters<SendMessageHandler>[1], receipt: true): ReturnType<NonNullable<ExtensionActions["sendMessageWithReceipt"]>>;
++	#sendExtensionMessage(message: Parameters<SendMessageHandler>[0], options: Parameters<SendMessageHandler>[1], receipt: false): void;
++	#sendExtensionMessage(
++		message: Parameters<SendMessageHandler>[0], options: Parameters<SendMessageHandler>[1], receipt: boolean,
++	) {
+ 		const normalized = normalizeCustomMessagePayload(message);
+ 		// A row kept out of context never starts a turn, whatever its options ask (see `sendCustomMessage`).
+ 		const startsTurn =
+@@ -1908,12 +1917,12 @@ export class ExtensionUiController {
+ 				options?.deliverAs === "steer" ||
+ 				options?.deliverAs === "followUp" ||
+ 				options?.deliverAs === "aside");
+-		if (startsTurn && this.#rejectGuestExtensionTurn()) return;
++		if (startsTurn && this.#rejectGuestExtensionTurn()) {
++			return Promise.resolve({ sessionId: this.ctx.session.sessionId, admitted: false, reason: "admission-failed" } as const);
++		}
+ 		const wasStreaming = this.ctx.session.isStreaming;
+ 		const messageCountBefore = this.ctx.session.messages.length;
+-		this.ctx.session
+-			.sendCustomMessage(normalized, options)
+-			.then(() => {
++		const observe = (task: Promise<boolean>) => task.then(() => {
+ 				// `deliverAs: "nextTurn"` without a trigger is the one idle arm that appends
+ 				// to the session silently (no message_start/message_end), so nothing else
+ 				// paints it and nothing else in the transcript changed.
+@@ -1923,7 +1932,9 @@ export class ExtensionUiController {
+ 			.catch((err: unknown) => {
+ 				this.ctx.showError(`Extension sendMessage failed: ${errorMessage(err)}`);
+ 			});
+-	};
++		if (receipt) return this.ctx.session.sendCustomMessageWithReceipt(normalized, options, observe);
++		void observe(this.ctx.session.sendCustomMessage(normalized, options));
++	}
+ 
+ 	/** Every `sendUserMessage` form prompts or queues a user turn (see `AgentSession.sendUserMessage`). */
+ 	#sendExtensionUserMessage: SendUserMessageHandler = (content, options) => {
+diff --git a/packages/coding-agent/src/modes/runtime-init.ts b/packages/coding-agent/src/modes/runtime-init.ts
+index 84134bb385dfa64c8cdc8993b2d083bd9162ab51..2d1b150d217b90f838630544a840098ad187a6dd 100644
+--- a/packages/coding-agent/src/modes/runtime-init.ts
++++ b/packages/coding-agent/src/modes/runtime-init.ts
+@@ -72,40 +72,42 @@ export async function initializeExtensions(session: AgentSession, options: Initi
+ 		wrapSessionChange = change => change(),
+ 	} = options;
+ 	const shutdown = onShutdown ?? (() => {});
++	const observeMessage = (sendTask: Promise<boolean>, sendOptions?: { triggerTurn?: boolean; deliverAs?: string }) => {
++		trackExtensionSend?.(sendTask);
++		if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
++			// sendCustomMessage resolves `false` for outcomes that provably start no turn
++			// (streaming queue, idle plan-mode fold, deferred ACP turn) — only a `true`
++			// result should mark this send as agent-invoking, so downstream trackers (RPC's
++			// hasAgentMessageTask) don't wait on agent events that will never arrive.
++			const invokingTask = sendTask.then(started => {
++				if (!started) throw new Error("send did not invoke the agent");
++			});
++			// A send that starts no turn (idle steer superseded by a concurrent turn,
++			// plan-mode fold, deferred ACP turn) is a normal outcome, not a process error.
++			// `trackAgentInvokingMessage` only attaches a handler while a prompt scope is
++			// active (RpcExtensionUserMessageTracker); outside that window this rejection
++			// would otherwise be unobserved and fatal the process. Mark it handled up front.
++			invokingTask.catch(() => {});
++			if (trackAgentInvokingMessage) {
++				trackAgentInvokingMessage(invokingTask);
++			} else {
++				invokingTask.then(
++					() => markAgentInvokingMessage?.(),
++					() => {},
++				);
++			}
++		}
++		sendTask.catch(e => {
++			reportSendError("extension_send", toError(e));
++		});
++	};
+ 
+ 	runner.initialize(
+ 		// ExtensionActions
+ 		{
+-			sendMessage: (message, sendOptions) => {
+-				const sendTask = session.sendCustomMessage(message, sendOptions);
+-				trackExtensionSend?.(sendTask);
+-				if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
+-					// sendCustomMessage resolves `false` for outcomes that provably start no turn
+-					// (streaming queue, idle plan-mode fold, deferred ACP turn) — only a `true`
+-					// result should mark this send as agent-invoking, so downstream trackers (RPC's
+-					// hasAgentMessageTask) don't wait on agent events that will never arrive.
+-					const invokingTask = sendTask.then(started => {
+-						if (!started) throw new Error("send did not invoke the agent");
+-					});
+-					// A send that starts no turn (idle steer superseded by a concurrent turn,
+-					// plan-mode fold, deferred ACP turn) is a normal outcome, not a process error.
+-					// `trackAgentInvokingMessage` only attaches a handler while a prompt scope is
+-					// active (RpcExtensionUserMessageTracker); outside that window this rejection
+-					// would otherwise be unobserved and fatal the process. Mark it handled up front.
+-					invokingTask.catch(() => {});
+-					if (trackAgentInvokingMessage) {
+-						trackAgentInvokingMessage(invokingTask);
+-					} else {
+-						invokingTask.then(
+-							() => markAgentInvokingMessage?.(),
+-							() => {},
+-						);
+-					}
+-				}
+-				sendTask.catch(e => {
+-					reportSendError("extension_send", toError(e));
+-				});
+-			},
++			bindRuntimeRequirement: (extension, declaration) => session.requireRuntime(extension, declaration),
++			sendMessage: (message, options) => observeMessage(session.sendCustomMessage(message, options), options),
++			sendMessageWithReceipt: (message, options) => session.sendCustomMessageWithReceipt(message, options, task => observeMessage(task, options)),
+ 			sendUserMessage: (content, sendOptions) => {
+ 				const sendTask = session.sendUserMessage(content, sendOptions);
+ 				trackExtensionSend?.(sendTask);
+@@ -216,4 +218,5 @@ export async function initializeExtensions(session: AgentSession, options: Initi
+ 
+ 	runner.onError(reportRuntimeError);
+ 	await runner.emit({ type: "session_start" });
++	await runner.emit({ type: "session_ready", sessionId: session.sessionId });
+ }
+diff --git a/packages/coding-agent/src/sdk.ts b/packages/coding-agent/src/sdk.ts
+index c0ea65291a900b6c33405b1a6b404e7aecdabf89..f0905b56bbcf5e5298df4a5ec9266093a0a5c4bd 100644
+--- a/packages/coding-agent/src/sdk.ts
++++ b/packages/coding-agent/src/sdk.ts
+@@ -1,3 +1,4 @@
++import { denyEvaluationIngress } from "@oh-my-pi/pi-utils";
+ import * as path from "node:path";
+ import { ChangeJournal } from "./commit/selective/journal";
+ import { createCommitPrelude } from "./commit/selective/prelude-definition";
+@@ -148,6 +149,7 @@ import {
+ 	type ExtensionUIContext,
+ 	extensionToolSourceInfo,
+ 	type LoadExtensionsResult,
++	disposeLoadedExtensions,
+ 	loadExtensionFromFactory,
+ 	loadExtensions,
+ 	type PreparedExtension,
+@@ -2151,6 +2153,7 @@ export function createAutoLearnCaptureRunner(
+  * ```
+  */
+ export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
++	denyEvaluationIngress("unattested SDK startup");
+ 	registerLocalInferenceApi();
+ 	const extensionRoots = options.extensionRoots?.();
+ 	const explicit = extensionRoots?.explicit ?? options.additionalExtensionPaths ?? [];
+@@ -3675,6 +3678,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 		// Deferred extensions append to the forwarded lists after the session
+ 		// captured them, so subagents and forks still inherit them.
+ 		if (deferredExtensionPaths.length > 0) extensionsResult.preparedExtensions ??= [];
++		disposeCallbacks.add(() => disposeLoadedExtensions(extensionsResult));
+ 		toolSession.preparedExtensions = extensionsResult.preparedExtensions;
+ 		// Every extension source this session forwards, suspended ones included: the
+ 		// project-scope reconcile republishes the active subset into the forwarded lists.
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index f250c17113bcff120ef3a93b54b3b45746af8f52..0a3db30739d9fdf47ca7d02935129666755f1037 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -1,3 +1,6 @@
++import { denyEvaluationIngress } from "@oh-my-pi/pi-utils";
++import { runtimeOrigin } from "../extensibility/extensions/loader";
++import { RuntimeRequirementError, sameRuntimeRequirement, validRuntimeRequirementId, sanitizeRuntimeRecoveryHint, type RuntimeRequirement, type RuntimeRequirementDeclaration } from "./runtime-requirements";
+ /**
+  * AgentSession - Core abstraction for agent lifecycle and session management.
+  *
+@@ -35,6 +38,8 @@ import {
+ 	type AgentToolResult,
+ 	type AgentTurnEndContext,
+ 	type AsideMessage,
++	ASIDE_MESSAGE_COMMIT,
++	type CommittableAsideMessage,
+ 	type BeforeToolCallContext,
+ 	type BeforeToolCallResult,
+ 	extractIntent,
+@@ -217,6 +222,7 @@ import type { LoadedCustomCommand } from "../extensibility/custom-commands";
+ import type { CustomTool } from "../extensibility/custom-tools/types";
+ import type { MCPLoadResult } from "../mcp";
+ import type {
++	Extension,
+ 	ExtensionCommandContext,
+ 	ExtensionRunner,
+ 	ExtensionUIContext,
+@@ -534,6 +540,8 @@ import {
+ 	CHECKPOINT_ACTIVE_REMINDER_TYPE,
+ 	type CustomMessage,
+ 	type CustomMessagePayload,
++	type CustomMessageOptions,
++	type MessageAdmission,
+ 	convertToLlm,
+ 	dedupeEphemeralReply,
+ 	demoteInterruptedThinking,
+@@ -2081,6 +2089,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	 */
+ 	async waitForUser<T>(dialog: () => Promise<T>): Promise<T> {
+ 		if (this.#userWaitCount++ === 0) {
++			this.#activity("waiting_for_human");
+ 			this.#userWaitEndedTurn = this.#promptInFlightCount > 0;
+ 			this.#endComputerTurn();
+ 		}
+@@ -2091,7 +2100,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			return await dialog();
+ 		} finally {
+ 			releaseUserHold?.();
+-			if (--this.#userWaitCount === 0 && this.#promptInFlightCount > 0) {
++			if (--this.#userWaitCount === 0) this.#activity("running");
++			if (this.#userWaitCount === 0 && this.#promptInFlightCount > 0) {
+ 				if (!this.#userWaitEndedTurn) this.#beginComputerTurn();
+ 				else this.#resumeComputerTurn();
+ 			}
+@@ -3381,7 +3391,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		// instead of sitting behind it. Deferred wakes are not peeked: no
+ 		// boundary injection would drain them. Foreground tools are unaffected.
+ 		this.agent.hasQueuedAsides = () => this.#irc.hasAsides();
+-		this.agent.setAsideMessageProvider(boundary => {
++		this.agent.setAsideMessageProvider(async boundary => {
++			if (this.#runtimeGuardNeeded()) await this.#checkRuntime();
+ 			// A passive result not yet presented when the final answer is ready belongs
+ 			// to explicit wait/proc inspection, not another model call at the stop boundary.
+ 			if (boundary === "stop" && this.backgroundLifecycle === "externalHost" && !this.#wakeSources()) {
+@@ -3657,6 +3668,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		// Pre-scheduling tool_call wiring: extension handlers run at arg-prep
+ 		// time so a block/revision lands before access resolution,
+ 		// tool_execution_start, and the wrapper's approval gate.
++		const beforeWork = (signal?: AbortSignal) => {
++			denyEvaluationIngress("unattested agent run");
++			if (this.#runtimeGuardNeeded()) return this.#checkRuntime(signal);
++		};
++		this.agent.beforeSessionWork = beforeWork;
++		this.#disposers.push(() => { if (this.agent.beforeSessionWork === beforeWork) this.agent.beforeSessionWork = undefined; });
++		this.#disposers.push(this.agent.addBeforeModelCall((_ctx, signal) => {
++			denyEvaluationIngress("unattested model request");
++			if (this.#runtimeGuardNeeded()) return this.#checkRuntime(signal);
++		}));
+ 		this.agent.beforeToolCall = (ctx, signal) => this.#beforeToolCall(ctx, signal);
+ 		this.agent.providerSessionState = this.#providerSessionState;
+ 		// Records this session's work writes name it; the getter follows every
+@@ -4907,11 +4928,82 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		return this.agent.logContext ? logger.withContext(this.agent.logContext, work) : work();
+ 	}
+ 
++	#runtimeRevision = 0;
++	#declaring = new Set<{ sessionId: string; generation: number }>();
++	#bindings: { sessionId: string; generation: number; extension: Extension; requirement: RuntimeRequirement; declaration: RuntimeRequirementDeclaration }[] = [];
++
++	#runtimeGuardNeeded(): boolean {
++		return this.#declaring.size > 0 || this.sessionManager.getHeader()?.runtimeRequirements !== undefined;
++	}
++
++	async #freshOrigin(ext: Extension, sessionId: string) {
++		const runner = this.#extensionRunner;
++		if (!runner?.getLoadedExtensions().includes(ext) || !runner.isExtensionActive(ext.path) || runner.isExtensionSuspended(ext.resolvedPath))
++			throw new RuntimeRequirementError(sessionId, "the required extension is not active");
++		const origin = await withTimeout(runtimeOrigin(ext), 1000, new RuntimeRequirementError(sessionId, "loader provenance timed out"));
++		if (!origin) throw new RuntimeRequirementError(sessionId, "the loaded extension is missing or changed");
++		return origin;
++	}
++
++	async #checkDeclaration(declaration: RuntimeRequirementDeclaration, sessionId: string, signal?: AbortSignal) {
++		const controller = new AbortController();
++		const checkSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
++		try {
++			checkSignal.throwIfAborted();
++			if (await withTimeout(Promise.resolve().then(() => declaration.check({ sessionId, signal: checkSignal })), 1000,
++				new RuntimeRequirementError(sessionId, "fresh check timed out"), checkSignal) !== true) throw new Error();
++		} catch { throw new RuntimeRequirementError(sessionId, "fresh satisfaction check failed", declaration.recoveryHint); }
++		finally { controller.abort(); }
++	}
++
++	async requireRuntime(extension: Extension, input: RuntimeRequirementDeclaration) {
++		const declaration = Object.freeze({ ...input });
++		const sessionId = this.sessionId, generation = this.#sessionGeneration;
++		if (declaration.sessionId !== sessionId || !validRuntimeRequirementId(declaration.id, declaration.version) || typeof declaration.check !== "function")
++			throw new RuntimeRequirementError(sessionId, "invalid declaration or wrong session");
++		const owner = { sessionId, generation };
++		const assertOwner = () => {
++			if (this.#isDisposed || sessionId !== this.sessionId || generation !== this.#sessionGeneration)
++				throw new RuntimeRequirementError(sessionId, "session changed during registration");
++		};
++		this.#declaring.add(owner); this.#runtimeRevision++;
++		try {
++			const origin = await this.#freshOrigin(extension, sessionId);
++			assertOwner();
++			const hint = sanitizeRuntimeRecoveryHint(declaration.recoveryHint);
++			const requirement: RuntimeRequirement = { schemaVersion: 1, ...origin, id: declaration.id, version: declaration.version, ...(hint ? { recoveryHint: hint } : {}) };
++			this.#bindings = this.#bindings.filter(binding => binding.sessionId === sessionId && binding.generation === generation && !sameRuntimeRequirement(binding.requirement, requirement));
++			const receipt = await this.sessionManager.requireRuntime(requirement, sessionId);
++			assertOwner();
++			await this.#checkDeclaration(declaration, sessionId);
++			await this.#freshOrigin(extension, sessionId);
++			assertOwner();
++			this.#bindings.push({ ...owner, extension, requirement, declaration });
++			return receipt;
++		} finally { this.#declaring.delete(owner); this.#runtimeRevision++; }
++	}
++
++	async #checkRuntime(signal?: AbortSignal): Promise<void> {
++		const sessionId = this.sessionId, generation = this.#sessionGeneration, revision = this.#runtimeRevision;
++		if (this.#declaring.size) throw new RuntimeRequirementError(sessionId, "declaration pending");
++		for (const requirement of this.sessionManager.getRuntimeRequirements()) {
++			const binding = this.#bindings.find(b => b.sessionId === sessionId && b.generation === generation && sameRuntimeRequirement(b.requirement, requirement));
++			if (!binding) throw new RuntimeRequirementError(sessionId, "required extension has not declared for this session", requirement.recoveryHint);
++			await this.#freshOrigin(binding.extension, sessionId);
++			await this.#checkDeclaration(binding.declaration, sessionId, signal);
++			await this.#freshOrigin(binding.extension, sessionId);
++		}
++		if (this.#isDisposed || sessionId !== this.sessionId || generation !== this.#sessionGeneration || revision !== this.#runtimeRevision || signal?.aborted)
++			throw new RuntimeRequirementError(sessionId, "requirements changed during check");
++	}
++
+ 	async #admitSubmission<T>(work: () => Promise<T>): Promise<T> {
++		denyEvaluationIngress("unattested session input");
+ 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
+ 		this.#admittedSubmissionCount++;
+ 		try {
+ 			if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
++			if (this.#runtimeGuardNeeded()) await this.#checkRuntime();
+ 			return await this.#inLogContext(work);
+ 		} finally {
+ 			if (--this.#admittedSubmissionCount === 0) this.#scheduleRunCheck();
+@@ -7346,6 +7438,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	 * non-loop execution still emit there).
+ 	 */
+ 	async #beforeToolCall(ctx: BeforeToolCallContext, signal?: AbortSignal): Promise<BeforeToolCallResult | undefined> {
++		if (this.#runtimeGuardNeeded()) await this.#checkRuntime(signal);
+ 		const runner = this.#extensionRunner;
+ 		runner?.markLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
+ 		const ttsrResult = await this.#ttsr.beforeToolCall(ctx);
+@@ -7481,6 +7574,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		this.#scheduleRunCheck();
+ 	}
+ 
++	#activityRunId?: string;
++	#activity(state: "running" | "waiting_for_human" | "settled", outcome?: "completed" | "interrupted" | "error"): void {
++		if (!this.#activityRunId) return;
++		void this.#extensionRunner?.emit({ type: "agent_activity_state", runId: this.#activityRunId, state, ...(outcome ? { outcome } : {}) })
++			.catch(error => logger.warn("Extension activity notification failed", { error }));
++	}
++
++	async #emitIdentityReady(): Promise<void> {
++		await this.#extensionRunner?.emit({ type: "session_ready", sessionId: this.sessionId });
++	}
++
+ 	/**
+ 	 * Opens a run unless one is open or the session is disposed: dispose abandons the open run
+ 	 * ({@link beginDispose}), and {@link #checkRun} never ends a disposed session's run, so the
+@@ -7491,6 +7595,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		this.#runActive = true;
+ 		this.#runEnded = Promise.withResolvers<void>();
+ 		this.#emitRunState("running");
++		this.#activityRunId = `${this.sessionId}:${this.#runEpoch}`;
++		this.#activity(this.#userWaitCount ? "waiting_for_human" : "running");
+ 	}
+ 
+ 	/** Announce `end` as a pause of the open run, once; `awaiting` when only outside work resumes it. */
+@@ -7577,7 +7683,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			return;
+ 		}
+ 		const end = this.#loopEnd;
+-		this.#closeRun();
++		const stop = this.getLastAssistantMessage()?.stopReason;
++		this.#closeRun(stop === "aborted" ? "interrupted" : stop === "error" ? "error" : "completed");
+ 		void this.#emitSessionEvent(end.event).catch(error =>
+ 			logger.warn("agent_end session event emission failed", { error: String(error) }),
+ 		);
+@@ -7601,7 +7708,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	}
+ 
+ 	/** Close the open run; without a following `agent_end`, a transition or dispose abandons it. */
+-	#closeRun(): void {
++	#closeRun(outcome: "completed" | "interrupted" | "error" = "interrupted"): void {
++		this.#activity("settled", outcome);
++		this.#activityRunId = undefined;
+ 		this.#runActive = false;
+ 		if (this.backgroundLifecycle === "externalHost") this.#closePassiveDeliveries();
+ 		this.#loopEnd = undefined;
+@@ -9367,6 +9476,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	}
+ 
+ 	async #runUsageAwarePreflightForNextModelCall(signal?: AbortSignal): Promise<boolean> {
++		if (this.#runtimeGuardNeeded()) await this.#checkRuntime(signal);
+ 		const allowed = await this.#runUsageAwarePreflight(signal);
+ 		this.#usagePreflightReadyForNextModelCall = allowed;
+ 		this.#usagePreflightReadyModel = allowed ? this.model : undefined;
+@@ -12794,6 +12904,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	 * Queue a steering message to interrupt the agent mid-run.
+ 	 */
+ 	async steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
++		if (this.#runtimeGuardNeeded()) await this.#checkRuntime();
+ 		if (text.startsWith("/")) {
+ 			this.#throwIfExtensionCommand(text);
+ 		}
+@@ -12860,6 +12971,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	 * flipping advisor auto-resume.
+ 	 */
+ 	async followUp(text: string, images?: ImageContent[], options?: FollowUpOptions): Promise<void> {
++		if (this.#runtimeGuardNeeded()) await this.#checkRuntime();
+ 		if (text.startsWith("/")) {
+ 			this.#throwIfExtensionCommand(text);
+ 		}
+@@ -13611,7 +13723,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	 *  are expected) must not assume dispatch happened just because this was awaited. */
+ 	async #promptAgentInitiatedMessage(
+ 		message: CustomMessage,
+-		options?: { acceptTerminalEmptyStop?: boolean },
++		options?: { acceptTerminalEmptyStop?: boolean; onContext?: () => void },
+ 	): Promise<boolean> {
+ 		const inFlightEpoch = this.#beginInFlight();
+ 		const sessionGeneration = this.#sessionGeneration;
+@@ -13628,6 +13740,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
+ 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
+ 			if (!prepared) return false;
++			if (this.#isDisposed || sessionGeneration !== this.#sessionGeneration) return false;
++			if (options?.onContext) Object.defineProperty(message, ASIDE_MESSAGE_COMMIT, { configurable: true, value: options.onContext });
+ 			// Like a user prompt on a kept-alive subagent, this turn has no task executor
+ 			// watching it: observe it so a consumed parent steer reaches the parent (#21768).
+ 			// A pooled turn owns the worker's yield contract.
+@@ -13647,6 +13761,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			turnError = error;
+ 			throw error;
+ 		} finally {
++			if (options?.onContext) delete (message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT];
+ 			// The per-turn before_agent_start override lives only for this turn.
+ 			this.#tools.clearTurnSystemPromptOverride();
+ 			this.#usagePreflightReadyForNextModelCall = false;
+@@ -13790,18 +13905,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	 * agent-initiated turns. Callers that must mirror the resulting `agent_end`
+ 	 * use this to avoid acting on a turn that never ran.
+ 	 */
+-	async sendCustomMessage<T = unknown>(
+-		message: CustomMessagePayload<T>,
+-		options?: {
+-			triggerTurn?: boolean;
+-			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+-			queueChipText?: string;
+-			acceptTerminalEmptyStop?: boolean;
+-		},
+-	): Promise<boolean> {
++	sendCustomMessage<T>(message: CustomMessagePayload<T>, options?: CustomMessageOptions): Promise<boolean> {
+ 		return this.#admitSubmission(() => this.#sendCustomMessage(message, options));
+ 	}
+ 
++	/** Acknowledge ownership separately from completion of an extension-triggered turn. */
++	sendCustomMessageWithReceipt<T>(message: CustomMessagePayload<T>, options?: CustomMessageOptions,
++		observeCompletion?: (completion: Promise<boolean>) => void): Promise<MessageAdmission> {
++		const sessionId = this.sessionId;
++		const receipt = Promise.withResolvers<MessageAdmission>();
++		let admitted = false;
++		const completion = this.#admitSubmission(() => this.#sendCustomMessage(message, options, value => {
++			admitted = value.admitted;
++			receipt.resolve(value);
++		}));
++		void completion.then(() => {
++			if (!admitted) receipt.resolve({ sessionId, admitted: false, reason: "turn-not-started" });
++		}, error => {
++			if (!admitted) receipt.resolve({ sessionId, admitted: false, reason: "admission-failed" });
++			else if (!observeCompletion) logger.warn("Extension send failed after admission", { error });
++		});
++		observeCompletion?.(completion);
++		return receipt.promise;
++	}
++
+ 	/** Append a custom message to the agent context and persist it as a session entry. */
+ 	#appendCustomMessage<T>(message: CustomMessage<T>): void {
+ 		this.agent.appendMessage(message);
+@@ -13820,12 +13947,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 
+ 	async #sendCustomMessage<T = unknown>(
+ 		message: CustomMessagePayload<T>,
+-		options?: {
+-			triggerTurn?: boolean;
+-			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+-			queueChipText?: string;
+-			acceptTerminalEmptyStop?: boolean;
+-		},
++		options?: CustomMessageOptions,
++		onAdmission?: (receipt: MessageAdmission) => void,
+ 	): Promise<boolean> {
+ 		// An extension command parked on a manual compaction may fire this
+ 		// (`pi.sendMessage(..., { triggerTurn: true })`) and return without awaiting
+@@ -13835,9 +13958,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		// live agent turn this message was queued into, counts as a claim.
+ 		const release = this.#maintenance.claimPendingResume();
+ 		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
+-		if (!release) return this.#dispatchCustomMessage(message, options, outcome);
++		if (!release) return this.#dispatchCustomMessage(message, options, outcome, onAdmission);
+ 		try {
+-			return await this.#dispatchCustomMessage(message, options, outcome);
++			return await this.#dispatchCustomMessage(message, options, outcome, onAdmission);
+ 		} finally {
+ 			release(outcome.sessionClaimed);
+ 		}
+@@ -13845,18 +13968,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 
+ 	async #dispatchCustomMessage<T = unknown>(
+ 		message: CustomMessagePayload<T>,
+-		options:
+-			| {
+-					triggerTurn?: boolean;
+-					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+-					queueChipText?: string;
+-					acceptTerminalEmptyStop?: boolean;
+-			  }
+-			| undefined,
++		options: CustomMessageOptions | undefined,
+ 		outcome: PromptDispatchOutcome,
++		onAdmission?: (receipt: MessageAdmission) => void,
+ 	): Promise<boolean> {
+ 		// Captured before the awaits below — see #sessionGeneration's doc comment.
+ 		const sessionGeneration = this.#sessionGeneration;
++		const sessionId = this.sessionId;
++		const admit = onAdmission && ((location: "queue" | "context") =>
++			onAdmission({ sessionId, admitted: true, location, deliverAs: options?.deliverAs ?? "steer" }));
+ 		// A turn-triggering message waits out context replacement; plain appends do not.
+ 		const contextReplacement =
+ 			options?.triggerTurn || options?.deliverAs === "aside"
+@@ -13904,6 +14024,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		};
+ 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
+ 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
++		if (onAdmission && (this.#isDisposed || this.sessionId !== sessionId || sessionGeneration !== this.#sessionGeneration)) {
++			onAdmission({ sessionId, admitted: false, reason: this.#isDisposed ? "session-disposed" : "session-changed" });
++			return false;
++		}
+ 		if (normalizedAppMessage.excludeFromContext) {
+ 			// The model never sees this row, so it must not start or extend a turn: a steer or aside would
+ 			// buy a provider call on unchanged context. Mid-run (prompt setup included) it is queued like
+@@ -13911,6 +14035,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			// appended where the caller asked.
+ 			if (this.isStreaming) {
+ 				this.#pendingExcludedRows.push(normalizedAppMessage);
++				admit?.("queue");
+ 				return false;
+ 			}
+ 			options = {
+@@ -13925,6 +14050,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			outcome.sessionClaimed = this.agent.state.isStreaming;
+ 			if (options?.deliverAs === "nextTurn") {
+ 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, options?.triggerTurn ?? false);
++				admit?.("queue");
+ 				return false;
+ 			}
+ 			if (options?.deliverAs === "aside") {
+@@ -13934,6 +14060,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 				// batch. Not an agent-core queue entry, so no drain-retry latch and no idle-queue drain
+ 				// scheduling here.
+ 				this.#irc.queueAside([normalizedAppMessage]);
++				admit?.("queue");
+ 				return false;
+ 			}
+ 			this.#allowQueuedMessageDrainRetry();
+@@ -13944,6 +14071,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 				this.agent.steer(normalizedAppMessage);
+ 			}
+ 			this.#scheduleIdleQueueDrain();
++			admit?.("queue");
+ 			return false;
+ 		}
+ 
+@@ -13951,14 +14079,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			if (options?.triggerTurn) {
+ 				if (this.#clientBridge?.deferAgentInitiatedTurns) {
+ 					this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
++					admit?.("queue");
+ 					return false;
+ 				}
+ 				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
+ 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
++				onContext: admit ? () => admit("context") : undefined,
+ 				});
+ 				return outcome.sessionClaimed;
+ 			}
+ 			this.#appendCustomMessage(normalizedAppMessage);
++			admit?.("context");
+ 			return false;
+ 		}
+ 
+@@ -13970,6 +14101,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 				// event-emitting fold path (not a direct append) so a displayable aside that began
+ 				// streaming still gets the message_end its sender's rebuild-skip decision expects.
+ 				this.#recordWithoutTurn([normalizedAppMessage]);
++				admit?.("context");
+ 				return false;
+ 			}
+ 			if (this.#advisors.autoResumeSuppressed) {
+@@ -13980,10 +14112,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 				// as the plan-mode branch above) and stay user-driven, matching
+ 				// #resumeStrandedIrcAsides's post-interrupt fold branch.
+ 				this.#recordWithoutTurn([normalizedAppMessage]);
++				admit?.("context");
+ 				return false;
+ 			}
+ 			if (this.#clientBridge?.deferAgentInitiatedTurns) {
+ 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
++				admit?.("queue");
+ 				return false;
+ 			}
+ 			// The generation check suspends after the isStreaming check above, so a concurrent
+@@ -13993,10 +14127,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			if (this.isStreaming) {
+ 				outcome.sessionClaimed = this.agent.state.isStreaming;
+ 				this.#irc.queueAside([normalizedAppMessage]);
++				admit?.("queue");
+ 				return false;
+ 			}
+ 			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
+ 				acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
++				onContext: admit ? () => admit("context") : undefined,
+ 			});
+ 			return outcome.sessionClaimed;
+ 		}
+@@ -14004,13 +14140,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		if (options?.triggerTurn) {
+ 			if (this.#clientBridge?.deferAgentInitiatedTurns) {
+ 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
++				admit?.("queue");
+ 				return false;
+ 			}
+-			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage);
++			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, { onContext: admit ? () => admit("context") : undefined });
+ 			return outcome.sessionClaimed;
+ 		}
+ 
+ 		this.#appendCustomMessage(normalizedAppMessage);
++
++		admit?.("context");
+ 		if (normalizedAppMessage.display === true) {
+ 			// Idle display append with no turn: notify session listeners so the interactive
+ 			// transcript paints it now instead of on the next rebuild. The entry is persisted
+@@ -14961,6 +15100,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		customSystemPrompt?: string,
+ 		signal?: AbortSignal,
+ 	): Promise<string | null> {
++		if (this.#runtimeGuardNeeded()) await this.#checkRuntime(signal);
+ 		const parentSessionId = this.sessionId;
+ 		const sessionGeneration = this.#sessionGeneration;
+ 		const sessionId = this.#resolveTitleProviderSessionId(parentSessionId);
+@@ -14992,6 +15132,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 					costGate.record(message.usage.cost.total);
+ 					this.#reportTitleUsage(usageOwner, "title", message, prompt);
+ 				},
++				() => this.#runtimeGuardNeeded() ? this.#checkRuntime(titleSignal) : undefined,
+ 			),
+ 		);
+ 		if (await this.#sessionGenerationChanged(sessionGeneration)) return null;
+@@ -15600,6 +15741,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			}
+ 
+ 			this.#releasePersistedBrowserTabs();
++			await this.#emitIdentityReady();
+ 			return true;
+ 		} finally {
+ 			try {
+@@ -15739,6 +15881,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 				});
+ 			}
+ 
++			await this.#emitIdentityReady();
+ 			return true;
+ 		} finally {
+ 			if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
+@@ -17018,8 +17161,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	 * @param options.onRecorded Receives the `bashExecution` message the run is recorded as, once it is persisted or queued; a throw is logged
+ 	 */
+ 	executeBash(command: string, onChunk?: (chunk: string) => void, options?: BashExecuteOptions): Promise<BashResult> {
++		denyEvaluationIngress("user shell execution");
+ 		if (this.#projectMoveInput)
+ 			return this.#projectMoveInput.promise.then(() => this.executeBash(command, onChunk, options));
++		if (this.#runtimeGuardNeeded()) return this.#checkRuntime().then(() => this.#bash.executeBash(command, onChunk, options));
+ 		return this.#bash.executeBash(command, onChunk, options);
+ 	}
+ 
+@@ -17060,8 +17205,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		onChunk?: (chunk: string) => void,
+ 		options?: PythonExecuteOptions,
+ 	): Promise<PythonResult> {
++		denyEvaluationIngress("user Python execution");
+ 		if (this.#projectMoveInput)
+ 			return this.#projectMoveInput.promise.then(() => this.executePython(code, onChunk, options));
++		if (this.#runtimeGuardNeeded()) return this.#checkRuntime().then(() => this.#eval.executePython(code, onChunk, options));
+ 		return this.#eval.executePython(code, onChunk, options);
+ 	}
+ 
+@@ -18182,6 +18329,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			}
+ 			generationSettled.resolve();
+ 			this.#sessionGenerationSettled = previousSessionGenerationSettled;
++			await this.#emitIdentityReady();
+ 			if (modelFallbackWarning) {
+ 				if (options?.onModelFallback) options.onModelFallback(modelFallbackWarning);
+ 				else this.emitNotice("warning", modelFallbackWarning);
+@@ -18513,6 +18661,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			this.#advisors.reattachRecorderFeeds();
+ 			advisorRecordersDetached = false;
+ 			await this.#reconcileModeAfterTransition();
++			await this.#emitIdentityReady();
+ 			return true;
+ 		} finally {
+ 			if (advisorRecordersDetached) {
+@@ -18646,6 +18795,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			advisorRecordersDetached = false;
+ 			await this.#reconcileModeAfterTransition();
+ 
++			await this.#emitIdentityReady();
+ 			return { cancelled: false, sessionFile: this.sessionFile };
+ 		} finally {
+ 			if (advisorRecordersDetached) {
+diff --git a/packages/coding-agent/src/session/runtime-requirements.ts b/packages/coding-agent/src/session/runtime-requirements.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4830580d2e12d08a4b5ce01cb12a87f59760d51
+--- /dev/null
++++ b/packages/coding-agent/src/session/runtime-requirements.ts
+@@ -0,0 +1,98 @@
++import * as path from "node:path";
++import { sanitizeText } from "@oh-my-pi/pi-utils";
++
++/** Explicit startup/SDK feature contract. Older hosts must not be assumed to honor saved requirements. */
++export const RUNTIME_REQUIREMENTS_VERSION = 1;
++
++/** A requirement is saved identity, not evidence that runtime code is currently available. */
++export interface RuntimeRequirement {
++	readonly schemaVersion: 1;
++	readonly path: string;
++	readonly sha256: string;
++	readonly id: string;
++	readonly version: number;
++	/** Nonsecret, display-only recovery guidance. */
++	readonly recoveryHint?: string;
++}
++
++export interface RuntimeRequirementDeclaration {
++	readonly sessionId: string;
++	readonly id: string;
++	readonly version: number;
++	readonly recoveryHint?: string;
++	readonly check: (context: {
++		readonly sessionId: string;
++		readonly signal: AbortSignal;
++	}) => boolean | Promise<boolean>;
++}
++
++export class RuntimeRequirementError extends Error {
++	override readonly name = "RuntimeRequirementError";
++	constructor(
++		readonly sessionId: string,
++		reason: string,
++		recoveryHint?: string,
++	) {
++		const hint = sanitizeRuntimeRecoveryHint(recoveryHint);
++		super(
++			`Session runtime requirement refused execution: ${reason}. Attach the required runtime in a supported host, or leave this conversation. History remains available.${hint ? ` Recovery guidance (display only): ${hint}` : ""}`,
++		);
++	}
++}
++
++export function validRuntimeRequirementId(id: unknown, version: unknown): boolean {
++	return (
++		typeof id === "string" &&
++		/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(id) &&
++		typeof version === "number" &&
++		Number.isSafeInteger(version) &&
++		version > 0
++	);
++}
++
++/** Never interpret guidance as commands, paths to load, or proof of attachment. */
++export function sanitizeRuntimeRecoveryHint(value: unknown): string | undefined {
++	if (typeof value !== "string") return undefined;
++	// A single bounded printable line prevents terminal controls and forged log lines.
++	const hint = sanitizeText(value.slice(0, 2048))
++		.replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, " ")
++		.replace(/\s+/g, " ")
++		.trim();
++	return sanitizeText(hint.slice(0, 512)) || undefined;
++}
++
++export function readRuntimeRequirements(value: unknown, sessionId: string): readonly RuntimeRequirement[] {
++	if (value === undefined) return [];
++	if (
++		!Array.isArray(value) ||
++		value.length === 0 ||
++		!value.every((item: unknown): item is RuntimeRequirement => {
++			if (!item || typeof item !== "object") return false;
++			const record = item as Record<string, unknown>;
++			return (
++				record.schemaVersion === 1 &&
++				typeof record.path === "string" &&
++				path.isAbsolute(record.path) &&
++				typeof record.sha256 === "string" &&
++				/^[a-f0-9]{64}$/.test(record.sha256) &&
++				validRuntimeRequirementId(record.id, record.version) &&
++				(record.recoveryHint === undefined ||
++					(typeof record.recoveryHint === "string" &&
++						record.recoveryHint === sanitizeRuntimeRecoveryHint(record.recoveryHint)))
++			);
++		})
++	)
++		throw new RuntimeRequirementError(sessionId, "saved requirement data is invalid or unsupported");
++	return value;
++}
++
++export function sameRuntimeRequirement(a: RuntimeRequirement, b: RuntimeRequirement): boolean {
++	return a.path === b.path && a.sha256 === b.sha256 && a.id === b.id && a.version === b.version;
++}
++
++/** Software-crash visibility of a physical journal prefix, not fsync/power-loss durability. */
++export interface SessionPersistenceReceipt {
++	sessionId: string;
++	throughEntryId: string | null;
++	persistence: "flushed" | "memory-only";
++}
+diff --git a/packages/coding-agent/src/session/session-entries.ts b/packages/coding-agent/src/session/session-entries.ts
+index 67a9e14dada397fad215486f0a30cee9acb1c0f3..e319e52a94108fa03a14050dc78de8345a152634 100644
+--- a/packages/coding-agent/src/session/session-entries.ts
++++ b/packages/coding-agent/src/session/session-entries.ts
+@@ -82,6 +82,8 @@ export function parseSessionOrigin(value: unknown): SessionOrigin | undefined {
+ }
+ 
+ export interface SessionHeader {
++	/** Preserve unknown or invalid data: it must refuse work, not disappear at resume. */
++	runtimeRequirements?: unknown;
+ 	type: "session";
+ 	version?: number; // v1 sessions don't have this
+ 	id: string;
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 53c42ddc938cf4c98bc8f3a7ae0fef28abbb1217..8a28f01c73549342d0f92bd7c885b0020d4dc00c 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -1,4 +1,5 @@
+ import { hasSessionModelPresetEdits, type SessionModelPreset } from "../config/model-settings";
++import { readRuntimeRequirements, RuntimeRequirementError, sameRuntimeRequirement, type RuntimeRequirement, type SessionPersistenceReceipt } from "./runtime-requirements";
+ import type { Settings } from "../config/settings";
+ import { cfgDefaultThinkingLevel } from "./settings";
+ import * as fs from "node:fs";
+@@ -3467,6 +3468,7 @@ export class SessionManager {
+ 			parentSession: parentSessionId,
+ 			forkTrigger: "fork",
+ 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
++			runtimeRequirements: structuredClone(this.#header.runtimeRequirements),
+ 			taskPromptCacheKey: this.#header.taskPromptCacheKey,
+ 			inheritedThroughEntryId: inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries),
+ 			forkBaseline: subagentTree && this.#forkBaseline(subagentTree),
+@@ -3795,6 +3797,7 @@ export class SessionManager {
+ 		manager.#titleUpdatedAt = this.#titleUpdatedAt;
+ 		manager.#header.title = this.#sessionName;
+ 		manager.#header.titleSource = this.#titleSource;
++			manager.#header.runtimeRequirements = structuredClone(this.#header.runtimeRequirements);
+ 		manager.#additionalDirectories = [...this.#additionalDirectories];
+ 		manager.#header.additionalDirectories =
+ 			manager.#additionalDirectories.length > 0 ? [...manager.#additionalDirectories] : undefined;
+@@ -4341,6 +4344,49 @@ export class SessionManager {
+ 		}
+ 	}
+ 
++	/** Monotonic header declaration. Failed persistence retains the condition in memory, never authority. */
++	requireRuntime(requirement: RuntimeRequirement, expectedSessionId: string): Promise<SessionPersistenceReceipt> {
++		const owner = this.#header;
++		if (this.#released || expectedSessionId !== this.#sessionId) {
++			return Promise.reject(
++				new RuntimeRequirementError(expectedSessionId, "the declaring session is no longer active"),
++			);
++		}
++		const requirements = readRuntimeRequirements(owner.runtimeRequirements, expectedSessionId);
++		if (!requirements.some(saved => sameRuntimeRequirement(saved, requirement))) {
++			owner.runtimeRequirements = [...requirements, Object.freeze({ ...requirement })];
++		}
++		return this.#withAtomicPersistenceLock(async () => {
++			const assertOwner = () => {
++				if (this.#released || this.#header !== owner || this.#sessionId !== expectedSessionId) {
++					throw new RuntimeRequirementError(expectedSessionId, "the session changed during declaration");
++				}
++			};
++			assertOwner();
++			if (!this.#persist)
++				return {
++					sessionId: expectedSessionId,
++					throughEntryId: this.#entries.at(-1)?.id ?? null,
++					persistence: "memory-only",
++				};
++			await this.#rewriteAtomically();
++			assertOwner();
++			await this.flush();
++			assertOwner();
++			if (!this.#fileIsCurrent || this.#rewriteRequired)
++				throw new RuntimeRequirementError(expectedSessionId, "declaration persistence was superseded");
++			return {
++				sessionId: expectedSessionId,
++				throughEntryId: this.#entries.at(-1)?.id ?? null,
++				persistence: "flushed",
++			};
++		});
++	}
++
++	getRuntimeRequirements(): readonly RuntimeRequirement[] {
++		return structuredClone(readRuntimeRequirements(this.#header.runtimeRequirements, this.#sessionId));
++	}
++
+ 	getSessionId(): string {
+ 		return this.#sessionId;
+ 	}
+@@ -5506,6 +5552,7 @@ export class SessionManager {
+ 			// discarded on partial sessions (see the catalog rules README).
+ 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
+ 			additionalDirectories: this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
++			runtimeRequirements: structuredClone(this.#header.runtimeRequirements),
+ 			inheritedThroughEntryId: inheritedMarkerWithin(
+ 				entriesToKeep,
+ 				this.#entries,
+@@ -5706,6 +5753,7 @@ export class SessionManager {
+ 		);
+ 		manager.#header.title = sourceHeader?.title;
+ 		manager.#header.titleSource = sourceHeader?.titleSource;
++			manager.#header.runtimeRequirements = structuredClone(sourceHeader?.runtimeRequirements);
+ 		// A reset makes everything copied the parent's; a plain copy keeps the source's own inherited prefix.
+ 		manager.#header.inheritedThroughEntryId = options?.resetInheritedCost
+ 			? history.at(-1)?.id
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 59474078329e6b1e1d7ef8191f5ce536c0d7f825..9dde0edc2d774863fc65ebbc736c0855e134fadd 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -1,3 +1,4 @@
++import { denyEvaluationIngress } from "@oh-my-pi/pi-utils";
+ /**
+  * Subagent execution.
+  *
+@@ -5419,6 +5420,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
+  * read from `options.settings`; a call without settings runs here.
+  */
+ export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
++	denyEvaluationIngress("subagent spawn");
+ 	// A server-scoped manager view never leaves its thread: the run carries the process manager plus the scope as data.
+ 	if (options.mcpManager) {
+ 		const { manager, servers } = unscopeMCPManager(options.mcpManager);
+diff --git a/packages/coding-agent/src/utils/title-generator.ts b/packages/coding-agent/src/utils/title-generator.ts
+index 10160274d14cae8cc70fd85e64992e01ffef3859..6e0cdd48f0144b609b9e646292d8f72b33af2135 100644
+--- a/packages/coding-agent/src/utils/title-generator.ts
++++ b/packages/coding-agent/src/utils/title-generator.ts
+@@ -1,3 +1,4 @@
++import { denyEvaluationIngress } from "@oh-my-pi/pi-utils";
+ /**
+  * Generate session titles using a smol, fast model.
+  */
+@@ -284,6 +285,7 @@ export async function generateSessionTitle(
+ 	signal?: AbortSignal,
+ 	credentialSourceSessionId?: string,
+ 	onUsage?: TitleUsageReporter,
++	beforeInference?: () => void | Promise<void>,
+ ): Promise<string | null> {
+ 	// Defer titling for greetings / acknowledgements / empty input. The default
+ 	// tiny title model can't reliably decline trivial input, so this happens
+@@ -313,6 +315,7 @@ export async function generateSessionTitle(
+ 			titleSystemPrompt,
+ 			credentialSourceSessionId,
+ 			onUsage,
++			beforeInference,
+ 		);
+ 	}
+ 
+@@ -321,6 +324,8 @@ export async function generateSessionTitle(
+ 	// session untitled rather than advancing into a paid fallback candidate.
+ 	try {
+ 		const started = performance.now();
++		denyEvaluationIngress("local title inference");
++		await beforeInference?.();
+ 		let localTitle: string | null;
+ 		if (signal) {
+ 			localTitle = await tinyTitleClient.generate(
+@@ -362,6 +367,7 @@ export async function generateSessionTitle(
+ 		}
+ 		return localTitle;
+ 	} catch (err) {
++		if (err instanceof Error && err.name === "RuntimeRequirementError") throw err;
+ 		logger.warn("title-generator: local tiny model errored; skipping (no online fallback)", {
+ 			titleSessionId: sessionId,
+ 			model: firstModel.id,
+@@ -381,6 +387,7 @@ async function generateTitleOnlineWithModels(
+ 	customSystemPrompt?: string,
+ 	credentialSourceSessionId?: string,
+ 	onUsage?: TitleUsageReporter,
++	beforeInference?: () => void | Promise<void>,
+ ): Promise<string | null> {
+ 	const titleSystemPrompt = customSystemPrompt?.trim() || undefined;
+ 	// The model is always asked to wrap the title in `<title>...</title>` and
+@@ -449,6 +456,8 @@ async function generateTitleOnlineWithModels(
+ 
+ 			const response = await retryTransientCompletion(
+ 				async () => {
++					denyEvaluationIngress("title inference");
++					await beforeInference?.();
+ 					const message = await completeSimple(
+ 						model,
+ 						{
+@@ -522,6 +531,7 @@ async function generateTitleOnlineWithModels(
+ 
+ 			return title;
+ 		} catch (err) {
++			if (err instanceof Error && err.name === "RuntimeRequirementError") throw err;
+ 			if (signal?.aborted || (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError"))) {
+ 				logger.debug("title-generator: aborted", {
+ 					...modelContext,
+diff --git a/packages/utils/src/ar/open.ts b/packages/utils/src/ar/open.ts
+index a4dc327561b72d304eacfa6d4dffa1134abe9055..618acddba5eb14bd0a302aa4b0e6f798c7b8c954 100644
+--- a/packages/utils/src/ar/open.ts
++++ b/packages/utils/src/ar/open.ts
+@@ -24,6 +24,8 @@ const ENCODER = new TextEncoder();
+ export interface OpenArchiveOptions {
+ 	/** Override individual resource ceilings; unset fields keep defaults. */
+ 	limits?: Partial<ArchiveLimits>;
++	/** Refuse unsafe raw member names before any extraction writes. */
++	rejectUnsafePaths?: boolean;
+ }
+ 
+ interface ResolvedArchiveSource {
+@@ -59,7 +61,7 @@ function resolveSource(input: ArchiveSource): ResolvedArchiveSource {
+ export async function openArchive(input: ArchiveSource, options: OpenArchiveOptions = {}): Promise<ArchiveReader> {
+ 	const { source, format, archivePath } = resolveSource(input);
+ 	const limits = { ...DEFAULT_ARCHIVE_LIMITS, ...options.limits };
+-	const readOptions: FormatReadOptions = { limits, archivePath };
++	const readOptions: FormatReadOptions = { limits, archivePath, rejectUnsafePaths: options.rejectUnsafePaths };
+ 	const entries = await formatReaderFor(format)(source, readOptions);
+ 	return new ArchiveReader(format, entries, limits);
+ }
+@@ -166,7 +168,7 @@ export async function extractArchive(
+ 	destDir: string,
+ 	options: OpenArchiveOptions = {},
+ ): Promise<number> {
+-	const archive = await openArchive(input, options);
++	const archive = await openArchive(input, { ...options, rejectUnsafePaths: true });
+ 	const extractRoot = path.resolve(destDir);
+ 	await fs.mkdir(extractRoot, { recursive: true });
+ 	let count = 0;
+diff --git a/packages/utils/src/ar/paths.ts b/packages/utils/src/ar/paths.ts
+index 474f73cfaf6c2bc12c6b17feb91af96dba151c64..06bd88277409b234e0a7b55f34e25e6a6bf70e44 100644
+--- a/packages/utils/src/ar/paths.ts
++++ b/packages/utils/src/ar/paths.ts
+@@ -37,6 +37,13 @@ export function normalizeArchiveEntryPath(rawPath: string): string | undefined {
+ 	return normalizedParts.join("/");
+ }
+ 
++/** Validate original member metadata, before normalizing or silently dropping the name. */
++export function rejectUnsafeMemberPath(raw: string): void {
++	const portable = raw.replace(/\\/g, "/");
++	if (portable.startsWith("/") || /^[A-Za-z]:/.test(portable) || portable.includes("\0") || portable.split("/").includes(".."))
++		throw new ArchiveError(`Unsafe archive member: ${formatArchivePathForError(raw)}`);
++}
++
+ /** Whether raw container metadata spells a directory via a trailing separator. */
+ export function isArchiveDirectoryName(rawPath: string): boolean {
+ 	return rawPath.endsWith("/") || rawPath.endsWith("\\");
+diff --git a/packages/utils/src/ar/tar.ts b/packages/utils/src/ar/tar.ts
+index 98afe4ef33c6c1b3c465acf21138475c3f963b2e..cec6f92b43b0e5e70920f9e6799d7467e02c0136 100644
+--- a/packages/utils/src/ar/tar.ts
++++ b/packages/utils/src/ar/tar.ts
+@@ -14,6 +14,7 @@ import {
+ 	assertArchivePathString,
+ 	formatArchivePathForError,
+ 	normalizeArchiveEntryPath,
++	rejectUnsafeMemberPath,
+ 	normalizeArchiveLookupPath,
+ } from "./paths";
+ import type { ByteSource } from "./source";
+@@ -460,6 +461,7 @@ function renameOldGnuEntries(
+ }
+ 
+ function applyOldGnuNameRecords(
++	strict: boolean,
+ 	data: Uint8Array,
+ 	entries: Map<string, ArchiveIndexEntry>,
+ 	pendingLinks: Map<ArchiveIndexEntry, PendingTarLink>,
+@@ -482,6 +484,7 @@ function applyOldGnuNameRecords(
+ 				"old-GNU target path",
+ 				limits,
+ 			);
++			if (strict) { rejectUnsafeMemberPath(source); rejectUnsafeMemberPath(target); }
+ 			renameOldGnuEntries(
+ 				entries,
+ 				pendingLinks,
+@@ -656,7 +659,7 @@ async function readTarEntries(
+ 		}
+ 		if (typeFlag === "N") {
+ 			const data = await readTarMetadata(stream, size, limits, "old-GNU name metadata");
+-			applyOldGnuNameRecords(data, entries, pendingLinks, limits);
++			applyOldGnuNameRecords(options.rejectUnsafePaths === true, data, entries, pendingLinks, limits);
+ 			continue;
+ 		}
+ 		if (typeFlag === "x" || typeFlag === "X") {
+@@ -702,6 +705,7 @@ async function readTarEntries(
+ 		longLink = undefined;
+ 		localPax = undefined;
+ 
++		if (options.rejectUnsafePaths) rejectUnsafeMemberPath(name);
+ 		const isDirectory = typeFlag === "5" || name.endsWith("/");
+ 		const normalizedPath = normalizeArchiveEntryPath(name);
+ 		if (!normalizedPath) continue;
+diff --git a/packages/utils/src/ar/types.ts b/packages/utils/src/ar/types.ts
+index 80f2672d96020a1673933424f232c11314adc987..db9c052e6b8a4f76b2b4e5a66f2caa4c6168f5cc 100644
+--- a/packages/utils/src/ar/types.ts
++++ b/packages/utils/src/ar/types.ts
+@@ -111,6 +111,7 @@ export interface ArchiveIndexEntry extends ArchiveNode {
+ 
+ /** Context passed to every format reader. */
+ export interface FormatReadOptions {
++	rejectUnsafePaths?: boolean;
+ 	limits: ArchiveLimits;
+ 	/**
+ 	 * Filesystem path of the archive when file-backed. Formats that reference
+diff --git a/packages/utils/src/ar/zip.ts b/packages/utils/src/ar/zip.ts
+index ccb6b2dce731beb72599f64182d54eb098e72b93..34b02e433b6f20cde44b8c39666edbef742e6cc8 100644
+--- a/packages/utils/src/ar/zip.ts
++++ b/packages/utils/src/ar/zip.ts
+@@ -25,6 +25,7 @@ import {
+ 	assertArchivePathString,
+ 	isArchiveDirectoryName,
+ 	normalizeArchiveEntryPath,
++	rejectUnsafeMemberPath,
+ 	normalizeArchiveLookupPath,
+ } from "./paths";
+ import { type ByteSource } from "./source";
+@@ -508,6 +509,7 @@ function parseCentralDirectory(
+ 		if ((flags & (ENCRYPTED_FLAG | STRONG_ENCRYPTION_FLAG)) !== 0 || method === 99) {
+ 			throw new ArchiveError(`Encrypted ZIP member '${rawPath}' is not supported`);
+ 		}
++		if (options.rejectUnsafePaths) rejectUnsafeMemberPath(rawPath);
+ 		const normalizedPath = normalizeArchiveEntryPath(rawPath);
+ 		if (normalizedPath) {
+ 			assertArchiveMemberSizeField(Math.max(values.uncompressedSize, values.compressedSize), normalizedPath);
+diff --git a/packages/utils/src/evaluation-policy.ts b/packages/utils/src/evaluation-policy.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..09e094f37e3c4d08d6eac263215f87f88a881ed6
+--- /dev/null
++++ b/packages/utils/src/evaluation-policy.ts
+@@ -0,0 +1,8 @@
++/** Unattested v19 routes must not consume a host-scoped evaluation or its inputs.
++ * Remember the launch state: clearing a variable must not widen the session. */
++const launchScoped = process.env.OMP_EVALUATION_POLICY !== undefined || process.env.OMP_EVALUATION_POLICY_SHA256 !== undefined;
++export function denyEvaluationIngress(route: string): void {
++	if (launchScoped || process.env.OMP_EVALUATION_POLICY !== undefined || process.env.OMP_EVALUATION_POLICY_SHA256 !== undefined) {
++		throw new Error(`Evaluation policy: unsupported ${route}`);
++	}
++}
+diff --git a/packages/utils/src/index.ts b/packages/utils/src/index.ts
+index b6d1663d9961677eec08927ab112d0d9605b58ca..75db8bb2e9fab44143e717bdb9bc0df479c3a681 100644
+--- a/packages/utils/src/index.ts
++++ b/packages/utils/src/index.ts
+@@ -109,3 +109,5 @@ function cloneJsonNode(value: unknown): unknown {
+ 	}
+ 	return out;
+ }
++
++export { denyEvaluationIngress } from "./evaluation-policy";

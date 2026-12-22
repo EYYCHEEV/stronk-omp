@@ -1,0 +1,2569 @@
+diff --git a/packages/agent/src/compaction/pruning.ts b/packages/agent/src/compaction/pruning.ts
+index 0dfaf5d4a026ba4449a454e12c4bc2eb030187b7..1145caaa4ebf512b6b1452254705502269b2deb1 100644
+--- a/packages/agent/src/compaction/pruning.ts
++++ b/packages/agent/src/compaction/pruning.ts
+@@ -82,6 +82,7 @@ export const DEFAULT_PRUNE_CONFIG: PruneConfig = {
+ };
+ 
+ export interface PruneResult {
++	readonly changedEntryIds: readonly string[];
+ 	prunedCount: number;
+ 	tokensSaved: number;
+ 	/**
+@@ -92,7 +93,7 @@ export interface PruneResult {
+ 	undo(): void;
+ }
+ 
+-const NOTHING_PRUNED: PruneResult = { prunedCount: 0, tokensSaved: 0, undo: () => {} };
++const NOTHING_PRUNED: PruneResult = { changedEntryIds: [], prunedCount: 0, tokensSaved: 0, undo: () => {} };
+ 
+ /** Blank `message` to `notice`, returning the step that restores it. */
+ function blankToolResult(message: ToolResultMessage, notice: string, prunedAt: number): () => void {
+@@ -531,7 +532,12 @@ export function pruneSupersededToolResults(
+ 
+ 	const prunedAt = Date.now();
+ 	const steps = toPrune.map(candidate => blankToolResult(candidate.message, candidate.notice, prunedAt));
+-	return { prunedCount: toPrune.length, tokensSaved, undo: undoAll(steps) };
++	return {
++		changedEntryIds: toPrune.map(c => entries[c.index].id),
++		prunedCount: toPrune.length,
++		tokensSaved,
++		undo: undoAll(steps),
++	};
+ }
+ 
+ export function pruneToolOutputs(
+@@ -662,7 +668,12 @@ export function pruneToolOutputs(
+ 		return blankToolResult(candidate.entry.message as ToolResultMessage, notice, prunedAt);
+ 	});
+ 
+-	return { prunedCount: candidates.length, tokensSaved, undo: undoAll(steps) };
++	return {
++		changedEntryIds: candidates.map(c => c.entry.id),
++		prunedCount: candidates.length,
++		tokensSaved,
++		undo: undoAll(steps),
++	};
+ }
+ 
+ /**
+diff --git a/packages/coding-agent/src/archive/activity.ts b/packages/coding-agent/src/archive/activity.ts
+index 7c0036f4df53f6f6cb103a2d69b6d0b34d219226..05088cf1bb3c90c56106943c9da91636bb2a1669 100644
+--- a/packages/coding-agent/src/archive/activity.ts
++++ b/packages/coding-agent/src/archive/activity.ts
+@@ -4,6 +4,9 @@
+  * reads them in parallel off the JS thread and filters records by time, tool, and regex.
+  */
+ import * as fs from "node:fs";
++import * as path from "node:path";
++import { TempDir } from "@oh-my-pi/pi-utils";
++import { projectJournalFile } from "../session/journal-replay";
+ import {
+ 	type TranscriptCallFilter,
+ 	type TranscriptFile,
+@@ -119,6 +122,42 @@ const LISTED_RECORDS = 30;
+ const PREVIEW_WIDTH = 160;
+ const SUBAGENT_LISTING_CONCURRENCY = 32;
+ 
++/** The released native scanner accepts paths only. Keep logical views private
++ * and scoped to this query; never hand it a superseded physical transcript. */
++async function withScanFiles<T>(
++	files: readonly TranscriptFile[],
++	scan: (files: TranscriptFile[]) => Promise<T>,
++): Promise<T> {
++	const handles: fs.promises.FileHandle[] = [];
++	let tmp: TempDir | undefined;
++	try {
++		const inputs: TranscriptFile[] = [];
++		for (const file of files) {
++			const logical = await projectJournalFile(file.path);
++			if (!logical) {
++				inputs.push(file);
++				continue;
++			}
++			tmp ??= TempDir.createSync("@omp-archive-projection-");
++			const name = path.join(tmp.path(), String(inputs.length));
++			const fd = await fs.promises.open(name, "wx+", 0o600);
++			handles.push(fd);
++			const descriptor = process.platform === "linux" ? `/proc/self/fd/${fd.fd}` : name;
++			if (descriptor !== name) await fs.promises.unlink(name);
++			for (const row of logical.entries) await fd.writeFile(`${JSON.stringify(row)}\n`);
++			if (descriptor === name) {
++				handles.pop();
++				await fd.close();
++			}
++			inputs.push({ ...file, path: descriptor });
++		}
++		return await scan(inputs);
++	} finally {
++		await Promise.all(handles.map(handle => handle.close()));
++		if (tmp) await tmp.remove();
++	}
++}
++
+ /** The newest `scope.limit` tool calls in scope matching `filter`. */
+ export async function archiveCalls(
+ 	filter: TranscriptCallFilter,
+@@ -127,7 +166,9 @@ export async function archiveCalls(
+ 	signal?: AbortSignal,
+ ): Promise<ArchiveView<ArchiveCall[]>> {
+ 	const transcripts = await transcriptsInScope(scope);
+-	const found = await transcriptCalls({ ...transcripts, ...scope.window, filter, flags, limit: scope.limit, signal });
++	const found = await withScanFiles(transcripts.files, files =>
++		transcriptCalls({ files, ...scope.window, filter, flags, limit: scope.limit, signal }),
++	);
+ 	const origin = originOf(transcripts, found.headers, scope);
+ 	const calls = found.calls.map((call): ArchiveCall => ({
+ 		...origin(call.file),
+@@ -171,17 +212,19 @@ export async function archiveGrep(
+ 	if (!options.sources.length)
+ 		return { text: `No matches of ${JSON.stringify(pattern)} ${scopeLabel(scope)}.`, records: [] };
+ 	const transcripts = await transcriptsInScope(scope);
+-	const found = await transcriptGrep({
+-		...transcripts,
+-		...scope.window,
+-		pattern,
+-		flags,
+-		// The native string enum's values are these names.
+-		sources: options.sources as readonly string[] as TranscriptSource[],
+-		tools: options.tools,
+-		limit: scope.limit,
+-		signal,
+-	});
++	const found = await withScanFiles(transcripts.files, files =>
++		transcriptGrep({
++			files,
++			...scope.window,
++			pattern,
++			flags,
++			// The native string enum's values are these names.
++			sources: options.sources as readonly string[] as TranscriptSource[],
++			tools: options.tools,
++			limit: scope.limit,
++			signal,
++		}),
++	);
+ 	const origin = originOf(transcripts, found.headers, scope);
+ 	const hits = found.hits.map((hit): ArchiveGrepHit => ({
+ 		...origin(hit.file),
+@@ -218,15 +261,17 @@ export async function archiveStats(
+ ): Promise<ArchiveView<ArchiveStat[]>> {
+ 	const transcripts = await transcriptsInScope(scope);
+ 	const perOrigin = by === "project" || by === "session";
+-	const found = await transcriptStats({
+-		...transcripts,
+-		...scope.window,
+-		filter,
+-		flags,
+-		// The native string enum's values are these names; projects and sessions are counted per transcript here.
+-		by: perOrigin ? TranscriptStatsKey.PerTranscript : (by as string as TranscriptStatsKey),
+-		signal,
+-	});
++	const found = await withScanFiles(transcripts.files, files =>
++		transcriptStats({
++			files,
++			...scope.window,
++			filter,
++			flags,
++			// The native string enum's values are these names; projects and sessions are counted per transcript here.
++			by: perOrigin ? TranscriptStatsKey.PerTranscript : (by as string as TranscriptStatsKey),
++			signal,
++		}),
++	);
+ 	const origin = originOf(transcripts, found.headers, scope);
+ 	const buckets = new Map<string | null, ArchiveStat>();
+ 	const totals = { calls: 0, errors: 0 };
+@@ -317,14 +362,16 @@ export async function readTranscript(
+ 		throw error;
+ 	}
+ 	if (options.kinds?.length === 0) return { file, records: [] };
+-	const records = await transcriptMessages({
+-		path: file,
+-		// The native string enum's values are these names.
+-		kinds: options.kinds as readonly string[] as TranscriptRecordKind[] | undefined,
+-		...options.window,
+-		limit: options.limit,
+-		signal: options.signal,
+-	});
++	const records = await withScanFiles([{ path: file, newest: 0 }], ([input]) =>
++		transcriptMessages({
++			path: input.path,
++			// The native string enum's values are these names.
++			kinds: options.kinds as readonly string[] as TranscriptRecordKind[] | undefined,
++			...options.window,
++			limit: options.limit,
++			signal: options.signal,
++		}),
++	);
+ 	return { file, records };
+ }
+ 
+diff --git a/packages/coding-agent/src/registry/persisted-scan.ts b/packages/coding-agent/src/registry/persisted-scan.ts
+index 4a924e2dd4305cfa3d4ec27df259ebdbb0635775..7dd385d4595a7b9ec61ad3a6d6cdfaa32858c8fc 100644
+--- a/packages/coding-agent/src/registry/persisted-scan.ts
++++ b/packages/coding-agent/src/registry/persisted-scan.ts
+@@ -382,14 +382,14 @@ function nestedPatchFilesFor(dir: string, transcriptName: string, entries: reado
+ }
+ 
+ /**
+- * Read only the small session prefix needed by the Hub. A subagent's first
+- * `session_init` is written before its conversation, so this never walks a
+- * multi-megabyte historical transcript just to populate one roster row.
++ * Visit the logical metadata prefix. The journal loader validates later
++ * corrections before delivering entries; cancellation still stops that scan.
+  */
+ async function readPersistedAgentMetadata(
+ 	sessionFile: string,
+ 	nestedPatchPaths: readonly string[] = [],
+ 	storage?: SessionStorage,
++	shouldContinue?: () => boolean,
+ ): Promise<PersistedAgentMetadata> {
+ 	// Settle immediately instead of leaving a rejecting promise pending while
+ 	// the transcript stream runs: a stat fault (EACCES/EMFILE/EIO) must not
+@@ -462,7 +462,7 @@ async function readPersistedAgentMetadata(
+ 				};
+ 				return false;
+ 			},
+-			{ maxRecords: MAX_METADATA_LINES },
++			{ maxRecords: MAX_METADATA_LINES, shouldContinue },
+ 			storage,
+ 		);
+ 	} catch (error) {
+@@ -627,7 +627,7 @@ async function registerPersistedSubagentsFromDir(
+ 			if (existing && existing.kind !== "advisor") continue;
+ 			if (!existing || existing.sessionFile !== sessionFile || agentTranscriptStorage(existing) !== storage) {
+ 				const [metadata, rootId] = await Promise.all([
+-					readPersistedAgentMetadata(sessionFile, [], storage),
++					readPersistedAgentMetadata(sessionFile, [], storage, shouldContinue),
+ 					rootSessionId(),
+ 				]);
+ 				if (!shouldContinue()) return;
+@@ -734,6 +734,7 @@ async function registerPersistedSubagentsFromDir(
+ 					sessionFile,
+ 					storage ? [] : nestedPatchFilesFor(dir, name, entries as readonly fs.Dirent[]),
+ 					storage,
++					shouldContinue,
+ 				),
+ 				rootSessionId(),
+ 			]);
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index 0a3db30739d9fdf47ca7d02935129666755f1037..565cd1db91afe815dc8c6f85d71fdd6898001652 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -4933,6 +4933,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	#bindings: { sessionId: string; generation: number; extension: Extension; requirement: RuntimeRequirement; declaration: RuntimeRequirementDeclaration }[] = [];
+ 
+ 	#runtimeGuardNeeded(): boolean {
++		this.sessionManager.assertJournalAdmission();
+ 		return this.#declaring.size > 0 || this.sessionManager.getHeader()?.runtimeRequirements !== undefined;
+ 	}
+ 
+diff --git a/packages/coding-agent/src/session/journal-replay.ts b/packages/coding-agent/src/session/journal-replay.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f58685dacc8320b4082dff52afe271c13b0c7c00
+--- /dev/null
++++ b/packages/coding-agent/src/session/journal-replay.ts
+@@ -0,0 +1,203 @@
++import * as fs from "node:fs";
++import { JournalProjection } from "./session-journal";
++import type { FileEntry, SessionEntry } from "./session-entries";
++import { parseTitleSlotLine, titleUpdateFromSlot, type SessionTitleUpdate } from "./session-title-slot";
++
++const NEW = '"stronkJournal"',
++	BEGIN = '"stronk_begin"',
++	TX = '"stronk_tx"';
++const BEGIN_PREFIX = '{"type":"stronk_begin"';
++/** Before the format tag exists a short write can be indistinguishable from
++ * the first bytes of a legacy entry. Do not authorize a writer on that suffix. */
++function checkCutoverTail(text: string): void {
++	if (!text.length || text.endsWith("\n")) return;
++	const tail = text.slice(text.lastIndexOf("\n") + 1);
++	if (BEGIN_PREFIX.startsWith(tail)) throw new Error("Torn session journal cutover");
++}
++// Probe only for a possible journal. False positives must still take the normal legacy parser.
++export function maybeJournal(text: string): boolean {
++	return text.includes(NEW) || text.includes(BEGIN) || text.includes(TX);
++}
++function fileMayHaveJournal(file: string): boolean {
++	const fd = fs.openSync(file, "r");
++	try {
++		const chunk = Buffer.allocUnsafe(65536);
++		let carry = "";
++		for (;;) {
++			const n = fs.readSync(fd, chunk);
++			if (!n) {
++				checkCutoverTail(carry);
++				return false;
++			}
++			const text = carry + chunk.toString("latin1", 0, n);
++			if (maybeJournal(text)) return true;
++			carry = text.slice(-BEGIN_PREFIX.length - 1);
++		}
++	} finally {
++		fs.closeSync(fd);
++	}
++}
++
++export interface ProjectedJournal {
++	entries: FileEntry[];
++	titleSlot: SessionTitleUpdate | undefined;
++	sourceSize: number;
++	invalidHeader: false;
++	malformedRecords: number;
++	journalTorn: boolean;
++}
++type LogicalVisitor = (entry: FileEntry) => boolean | void;
++function lazyEntry(fd: number, offset: number, length: number): () => SessionEntry {
++	return () => {
++		const bytes = Buffer.allocUnsafe(length);
++		let n = 0;
++		while (n < length) {
++			const got = fs.readSync(fd, bytes, n, length - n, offset + n);
++			if (!got) throw new Error("Journal changed during replay");
++			n += got;
++		}
++		return JSON.parse(bytes.toString("utf8"));
++	};
++}
++/** One pinned input snapshot, no control record ever escapes as a session entry. */
++export class JournalReader {
++	#prefix: FileEntry[] = [];
++	#title?: SessionTitleUpdate;
++	#projected?: JournalProjection;
++	#malformed = 0;
++	#offset = 0;
++	#torn = false;
++	readonly #deferred?: WeakMap<FileEntry, () => SessionEntry>;
++	constructor(private readonly fd?: number) {
++		if (fd !== undefined) this.#deferred = new WeakMap();
++	}
++	line(text: string, terminated: boolean): void {
++		const offset = this.#offset;
++		this.#offset += Buffer.byteLength(text) + (terminated ? 1 : 0);
++		if (this.#projected && !terminated) {
++			this.#torn = true;
++			return;
++		}
++		if (!text.trim()) return;
++		if (offset === 0) {
++			const slot = parseTitleSlotLine(text);
++			if (slot) {
++				this.#title = titleUpdateFromSlot(slot);
++				return;
++			}
++		}
++		let row;
++		try {
++			row = JSON.parse(text);
++		} catch (error) {
++			if (this.#projected || maybeJournal(text))
++				throw new Error("Malformed or torn session journal line", { cause: error });
++			this.#malformed++;
++			return;
++		}
++		if (row?.type === "stronk_begin" || (row?.type === "session" && Object.hasOwn(row, "stronkJournal"))) {
++			if (!terminated || this.#projected) throw new Error("Invalid session journal boundary");
++			if (row.type === "session") {
++				if (row.stronkJournal !== 1 || this.#prefix.length || typeof row.id !== "string")
++					throw new Error("Invalid session journal header");
++				this.#prefix.push(row);
++			} else if (row.v !== 1 || this.#prefix[0]?.type !== "session" || row.sid !== this.#prefix[0].id)
++				throw new Error("Invalid session journal cutover");
++			const header = this.#prefix[0];
++			if (header.type !== "session") throw new Error("Missing session header");
++			if (this.#title) {
++				header.title = this.#title.title;
++				header.titleSource = this.#title.source;
++			}
++			this.#projected = new JournalProjection(this.#prefix, this.#title, row.legacyIds, this.#deferred);
++			this.#prefix = [];
++			header.stronkJournal = 1;
++			return;
++		}
++		if (
++			this.fd !== undefined &&
++			this.#deferred &&
++			row?.id &&
++			row.type !== "session" &&
++			(this.#projected || (this.#prefix[0]?.type === "session" && this.#prefix[0].version === 3))
++		) {
++			const get = lazyEntry(this.fd, offset, this.#offset - offset - (terminated ? 1 : 0));
++			if (!this.#projected) row = { type: row.type, id: row.id, parentId: row.parentId, timestamp: row.timestamp };
++			this.#deferred.set(row, get);
++		}
++		if (this.#projected) this.#projected.apply(row, offset);
++		else {
++			if (row?.type === "stronk_tx") throw new Error("Transaction without journal header");
++			this.#prefix.push(row);
++		}
++	}
++	finish(visit?: LogicalVisitor): ProjectedJournal | undefined {
++		const p = this.#projected;
++		if (!p) return undefined;
++		const entries: FileEntry[] = [];
++		for (const e of p.entries()) {
++			if (visit) {
++				if (visit(e) === false) break;
++			} else entries.push(e);
++		}
++		return {
++			entries,
++			titleSlot: p.title,
++			sourceSize: this.#offset,
++			invalidHeader: false,
++			malformedRecords: this.#malformed,
++			journalTorn: this.#torn,
++		};
++	}
++}
++export function projectJournalText(text: string) {
++	checkCutoverTail(text);
++	if (!maybeJournal(text)) return undefined;
++	const reader = new JournalReader();
++	let from = 0;
++	while (from < text.length) {
++		const to = text.indexOf("\n", from);
++		reader.line(text.slice(from, to < 0 ? text.length : to), to >= 0);
++		if (to < 0) break;
++		from = to + 1;
++	}
++	return reader.finish();
++}
++export async function projectJournalFile(file: string, visit?: LogicalVisitor, shouldContinue?: () => boolean) {
++	if (!fileMayHaveJournal(file)) return undefined;
++	const handle = await fs.promises.open(file, "r");
++	try {
++		const { size } = await handle.stat();
++		const reader = new JournalReader(visit ? handle.fd : undefined);
++		if (!size) return undefined;
++		const stream = handle.createReadStream({ start: 0, end: size - 1, autoClose: false, encoding: "utf8" });
++		const carry: string[] = [];
++		for await (const chunk of stream) {
++			if (shouldContinue?.() === false) return undefined;
++			const text = String(chunk);
++			let from = 0;
++			let to: number;
++			while ((to = text.indexOf("\n", from)) >= 0) {
++				const part = text.slice(from, to);
++				if (carry.length) {
++					carry.push(part);
++					reader.line(carry.join(""), true);
++					carry.length = 0;
++				} else reader.line(part, true);
++				from = to + 1;
++			}
++			if (from < text.length) carry.push(text.slice(from));
++		}
++		if (carry.length) reader.line(carry.join(""), false);
++		return reader.finish(visit);
++	} catch (error) {
++		if (error != null && typeof error === "object" && "code" in error) throw error;
++		// Roster scanners must not turn an invalid committed frame into an
++		// apparently empty agent. Preserve the cause without logging its payload.
++		throw Object.assign(new Error("Malformed session journal; logical history unavailable", { cause: error }), {
++			code: "ERR_SESSION_JOURNAL",
++		});
++	} finally {
++		await handle.close();
++	}
++}
+diff --git a/packages/coding-agent/src/session/session-entries.ts b/packages/coding-agent/src/session/session-entries.ts
+index e319e52a94108fa03a14050dc78de8345a152634..d2ddd2d045f754d9c04d86838c8c02865dec9ea9 100644
+--- a/packages/coding-agent/src/session/session-entries.ts
++++ b/packages/coding-agent/src/session/session-entries.ts
+@@ -85,6 +85,8 @@ export interface SessionHeader {
+ 	/** Preserve unknown or invalid data: it must refuse work, not disappear at resume. */
+ 	runtimeRequirements?: unknown;
+ 	type: "session";
++	/** Physical append-only journal; omitted on legacy and non-file backends. */
++	stronkJournal?: 1;
+ 	version?: number; // v1 sessions don't have this
+ 	id: string;
+ 	title?: string; // Auto-generated title from first message
+diff --git a/packages/coding-agent/src/session/session-journal.ts b/packages/coding-agent/src/session/session-journal.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..36246f50d559446ac58c1be4df1282ef37f4eb7e
+--- /dev/null
++++ b/packages/coding-agent/src/session/session-journal.ts
+@@ -0,0 +1,319 @@
++import { isDeepStrictEqual } from "node:util";
++import { PRESERVE_KEY } from "@oh-my-pi/snapcompact";
++import { readRuntimeRequirements, sameRuntimeRequirement, type RuntimeRequirement } from "./runtime-requirements";
++import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
++import { migrateToCurrentVersion } from "./session-migrations";
++import type { SessionTitleUpdate } from "./session-title-slot";
++
++export type JournalField =
++	| "message.content"
++	| "message.prunedAt"
++	| "message.retryRecovery"
++	| "message.contextSnapshot"
++	| "message.excludeFromContext"
++	| "content"
++	| "excludeFromContext"
++	| "parentId"
++	| "activeLeafId"
++	| "tokensAfter"
++	| "warning"
++	| "withoutThinking";
++export type JournalOp =
++	| ["add", SessionEntry]
++	| ["replace", string, SessionEntry]
++	| ["edit", string, JournalField, unknown]
++	| ["drop", string]
++	| ["roots", string[]]
++	| ["cache", string | null]
++	| ["require", RuntimeRequirement];
++export type JournalChange = { id: string; field?: JournalField };
++const object = (value: unknown): value is Record<string, unknown> =>
++	value !== null && typeof value === "object" && !Array.isArray(value);
++function need(ok: unknown): asserts ok {
++	if (!ok) throw new Error("Invalid or unsupported session journal; refusing replay");
++}
++const entryTypes: Record<SessionEntry["type"], true> = {
++	message: true,
++	model_usage: true,
++	thinking_level_change: true,
++	model_change: true,
++	service_tier_change: true,
++	model_preset: true,
++	sampling_change: true,
++	compaction: true,
++	branch_summary: true,
++	custom: true,
++	custom_message: true,
++	label: true,
++	title_change: true,
++	ttsr_injection: true,
++	session_init: true,
++	mode_change: true,
++	credential_pin: true,
++	reset_boundary: true,
++};
++function entry(value: unknown): asserts value is SessionEntry {
++	need(
++		object(value) &&
++			typeof value.type === "string" &&
++			Object.hasOwn(entryTypes, value.type) &&
++			typeof value.id === "string" &&
++			value.id.length &&
++			(value.parentId === null || typeof value.parentId === "string"),
++	);
++}
++
++// Never resolve an untrusted property path. The same closed field table serves the encoder and replay.
++function fieldSite(e: SessionEntry, field: JournalField): [Record<string, unknown>, string] {
++	const row = e as unknown as Record<string, unknown>;
++	switch (field) {
++		case "message.content":
++		case "message.prunedAt":
++		case "message.retryRecovery":
++		case "message.contextSnapshot":
++		case "message.excludeFromContext":
++			need(e.type === "message" && object(row.message));
++			return [row.message, field.slice(8)];
++		case "content":
++		case "excludeFromContext":
++			need(e.type === "custom_message");
++			return [row, field];
++		case "parentId":
++		case "activeLeafId":
++			return [row, field];
++		case "tokensAfter":
++		case "warning":
++			need(e.type === "compaction");
++			return [row, field];
++		case "withoutThinking":
++			need(e.type === "compaction" && object(row.preserveData));
++			{
++				const slot = row.preserveData[PRESERVE_KEY];
++				need(object(slot));
++				return [slot, field];
++			}
++		default:
++			throw new Error("Unsupported session journal edit field");
++	}
++}
++export function journalEdit(e: SessionEntry, field?: JournalField): JournalOp {
++	if (!field) return ["replace", e.id, e];
++	const [obj, key] = fieldSite(e, field);
++	need(obj[key] !== undefined);
++	return ["edit", e.id, field, obj[key]];
++}
++
++/** Reconcile an exceptional external rewrite request. The usual prune/title/turn path never diffs history. */
++export function diffJournal(
++	disk: readonly FileEntry[],
++	header: SessionHeader,
++	entries: readonly SessionEntry[],
++): JournalOp[] {
++	const old = disk[0];
++	need(old?.type === "session" && old.id === header.id);
++	const ops: JournalOp[] = [];
++	if (!isDeepStrictEqual(old.additionalDirectories, header.additionalDirectories))
++		ops.push(["roots", header.additionalDirectories ?? []]);
++	if (
++		old.taskPromptCacheKey !== header.taskPromptCacheKey ||
++		old.providerPromptCacheKey !== header.providerPromptCacheKey
++	) {
++		need(
++			!header.providerPromptCacheKey &&
++				(header.taskPromptCacheKey === undefined || typeof header.taskPromptCacheKey === "string"),
++		);
++		ops.push(["cache", header.taskPromptCacheKey ?? null]);
++	}
++	const before = readRuntimeRequirements(old.runtimeRequirements, header.id),
++		after = readRuntimeRequirements(header.runtimeRequirements, header.id);
++	need(before.every(a => after.some(b => sameRuntimeRequirement(a, b))));
++	for (const r of after) if (!before.some(b => sameRuntimeRequirement(b, r))) ops.push(["require", r]);
++	const wanted = new Set(entries.map(e => e.id));
++	const byId = new Map<string, SessionEntry>();
++	for (const e of disk) {
++		if (e.type === "session") continue;
++		byId.set(e.id, e);
++		if (!wanted.has(e.id)) ops.push(["drop", e.id]);
++	}
++	for (const e of entries) {
++		const prior = byId.get(e.id);
++		if (!prior) ops.push(["add", e]);
++		else if (!isDeepStrictEqual(prior, e)) ops.push(["replace", e.id, e]);
++	}
++	return ops;
++}
++
++/** Physical records never enter the logical session tree. A failed projection is discarded by its caller. */
++export class JournalProjection {
++	readonly #rows = new Map<string, SessionEntry | (() => SessionEntry)>();
++	readonly #parents = new Map<string, string | null>();
++	#get(id: string) {
++		const e = this.#rows.get(id);
++		return typeof e === "function" ? e() : e;
++	}
++	*entries() {
++		yield this.header;
++		for (const e of this.#rows.values()) yield typeof e === "function" ? e() : e;
++	}
++	readonly header: SessionHeader;
++	title: SessionTitleUpdate | undefined;
++	constructor(
++		prefix: FileEntry[],
++		title: SessionTitleUpdate | undefined,
++		legacyIds?: unknown,
++		private readonly deferred?: WeakMap<FileEntry, () => SessionEntry>,
++	) {
++		need(prefix[0]?.type === "session");
++		this.header = prefix[0];
++		this.title = title;
++		if (legacyIds !== undefined) {
++			need(
++				Array.isArray(legacyIds) &&
++					legacyIds.length === prefix.length - 1 &&
++					legacyIds.every(id => typeof id === "string" && id.length),
++			);
++		}
++		migrateToCurrentVersion(prefix, legacyIds as string[] | undefined);
++		for (let i = 1; i < prefix.length; i++) {
++			const e = prefix[i];
++			need(e.type !== "session" && !this.#rows.has(e.id));
++			this.#rows.set(e.id, this.deferred?.get(e) ?? e);
++			this.#parents.set(e.id, e.parentId);
++		}
++	}
++	apply(record: unknown, offset: number) {
++		need(object(record));
++		if (record.type !== "stronk_tx") {
++			entry(record);
++			this.#add(record);
++			return;
++		}
++		need(
++			record.v === 1 &&
++				record.sid === this.header.id &&
++				record.at === offset &&
++				typeof record.tx === "string" &&
++				record.tx.length > 0 &&
++				Array.isArray(record.ops) &&
++				record.ops.length > 0,
++		);
++		const touched = new Set<string>();
++		const dropped = new Set<string>();
++		const reparented = new Set<string>();
++		for (const op of record.ops) {
++			need(Array.isArray(op));
++			const [kind, a, b, c] = op;
++			switch (kind) {
++				case "add":
++					need(op.length === 2);
++					entry(a);
++					this.#add(a);
++					touched.add(a.id);
++					break;
++				case "replace": {
++					entry(b);
++					const prev = this.#get(a);
++					need(op.length === 3 && a === b.id && prev?.type === b.type);
++					if (prev.parentId !== b.parentId) reparented.add(a);
++					this.#parents.set(a, b.parentId);
++					this.#rows.set(a, b);
++					touched.add(a);
++					break;
++				}
++				case "drop":
++					need(op.length === 2 && this.#rows.delete(a));
++					this.#parents.delete(a);
++					dropped.add(a);
++					break;
++				case "edit": {
++					const e = this.#get(a);
++					need(op.length === 4 && e);
++					const [obj, key] = fieldSite(e, b);
++					switch (b) {
++						case "content":
++						case "message.content":
++							need(typeof c === "string" || Array.isArray(c));
++							break;
++						case "warning":
++							need(typeof c === "string");
++							break;
++						case "parentId":
++						case "activeLeafId":
++							need(c === null || typeof c === "string");
++							break;
++						case "tokensAfter":
++						case "message.prunedAt":
++							need(Number.isFinite(c));
++							break;
++						case "excludeFromContext":
++						case "message.excludeFromContext":
++							need(typeof c === "boolean");
++							break;
++						default:
++							need(object(c));
++					}
++					obj[key] = c;
++					if (b === "parentId") {
++						reparented.add(a);
++						this.#parents.set(a, e.parentId);
++					}
++					this.#rows.set(a, e);
++					touched.add(a);
++					break;
++				}
++				case "roots":
++					need(op.length === 2 && Array.isArray(a) && a.every(p => typeof p === "string"));
++					if (a.length) this.header.additionalDirectories = a;
++					else delete this.header.additionalDirectories;
++					break;
++				case "cache":
++					need(op.length === 2 && (a === null || typeof a === "string"));
++					if (a === null) delete this.header.taskPromptCacheKey;
++					else this.header.taskPromptCacheKey = a;
++					delete this.header.providerPromptCacheKey;
++					break;
++				case "require": {
++					need(op.length === 2);
++					const [r] = readRuntimeRequirements([a], this.header.id);
++					const current = readRuntimeRequirements(this.header.runtimeRequirements, this.header.id);
++					if (!current.some(p => sameRuntimeRequirement(p, r))) this.header.runtimeRequirements = [...current, r];
++					break;
++				}
++				default:
++					throw new Error("Unsupported session journal operation");
++			}
++		}
++		if (dropped.size) {
++			for (const parent of this.#parents.values()) need(parent === null || !dropped.has(parent));
++		}
++		for (const id of reparented) {
++			const seen = new Set<string>([id]);
++			let parent = this.#parents.get(id);
++			while (parent != null) {
++				need(this.#parents.has(parent) && !seen.has(parent));
++				seen.add(parent);
++				parent = this.#parents.get(parent);
++			}
++		}
++		for (const id of touched) {
++			const row = this.#get(id);
++			if (row)
++				need(
++					(row.parentId === null || this.#rows.has(row.parentId)) &&
++						(row.activeLeafId == null || this.#rows.has(row.activeLeafId)),
++				);
++		}
++	}
++	#add(e: SessionEntry) {
++		need(!this.#rows.has(e.id));
++		need(e.parentId === null || this.#rows.has(e.parentId));
++		this.#parents.set(e.id, e.parentId);
++		this.#rows.set(e.id, this.deferred?.get(e) ?? e);
++		if (e.type === "title_change") {
++			need(typeof e.title === "string" && (e.source === "auto" || e.source === "user"));
++			this.header.title = e.title;
++			this.header.titleSource = e.source;
++			this.title = { title: e.title, source: e.source, updatedAt: e.timestamp };
++		}
++	}
++}
+diff --git a/packages/coding-agent/src/session/session-listing.ts b/packages/coding-agent/src/session/session-listing.ts
+index 612a5ac026c47fa24e437fcbf0b2dff28697d495..9b21283e009b8a6068e911f485519f7a56ed3d19 100644
+--- a/packages/coding-agent/src/session/session-listing.ts
++++ b/packages/coding-agent/src/session/session-listing.ts
+@@ -29,6 +29,7 @@ import {
+ 	resolveSessionLeafId,
+ } from "./session-entries";
+ import { visitEntriesFromFile } from "./session-loader";
++import { projectJournalFile } from "./journal-replay";
+ import { computeDefaultSessionDirAsync } from "./session-paths";
+ import {
+ 	FileSessionStorage,
+@@ -658,14 +659,54 @@ async function scanSessionFile(
+ 		return cached.info ? { ...cached.info } : undefined;
+ 	}
+ 	try {
+-		const [content, suffix] = await storage.readTextSlices(
+-			file,
+-			SESSION_LIST_PREFIX_BYTES,
+-			withStatus ? SESSION_LIST_SUFFIX_BYTES : 0,
+-		);
++		const preview: Record<string, unknown>[] = [];
++		let previewLeft = SESSION_LIST_PREFIX_BYTES,
++			journalMessages = 0,
++			journalAssistant = 0;
++		let journalSummary: string | undefined;
++		const journalTail: SessionTail = { status: "unknown" };
++		let firstUser = false;
++		const projected =
++			storage instanceof FileSessionStorage
++				? await projectJournalFile(file, e => {
++						if (e.type === "session") {
++							preview.push({ ...e });
++							return;
++						}
++						if (e.type === "compaction" && e.shortSummary) journalSummary = e.shortSummary;
++						if (e.type === "custom_message" && !firstUser && skillInvocation(e)) {
++							preview.push({ ...e });
++							firstUser = true;
++						}
++						if (e.type !== "message") return;
++						journalMessages++;
++						const m = e.message;
++						if (withStatus) journalTail.status = statusFromTailMessage(m);
++						if (m.role === "assistant") {
++							journalAssistant++;
++							journalTail.model =
++								m.provider && m.model
++									? singleLine(stripControl(`${m.provider}/${m.model}`)).trim() || undefined
++									: undefined;
++						}
++						if (
++							(m.role === "user" || m.role === "assistant") &&
++							(previewLeft > 0 || (!firstUser && m.role === "user"))
++						) {
++							const text = recordText(m.content).slice(0, previewLeft || SESSION_LIST_PREFIX_BYTES);
++							previewLeft = Math.max(0, previewLeft - text.length);
++							if (m.role === "user" && text) firstUser = true;
++							preview.push({ type: "message", message: { role: m.role, content: text } });
++						}
++					})
++				: undefined;
++		const [content, rawSuffix] = projected
++			? ["", ""]
++			: await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, withStatus ? SESSION_LIST_SUFFIX_BYTES : 0);
+ 		const { size, mtime } = stat;
+-		const entries = parseJsonlLenient<Record<string, unknown>>(content);
+-		const header = parseSessionListHeader(content, entries);
++		const entries = projected ? preview : parseJsonlLenient<Record<string, unknown>>(content);
++		const header = projected ? sessionListHeaderFromRecord(entries[0]) : parseSessionListHeader(content, entries);
++		const suffix = rawSuffix;
+ 		if (!header) {
+ 			// Cache the negative result too: an unparseable file stays unparseable
+ 			// until its stat identity changes.
+@@ -677,7 +718,7 @@ async function scanSessionFile(
+ 		let assistantTurns = 0;
+ 		let firstMessage = "";
+ 		const allMessages: string[] = [];
+-		let shortSummary: string | undefined;
++		let shortSummary: string | undefined = journalSummary;
+ 
+ 		for (let i = 1; i < entries.length; i++) {
+ 			const entry = entries[i] as {
+@@ -716,14 +757,16 @@ async function scanSessionFile(
+ 			}
+ 		}
+ 
+-		assistantTurns = Math.max(assistantTurns, countAssistantMarkers(content), countAssistantMarkers(suffix));
++		assistantTurns = projected
++			? journalAssistant
++			: Math.max(assistantTurns, countAssistantMarkers(content), countAssistantMarkers(suffix));
+ 		// Records between the bounded windows go unseen: a first prompt behind a
+ 		// large leading entry (memory recall, attachment) or a reply (after a
+ 		// `/skill:` invocation), and an assistant record that fits in neither
+ 		// window. Recover both in one line-boundary pass rather than trusting the gap.
+ 		let needPrompt = !firstMessage;
+ 		let needTurn = assistantTurns === 0;
+-		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES) {
++		if (!projected && (needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES) {
+ 			const recover = (line: string): boolean => {
+ 				// A skill-started session's first record holds the whole SKILL.md, past the prefix window.
+ 				const invocation = needPrompt ? skillInvocationLine(line) : undefined;
+@@ -772,7 +815,7 @@ async function scanSessionFile(
+ 			}
+ 		}
+ 		firstMessage ||= extractFirstDisplayMessageFromPrefix(content) ?? "";
+-		const messageCount = Math.max(parsedMessageCount, countMessageMarkers(content));
++		const messageCount = projected ? journalMessages : Math.max(parsedMessageCount, countMessageMarkers(content));
+ 		const info: SessionInfo = {
+ 			path: file,
+ 			id: header.id,
+@@ -790,7 +833,7 @@ async function scanSessionFile(
+ 			size,
+ 			firstMessage: firstMessage || "(no messages)",
+ 			allMessagesText: allMessages.length > 0 ? allMessages.join(" ") : firstMessage,
+-			...(withStatus ? deriveSessionTail(suffix) : { status: undefined }),
++			...(withStatus ? (projected ? journalTail : deriveSessionTail(suffix)) : { status: undefined }),
+ 		};
+ 		// The cache keeps its own shallow copy; hits also hand out copies, so
+ 		// callers can never mutate the shared cached object.
+@@ -1265,6 +1308,13 @@ interface SessionActivity {
+  * header's creation time, and to `-Infinity` for an unreadable file.
+  */
+ async function lastActivity(session: SessionInfo, storage: SessionStorage): Promise<SessionActivity> {
++	if (storage instanceof FileSessionStorage) {
++		let last: SessionActivity = { time: session.created.getTime(), id: undefined };
++		const projected = await projectJournalFile(session.path, e => {
++			if (movesConversation(e)) last = { time: Date.parse(e.timestamp), id: e.id };
++		});
++		if (projected) return last;
++	}
+ 	for (let window = ACTIVITY_TAIL_BYTES; ; window *= 4) {
+ 		let suffix: string;
+ 		try {
+diff --git a/packages/coding-agent/src/session/session-loader.ts b/packages/coding-agent/src/session/session-loader.ts
+index 6e5ddc45bfa5268d2b0dbb206d87c7b9640b23cf..2424da7cae3073eb270aea4fa712e5abad6f8d30 100644
+--- a/packages/coding-agent/src/session/session-loader.ts
++++ b/packages/coding-agent/src/session/session-loader.ts
+@@ -32,6 +32,7 @@ import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./s
+ import { customSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
+ import { enotdir } from "./session-storage-errors";
+ import { readSessionHeaderPrefix } from "./session-header-id";
++import { projectJournalFile, projectJournalText, type ProjectedJournal } from "./journal-replay";
+ import {
+ 	parseTitleSlotFromContent,
+ 	parseTitleSlotLine,
+@@ -140,6 +141,8 @@ export interface SessionLoadResult {
+ 	entries: FileEntry[];
+ 	titleSlot: SessionTitleUpdate | undefined;
+ 	malformedRecords: number;
++	journalTorn?: boolean;
++	sourceIdentity?: { dev: number; ino: number };
+ 	/** Byte length of the snapshot actually parsed, or `null` when the path did not exist. */
+ 	sourceSize?: number | null;
+ 	/** Whether non-empty session data was found without a valid leading session header. */
+@@ -194,6 +197,8 @@ function sessionContentReader(content: string) {
+ 
+ /** Parse session JSONL while stripping and folding the optional fixed title slot. */
+ export function parseSessionContent(content: string): SessionLoadResult {
++	const projected = projectJournalText(content);
++	if (projected) return projected;
+ 	const reader = sessionContentReader(content);
+ 	return reader.result(parseJsonlLenient<FileEntry>(reader.body, reader));
+ }
+@@ -213,6 +218,43 @@ export async function visitEntriesFromFileStream(
+ 	filePath: string,
+ 	visit: (entry: FileEntry) => void | boolean,
+ 	options: VisitEntriesFromFileStreamOptions = {},
++): Promise<SessionTitleUpdate | undefined> {
++	// A later correction may remove the first matching message. Only apply visitor
++	// limits after folding a stable journal snapshot, never to its physical prefix.
++	let projection: ProjectedJournal | undefined;
++	let count = 0,
++		seenBytes = 0;
++	try {
++		projection = await projectJournalFile(
++			filePath,
++			entry => {
++				if (options.shouldContinue?.() === false || count++ >= (options.maxRecords ?? Infinity)) return false;
++				if (
++					options.maxBytes !== undefined &&
++					(seenBytes += Buffer.byteLength(JSON.stringify(entry)) + 1) > options.maxBytes
++				)
++					return false;
++				return visit(entry);
++			},
++			options.shouldContinue,
++		);
++	} catch (error) {
++		if (!options.throwIfMissing && isEnoent(error)) return undefined;
++		throw error;
++	}
++	if (projection) {
++		options.onBytesConsumed?.(projection.sourceSize);
++		for (let i = 0; i < projection.malformedRecords; i++) options.onMalformedRecord?.();
++		return projection.titleSlot;
++	}
++	if (options.shouldContinue?.() === false) return undefined;
++	return visitLegacyEntriesFromFileStream(filePath, visit, options);
++}
++
++async function visitLegacyEntriesFromFileStream(
++	filePath: string,
++	visit: (entry: FileEntry) => void | boolean,
++	options: VisitEntriesFromFileStreamOptions,
+ ): Promise<SessionTitleUpdate | undefined> {
+ 	let titleSlot: SessionTitleUpdate | undefined;
+ 	let sawFirstLine = false;
+@@ -445,10 +487,16 @@ export async function loadEntriesFromFileStream(
+ 	filePath: string,
+ 	options?: Pick<VisitEntriesFromFileStreamOptions, "throwIfMissing">,
+ ): Promise<SessionLoadResult> {
++	try {
++		const journal = await projectJournalFile(filePath);
++		if (journal) return journal;
++	} catch (error) {
++		if (!isEnoent(error) || options?.throwIfMissing) throw error;
++	}
+ 	const entries: FileEntry[] = [];
+ 	let malformedRecords = 0;
+ 	let bytesConsumed = 0;
+-	const titleSlot = await visitEntriesFromFileStream(
++	const titleSlot = await visitLegacyEntriesFromFileStream(
+ 		filePath,
+ 		entry => {
+ 			entries.push(entry);
+@@ -489,8 +537,14 @@ async function loadWithKnownSize(
+ 	if (shouldStreamEntries(storage, size)) {
+ 		loaded = await loadEntriesFromFileStream(filePath, { throwIfMissing: options?.throwIfMissing });
+ 	} else {
+-		const reader = sessionContentReader(await storage.readText(filePath));
+-		loaded = reader.result(await parseJsonlLenientAsync<FileEntry>(reader.body, reader));
++		const content = await storage.readText(filePath);
++		const projected = projectJournalText(content);
++		if (projected) {
++			loaded = projected;
++		} else {
++			const reader = sessionContentReader(content);
++			loaded = reader.result(await parseJsonlLenientAsync<FileEntry>(reader.body, reader));
++		}
+ 	}
+ 	return loaded.invalidHeader ? { ...loaded, entries: [] } : loaded;
+ }
+@@ -522,8 +576,21 @@ export async function loadSessionFile(
+ 	options: LoadSessionOptions = {},
+ ): Promise<SessionLoadResult> {
+ 	try {
+-		const statSize = storage.statSync(filePath).size;
+-		return await loadWithKnownSize(filePath, storage, statSize, options);
++		const identity = storage instanceof FileSessionStorage ? await fs.stat(filePath) : undefined;
++		const statSize = identity?.size ?? storage.statSync(filePath).size;
++		const loaded = await loadWithKnownSize(filePath, storage, statSize, options);
++		if (identity) {
++			const after = await fs.stat(filePath);
++			if (
++				after.dev !== identity.dev ||
++				after.ino !== identity.ino ||
++				after.size !== loaded.sourceSize ||
++				after.mtimeMs !== identity.mtimeMs
++			)
++				throw new Error("Session changed during read; reopen before writing");
++			loaded.sourceIdentity = { dev: after.dev, ino: after.ino };
++		}
++		return loaded;
+ 	} catch (caught) {
+ 		// Windows reports ENOENT where POSIX reports ENOTDIR for a path running
+ 		// through a regular file; restore ENOTDIR so that path error is never
+@@ -560,7 +627,9 @@ export async function loadEntriesFromFile(
+ 	storage: SessionStorage = new FileSessionStorage(),
+ 	options?: { throwIfMissing?: boolean },
+ ): Promise<FileEntry[]> {
+-	return (await loadSessionFile(filePath, storage, options)).entries;
++	const loaded = await loadSessionFile(filePath, storage, options);
++	if (loaded.journalTorn && options?.throwIfMissing) throw new Error("Torn journal cannot be forked safely");
++	return loaded.entries;
+ }
+ 
+ /**
+diff --git a/packages/coding-agent/src/session/session-maintenance.ts b/packages/coding-agent/src/session/session-maintenance.ts
+index 1a1e359b263358572ede86492419c5de87d28403..36ae1a08d4f5ade7efe2e9298b7906b8cf755299 100644
+--- a/packages/coding-agent/src/session/session-maintenance.ts
++++ b/packages/coding-agent/src/session/session-maintenance.ts
+@@ -1058,7 +1058,12 @@ export class SessionMaintenance {
+ 	/** Persists a prune (undoing it if the rewrite fails) and rebuilds the live context from the rewritten branch. */
+ 	async #persistPrune(result: PruneResult, advisorRebaseReason: string): Promise<void> {
+ 		try {
+-			await this.#host.sessionManager.rewriteEntries();
++			await this.#host.sessionManager.rewriteEntries(
++				result.changedEntryIds.flatMap(id => [
++					{ id, field: "message.content" as const },
++					{ id, field: "message.prunedAt" as const },
++				]),
++			);
+ 		} catch (error) {
+ 			result.undo();
+ 			throw error;
+@@ -2645,7 +2650,7 @@ export class SessionMaintenance {
+ 				const entry = this.#host.sessionManager.getLatestCompaction();
+ 				if (entry) {
+ 					entry.warning = warning;
+-					await this.#host.sessionManager.rewriteEntries();
++					await this.#host.sessionManager.rewriteEntries([{ id: entry.id, field: "warning" }]);
+ 				}
+ 				this.#host.emitNotice("warning", warning, "compaction");
+ 				return { ...COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION, historyRewritten: true };
+@@ -6517,7 +6522,7 @@ export class SessionMaintenance {
+ 			[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
+ 		};
+ 		try {
+-			await this.#host.sessionManager.rewriteEntries();
++			await this.#host.sessionManager.rewriteEntries([{ id: entry.id, field: "withoutThinking" }]);
+ 		} catch (error) {
+ 			entry.preserveData = preserveData;
+ 			logger.warn("Persisting the snapcompact archive without reasoning failed", {
+@@ -7087,7 +7092,7 @@ export class SessionMaintenance {
+ 						const stampEntry = this.#host.sessionManager.getLatestCompaction();
+ 						if (stampEntry) {
+ 							stampEntry.warning = deadEndWarning;
+-							await this.#host.sessionManager.rewriteEntries();
++							await this.#host.sessionManager.rewriteEntries([{ id: stampEntry.id, field: "warning" }]);
+ 						}
+ 					}
+ 					// A successful frame rescue rewrote history and activated a new
+@@ -7988,7 +7993,7 @@ export class SessionMaintenance {
+ 			const postRescueTokensAfter = this.#projectCurrentBranchContextTokens();
+ 			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
+ 				savedCompactionEntry.tokensAfter = postRescueTokensAfter;
+-				await this.#host.sessionManager.rewriteEntries();
++				await this.#host.sessionManager.rewriteEntries([{ id: savedCompactionEntry.id, field: "tokensAfter" }]);
+ 			}
+ 		}
+ 		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
+@@ -8002,7 +8007,7 @@ export class SessionMaintenance {
+ 			const stampEntry = this.#host.sessionManager.getLatestCompaction() ?? savedCompactionEntry;
+ 			if (stampEntry) {
+ 				stampEntry.warning = deadEndWarning;
+-				await this.#host.sessionManager.rewriteEntries();
++				await this.#host.sessionManager.rewriteEntries([{ id: stampEntry.id, field: "warning" }]);
+ 			}
+ 		}
+ 
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 8a28f01c73549342d0f92bd7c885b0020d4dc00c..1113415f65f0cfcd6d851279898b0214167d1232 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -156,6 +156,7 @@ import {
+ 	writeTerminalBreadcrumb,
+ } from "./session-paths";
+ import { forgetExternalizedBlobs, prepareEntryForPersistence } from "./session-persistence";
++import { diffJournal, journalEdit, type JournalChange, type JournalOp } from "./session-journal";
+ import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
+ import {
+ 	customSessionStorage,
+@@ -1366,6 +1367,10 @@ export class SessionManager {
+ 	#loadedMalformedRecords = 0;
+ 	/** Byte length this manager last loaded or durably wrote; `null` means the path was absent. */
+ 	#expectedDiskSize: number | null = null;
++	#journalIdentity?: { path: string; dev: number; ino: number };
++	#journalDirIdentity?: { file: string; dev: bigint; ino: bigint; birthtimeNs: bigint };
++	#unconfirmedJournal?: string;
++	#journalBatchAdds?: SessionEntry[];
+ 	/**
+ 	 * Generation of the latest deferred publish queued on a `defersSyncPublish`
+ 	 * backend. A deferred-rewrite confirmation older than the latest queued
+@@ -2074,6 +2079,11 @@ export class SessionManager {
+ 			sessionFile === this.#sessionFile && this.#sessionOwnedElsewhere()
+ 				? this.#moveOffSessionFile("open-elsewhere")
+ 				: sessionFile;
++		if (this.#storage instanceof FileSessionStorage) {
++			if (commitGuard && !commitGuard()) throw new Error("Journal repair superseded");
++			this.#writeJournal(this.#storage);
++			return;
++		}
+ 		const body = this.#serializeBody();
+ 		const options = { expectedSize: this.#expectedDiskSize, commitGuard };
+ 		try {
+@@ -2124,6 +2134,193 @@ export class SessionManager {
+ 		this.#expectedDiskSize = (this.#expectedDiskSize ?? 0) + Buffer.byteLength(line, "utf8");
+ 	}
+ 
++	/** A competing writer may have declared another lane. Do not dispatch more
++	 * work on a stale view until a fresh, verified session open. */
++	assertJournalAdmission(): void {
++		if (this.#unconfirmedJournal === this.#sessionId) {
++			throw new RuntimeRequirementError(this.#sessionId, "journal changed; reopen before continuing");
++		}
++	}
++
++	#recordJournalDir(file: string): void {
++		try {
++			const stat = fs.statSync(path.dirname(file), { bigint: true });
++			this.#journalDirIdentity = { file, dev: stat.dev, ino: stat.ino, birthtimeNs: stat.birthtimeNs };
++		} catch (error) {
++			if (!isEnoent(error)) throw error;
++			this.#journalDirIdentity = undefined;
++		}
++	}
++
++	#journalDirKept(file: string): boolean {
++		let stat: fs.BigIntStats;
++		try {
++			stat = fs.statSync(path.dirname(file), { bigint: true });
++		} catch (error) {
++			if (isEnoent(error)) return false;
++			throw error;
++		}
++		const kept = this.#journalDirIdentity;
++		if (!kept || kept.file !== file) return true;
++		return stat.ino === kept.ino && stat.dev === kept.dev && stat.birthtimeNs === kept.birthtimeNs;
++	}
++
++	/** A missing journal is materialized once. Subsequent writes are ordinary entries or one atomic delta line. */
++	#writeJournal(storage: FileSessionStorage, changes?: JournalOp[], ordinary?: SessionEntry, retries = 0): void {
++		let file = this.#liveRelocationWritePath() ?? this.#sessionFile;
++		if (!file || this.#released) return;
++		this.assertJournalAdmission();
++		if (this.#sessionOwnedElsewhere()) {
++			this.#unconfirmedJournal = this.#sessionId;
++			// A stale manager must not continue without a restriction since added to
++			// its source journal. A new session ID is not a fresh admission.
++			const disk = parseSessionContent(storage.readTextSync(file));
++			const h = disk.entries[0];
++			if (disk.journalTorn || disk.invalidHeader || h?.type !== "session")
++				throw new RuntimeRequirementError(this.#sessionId, "unconfirmed source journal");
++			if (h.id === this.#sessionId) {
++				const ours = readRuntimeRequirements(this.#header.runtimeRequirements, this.#sessionId);
++				if (
++					readRuntimeRequirements(h.runtimeRequirements, h.id).some(
++						r => !ours.some(s => sameRuntimeRequirement(r, s)),
++					)
++				)
++					throw new RuntimeRequirementError(this.#sessionId, "changed source requirements; reopen the session");
++			}
++			this.#unconfirmedJournal = undefined;
++			file = this.#moveOffSessionFile("open-elsewhere");
++		}
++		let expected = this.#expectedDiskSize;
++		if (this.#diskFailure) {
++			// Do not confirm a later lane/header receipt while a preceding completed
++			// event is still missing. Reconcile the confirmed prefix first.
++			changes = undefined;
++			ordinary = undefined;
++		}
++		if (expected !== null && expected > 0) {
++			let stat: fs.Stats | undefined;
++			try {
++				stat = fs.statSync(file);
++			} catch (error) {
++				if (!isEnoent(error)) throw error;
++				if (!this.#journalDirKept(file)) return;
++				logger.warn("Session file was deleted while open; rewriting it", { sessionFile: file });
++				expected = null;
++				this.#journalIdentity = undefined;
++			}
++			if (stat && expected !== null) {
++				const previous = this.#journalIdentity;
++				if (
++					previous?.path === file &&
++					(previous.dev !== stat.dev || previous.ino !== stat.ino || stat.size < expected)
++				) {
++					this.#unconfirmedJournal = this.#sessionId;
++					throw new Error("Session journal was replaced or shortened; reopen before appending");
++				}
++				if (stat.size > expected) {
++					this.#unconfirmedJournal = this.#sessionId;
++					// Only independent ordinary additions can be reconciled. A competing
++					// transaction could have changed admission, an edit target or a branch.
++					const fd = fs.openSync(file, "r");
++					try {
++						const tail = Buffer.allocUnsafe(stat.size - expected);
++						if (fs.readSync(fd, tail, 0, tail.length, expected) !== tail.length || tail.at(-1) !== 10)
++							throw new Error("Session journal has an unconfirmed write");
++						const foreign: SessionEntry[] = [];
++						for (const line of tail.toString("utf8").trimEnd().split("\n")) {
++							const e = JSON.parse(line);
++							if (
++								e.type !== "message" ||
++								typeof e.id !== "string" ||
++								(!this.#index.has(e.parentId) && e.parentId !== null && !foreign.some(p => p.id === e.parentId)) ||
++								this.#index.has(e.id)
++							)
++								throw new Error("Concurrent journal mutation; reopen before appending");
++							foreign.push(e);
++						}
++						resolveBlobRefsInEntriesSync(foreign, this.#blobs);
++						this.#adoptForeignEntries(foreign, stat.size);
++						this.#unconfirmedJournal = undefined;
++					} finally {
++						fs.closeSync(fd);
++					}
++					if (retries >= MAX_WRITE_CONFLICT_RECOVERIES) this.#moveOffSessionFile("contested");
++					return this.#writeJournal(storage, changes, ordinary, retries + 1);
++				}
++			}
++		}
++		let bytes = "";
++		if (expected === null || expected === 0) {
++			bytes = `${JSON.stringify({ ...this.#header, stronkJournal: 1 })}\n`;
++			for (const e of this.#entries) bytes += this.#lineFor(e);
++		} else {
++			const cutover = this.#header.stronkJournal !== 1;
++			if (cutover || (!ordinary && !changes)) {
++				const content = storage.readTextSync(file);
++				if (Buffer.byteLength(content) !== expected)
++					throw new SessionWriteConflictError(file, expected, Buffer.byteLength(content));
++				const disk = parseSessionContent(content);
++				if (disk.journalTorn) throw new Error("Torn session journal; cannot safely reconcile");
++				const header = disk.entries[0];
++				if (header?.type !== "session" || header.id !== this.#sessionId)
++					throw new Error("Session journal identity mismatch");
++				if (cutover) {
++					if (!content.endsWith("\n")) {
++						JSON.parse(content.slice(content.lastIndexOf("\n") + 1)); // Never commit a torn suffix.
++						bytes += "\n";
++					}
++					const unindexed = disk.entries.length > 1 && disk.entries.slice(1).every(e => !e.id);
++					const legacyIds =
++						(header.version ?? 1) < 2 || unindexed
++							? this.#entries.slice(0, disk.entries.length - 1).map(e => e.id)
++							: undefined;
++					migrateToCurrentVersion(disk.entries, legacyIds);
++					bytes += `${JSON.stringify({ type: "stronk_begin", v: 1, sid: this.#sessionId, legacyIds })}\n`;
++				}
++				if (!ordinary && !changes)
++					changes = diffJournal(
++						disk.entries,
++						this.#header,
++						this.#entries.map(e => JSON.parse(this.#lineFor(e))),
++					);
++			}
++			if (ordinary) bytes += this.#lineFor(ordinary);
++			else if (changes?.length)
++				bytes += `${JSON.stringify({ type: "stronk_tx", v: 1, sid: this.#sessionId, tx: Bun.randomUUIDv7(), at: expected + Buffer.byteLength(bytes), ops: changes })}\n`;
++		}
++		const identity = this.#journalIdentity?.path === file && expected !== null ? this.#journalIdentity : undefined;
++		let stat: fs.Stats;
++		try {
++			stat = storage.appendJournal(file, this.#sessionId, expected, identity, bytes);
++		} catch (error) {
++			if (isEnoent(error) && expected !== null && retries <= MAX_WRITE_CONFLICT_RECOVERIES) {
++				if (!this.#journalDirKept(file)) return;
++				logger.warn("Session file was deleted while open; rewriting it", { sessionFile: file });
++				this.#expectedDiskSize = null;
++				this.#journalIdentity = undefined;
++				return this.#writeJournal(storage, changes, ordinary, retries + 1);
++			}
++			if (
++				error instanceof SessionWriteConflictError &&
++				retries <= MAX_WRITE_CONFLICT_RECOVERIES &&
++				error.actualSize !== null &&
++				expected !== null &&
++				error.actualSize > expected
++			)
++				return this.#writeJournal(storage, changes, ordinary, retries);
++			throw error;
++		}
++		this.#journalIdentity = { path: file, dev: stat.dev, ino: stat.ino };
++		this.#recordJournalDir(file);
++		this.#header.stronkJournal = 1;
++		this.#expectedDiskSize = stat.size;
++		this.#fileIsCurrent = true;
++		this.#rewriteRequired = false;
++		this.#hasTitleSlot = false;
++		this.#clearDiskError();
++		if (expected === null || expected === 0) this.#materializeBreadcrumb();
++	}
++
+ 	#recordFullRewrite(bytes: number): void {
+ 		this.#expectedDiskSize = bytes;
+ 	}
+@@ -2257,6 +2454,10 @@ export class SessionManager {
+ 		if (!targetPath) return;
+ 
+ 		try {
++			if (this.#storage instanceof FileSessionStorage) {
++				this.#writeJournal(this.#storage);
++				return;
++			}
+ 			if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
+ 			let body = this.#serializeBody();
+ 			this.#diskEpoch++;
+@@ -2351,6 +2552,10 @@ export class SessionManager {
+ 	async #rewriteAtomically(): Promise<void> {
+ 		if (!this.#persist || !this.#sessionFile) return;
+ 		if (this.#released) return;
++		if (this.#storage instanceof FileSessionStorage) {
++			this.#writeJournal(this.#storage);
++			return;
++		}
+ 
+ 		const startEpoch = this.#diskEpoch;
+ 		await this.#scheduleDiskWork(
+@@ -2547,6 +2752,15 @@ export class SessionManager {
+ 	}
+ 
+ 	#appendToCurrentSessionFile(entry: SessionEntry): void {
++		if (this.#storage instanceof FileSessionStorage) {
++			try {
++				const reconcile = this.#rewriteRequired || this.#diskFailure;
++				this.#writeJournal(this.#storage, undefined, reconcile ? undefined : entry);
++			} catch (error) {
++				this.#noteDiskFailure(error);
++			}
++			return;
++		}
+ 		// Atomic replacement / move window: do not open a fresh append writer that
+ 		// a Windows EPERM replace could detach from the current JSONL path.
+ 		// - moveTo: write a full body to the live relocation path (source pre-
+@@ -2850,6 +3064,10 @@ export class SessionManager {
+ 			// An off-branch entry replays to the leaf it captured, not to itself.
+ 			batch.externalLeafId = sessionEntryLeafId(entry);
+ 		}
++		if (this.#journalBatchAdds) {
++			this.#journalBatchAdds.push(entry);
++			return;
++		}
+ 		this.#appendToSessionFile(entry);
+ 		if (batch) batch.deferredNotifications.push(entry);
+ 		else this.#notifyEntryAppended(entry);
+@@ -3009,6 +3227,7 @@ export class SessionManager {
+ 	 * Set `persist` false when the original session is intentionally being dropped.
+ 	 */
+ 	cloneCurrentSession(options?: { persist?: boolean }): SessionManager {
++		this.assertJournalAdmission();
+ 		const persist = options?.persist ?? this.#persist;
+ 		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#sessionStorageDirs);
+ 		clone.#suppressBreadcrumb = true;
+@@ -3222,7 +3441,7 @@ export class SessionManager {
+ 			this.#expectedDiskSize = relocatedDiskSize;
+ 			this.#forceFileCreation = true;
+ 			this.#rewriteRequired = true;
+-			await this.#rewriteAtomically();
++			await this.#persistRelocatedFile();
+ 		}
+ 	}
+ 	/** Switch to a different session file (resume / branch). */
+@@ -3241,6 +3460,7 @@ export class SessionManager {
+ 		this.#draftOnlySessionCleanupArmed = false;
+ 		const resolvedSessionFile = path.resolve(sessionFile);
+ 		const loaded = loadedSession ?? (await loadSessionFile(resolvedSessionFile, this.#storage));
++		if (loaded.journalTorn) throw new Error("Torn session journal; history is readable but execution is refused");
+ 		const sourceSize =
+ 			loaded.sourceSize !== undefined
+ 				? loaded.sourceSize
+@@ -3311,7 +3531,13 @@ export class SessionManager {
+ 		}
+ 
+ 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
++		this.#unconfirmedJournal = undefined;
+ 		this.#expectedDiskSize = sourceSize;
++		this.#journalIdentity = loaded.sourceIdentity
++			? { path: resolvedSessionFile, ...loaded.sourceIdentity }
++			: undefined;
++		if (loaded.sourceIdentity) this.#recordJournalDir(resolvedSessionFile);
++		else this.#journalDirIdentity = undefined;
+ 		this.#additionalDirectories = header.additionalDirectories ?? [];
+ 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
+ 		this.#hasTitleSlot = titleSlot !== undefined;
+@@ -3439,6 +3665,7 @@ export class SessionManager {
+ 		subagentTree?: SubagentTreeSpend,
+ 	): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
+ 		using _writer = this.#moveWriter.enter();
++		this.assertJournalAdmission();
+ 		if (!this.#persist || !this.#sessionFile) return undefined;
+ 
+ 		const oldSessionFile = this.#sessionFile;
+@@ -3740,7 +3967,7 @@ export class SessionManager {
+ 			const hasAssistant = this.#historyContainsAssistantMessage();
+ 			if (this.#persist && this.#sessionFile && (sessionFileExisted || hasAssistant)) {
+ 				this.#forceFileCreation = true;
+-				await this.#rewriteAtomically();
++				await this.#persistRelocatedFile();
+ 			}
+ 
+ 			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
+@@ -3781,12 +4008,30 @@ export class SessionManager {
+ 		await this.#rewriteAtomically();
+ 	}
+ 
++	/** Only an explicit move/rollback may replace the relocated header and body. */
++	async #persistRelocatedFile(): Promise<void> {
++		const file = this.#sessionFile;
++		if (!file || !(this.#storage instanceof FileSessionStorage) || this.#expectedDiskSize === null)
++			return this.#rewriteAtomically();
++		if (this.#sessionOwnedElsewhere()) throw new Error("Session is owned elsewhere");
++		this.#header.stronkJournal = 1;
++		const body = this.#serializeBody();
++		this.#storage.writeLinesSync(file, body.lines, { expectedSize: this.#expectedDiskSize });
++		const stat = fs.statSync(file);
++		this.#journalIdentity = { path: file, dev: stat.dev, ino: stat.ino };
++		this.#recordJournalDir(file);
++		this.#recordFullRewrite(body.bytes);
++		this.#fileIsCurrent = true;
++		this.#rewriteRequired = false;
++	}
++
+ 	/** Persist this session's transcript as a newly identified OMP session. */
+ 	async persistCopy(
+ 		options?: { sessionDir?: string; suppressBreadcrumb?: boolean },
+ 		storage: SessionStorage = new FileSessionStorage(),
+ 	): Promise<SessionManager> {
+ 		using _writer = this.#moveWriter.enter();
++		this.assertJournalAdmission();
+ 		const sessionDir = options?.sessionDir ?? SessionManager.getDefaultSessionDir(this.#cwd, undefined, storage);
+ 		const manager = new SessionManager(this.#cwd, sessionDir, true, storage, this.#sessionStorageDirs);
+ 		manager.#rememberSessionStorageDir(manager.#sessionDir);
+@@ -3871,7 +4116,13 @@ export class SessionManager {
+ 				batch.collecting = false;
+ 			}
+ 			if (batch.appendOnly) await this.flush();
+-			else await this.#rewriteAtomically();
++			else if (this.#storage instanceof FileSessionStorage) {
++				const ops: JournalOp[] = batch.deferredNotifications.map(e => [
++					"add",
++					prepareEntryForPersistence(e, this.#blobs) as SessionEntry,
++				]);
++				this.#writeJournal(this.#storage, ops);
++			} else await this.#rewriteAtomically();
+ 			if (!this.#fileIsCurrent || this.#rewriteRequired) {
+ 				throw new Error("Atomic session batch was superseded before commit.");
+ 			}
+@@ -4010,6 +4261,7 @@ export class SessionManager {
+ 				const onDisk = parseSessionContent(content);
+ 				return (
+ 					!onDisk.invalidHeader &&
++					!onDisk.journalTorn &&
+ 					onDisk.malformedRecords === 0 &&
+ 					(onDisk.entries.slice(1) as SessionEntry[]).every(isDraftOnlyMetadataEntry)
+ 				);
+@@ -4201,8 +4453,12 @@ export class SessionManager {
+ 	 */
+ 	async #persistWorkspaceDirectoriesChange(): Promise<void> {
+ 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+-		this.#rewriteRequired = true;
+-		await this.#rewriteAtomically();
++		if (this.#storage instanceof FileSessionStorage)
++			this.#writeJournal(this.#storage, [["roots", this.#additionalDirectories]]);
++		else {
++			this.#rewriteRequired = true;
++			await this.#rewriteAtomically();
++		}
+ 	}
+ 
+ 	/**
+@@ -4369,7 +4625,8 @@ export class SessionManager {
+ 					throughEntryId: this.#entries.at(-1)?.id ?? null,
+ 					persistence: "memory-only",
+ 				};
+-			await this.#rewriteAtomically();
++			if (this.#storage instanceof FileSessionStorage) this.#writeJournal(this.#storage, [["require", requirement]]);
++			else await this.#rewriteAtomically();
+ 			assertOwner();
+ 			await this.flush();
+ 			assertOwner();
+@@ -4622,6 +4879,10 @@ export class SessionManager {
+ 		if (!title) return false;
+ 
+ 		const previousTitle = this.#sessionName;
++		const priorSource = this.#titleSource,
++			priorUpdated = this.#titleUpdatedAt,
++			priorRevision = this.#titleRevision;
++		const priorLeaf = this.#index.leafId();
+ 		const timestamp = nowIso();
+ 		this.#sessionName = title;
+ 		this.#titleSource = source;
+@@ -4641,8 +4902,22 @@ export class SessionManager {
+ 		if (trigger) entry.trigger = trigger;
+ 		this.#entries.push(entry);
+ 		this.#index.insert(entry);
++		if (this.#storage instanceof FileSessionStorage && this.#persist && this.#sessionFile) {
++			try {
++				if (this.#shouldHaveSessionFile())
++					this.#writeJournal(this.#storage, undefined, this.#rewriteRequired ? undefined : entry);
++			} catch (error) {
++				this.#entries = this.#entries.filter(e => e !== entry);
++				this.#index.rebuild(this.#entries);
++				this.#index.setLeaf(priorLeaf);
++				this.#sessionName = this.#header.title = previousTitle;
++				this.#titleSource = this.#header.titleSource = priorSource;
++				this.#titleUpdatedAt = priorUpdated;
++				this.#titleRevision = priorRevision;
++				throw error;
++			}
++		} else await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
+ 		this.#notifyEntryAppended(entry);
+-		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
+ 		// Keep the recent-sessions title index current so welcome-screen lookups
+ 		// never have to content-scan this session's file. Another client's session
+ 		// stays out: the picker lists indexed titles without reading the header.
+@@ -5004,10 +5279,20 @@ export class SessionManager {
+ 	 * Rewrite the session file after in-place entry updates (e.g. pruning old tool
+ 	 * outputs). Use sparingly.
+ 	 */
+-	async rewriteEntries(): Promise<void> {
++	async rewriteEntries(changes?: readonly JournalChange[]): Promise<void> {
+ 		using _writer = this.#moveWriter.enter();
+ 		this.#bodyRevision++;
+ 		if (!this.#persist || !this.#sessionFile) return;
++		if (changes && this.#storage instanceof FileSessionStorage) {
++			if (changes.length === 0) return;
++			const ops = changes.map(({ id, field }) => {
++				const entry = this.#index.get(id);
++				if (!entry) throw new Error("Unknown journal edit target");
++				return journalEdit(prepareEntryForPersistence(entry, this.#blobs) as SessionEntry, field);
++			});
++			this.#writeJournal(this.#storage, ops);
++			return;
++		}
+ 		await this.#rewriteAtomically();
+ 		// Readers that edited the journal in place may have loaded stowed fields.
+ 		this.#stowColdEntries();
+@@ -5339,8 +5624,11 @@ export class SessionManager {
+ 		this.#header.taskPromptCacheKey = key;
+ 		this.#header.providerPromptCacheKey = undefined;
+ 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+-		this.#rewriteRequired = true;
+-		await this.#rewriteAtomically();
++		if (this.#storage instanceof FileSessionStorage) this.#writeJournal(this.#storage, [["cache", key]]);
++		else {
++			this.#rewriteRequired = true;
++			await this.#rewriteAtomically();
++		}
+ 	}
+ 
+ 	/** Forget an inherited `providerPromptCacheKey` the live session stopped sending; a different key is kept. */
+@@ -5349,8 +5637,12 @@ export class SessionManager {
+ 		if (this.#header.providerPromptCacheKey !== key) return;
+ 		this.#header.providerPromptCacheKey = undefined;
+ 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+-		this.#rewriteRequired = true;
+-		await this.#rewriteAtomically();
++		if (this.#storage instanceof FileSessionStorage)
++			this.#writeJournal(this.#storage, [["cache", this.#header.taskPromptCacheKey ?? null]]);
++		else {
++			this.#rewriteRequired = true;
++			await this.#rewriteAtomically();
++		}
+ 	}
+ 
+ 	/**
+@@ -5431,41 +5723,78 @@ export class SessionManager {
+ 			child =>
+ 				child.type === "service_tier_change" || child.type === "model_preset" || child.type === "sampling_change",
+ 		);
+-		let leafId = entry.parentId;
+-		if (canReparentChildren) {
+-			for (const child of children) {
+-				child.parentId = leafId;
+-				if (child.type === "sampling_change") child.activeLeafId = leafId;
+-				else leafId = child.id;
++		const storage =
++			this.#persist && this.#sessionFile && this.#storage instanceof FileSessionStorage ? this.#storage : undefined;
++		const oldEntries = this.#entries,
++			oldLength = oldEntries.length,
++			oldLeaf = this.#index.leafId();
++		const parents = storage ? children.map(e => ({ e, parentId: e.parentId, activeLeafId: e.activeLeafId })) : [];
++		const additions: SessionEntry[] = [];
++		if (storage) this.#journalBatchAdds = additions;
++		try {
++			let leafId = entry.parentId;
++			if (canReparentChildren) {
++				for (const child of children) {
++					child.parentId = leafId;
++					if (child.type === "sampling_change") child.activeLeafId = leafId;
++					else leafId = child.id;
++				}
++				this.#entries = this.#entries.filter(candidate => candidate.id !== entryId);
++				this.#index.rebuild(this.#entries);
++				if (entry.type === "message" && entry.message.role === "assistant") {
++					const { api, provider, model, usage, stopReason, errorMessage } = entry.message;
++					// Off-branch like late usage: totals count every entry, and the kept
++					// chain stays made of entries collab guests replicate.
++					this.#recordEntry({
++						type: "model_usage",
++						id: generateId(this.#index),
++						parentId: leafId,
++						timestamp: entry.timestamp,
++						runtime: currentRuntimeIdentity(),
++						activeLeafId: leafId,
++						purpose: DISCARDED_TURN_USAGE_PURPOSE,
++						api,
++						provider,
++						model,
++						usage,
++						stopReason,
++						...(errorMessage === undefined ? {} : { errorMessage }),
++					});
++				}
+ 			}
+-			this.#entries = this.#entries.filter(candidate => candidate.id !== entryId);
+-			this.#index.rebuild(this.#entries);
+-			if (entry.type === "message" && entry.message.role === "assistant") {
+-				const { api, provider, model, usage, stopReason, errorMessage } = entry.message;
+-				// Off-branch like late usage: totals count every entry, and the kept
+-				// chain stays made of entries collab guests replicate.
+-				this.#recordEntry({
+-					type: "model_usage",
+-					id: generateId(this.#index),
+-					parentId: leafId,
+-					timestamp: entry.timestamp,
+-					runtime: currentRuntimeIdentity(),
+-					activeLeafId: leafId,
+-					purpose: DISCARDED_TURN_USAGE_PURPOSE,
+-					api,
+-					provider,
+-					model,
+-					usage,
+-					stopReason,
+-					...(errorMessage === undefined ? {} : { errorMessage }),
+-				});
++			this.branchWithSummary(leafId, "", {
++				kind: DISCARDED_ENTRY_BRANCH_MARKER,
++				discardedEntryId: entryId,
++			});
++			if (storage) {
++				const ops: JournalOp[] = [];
++				if (canReparentChildren) {
++					ops.push(["drop", entryId]);
++					for (const child of children) {
++						ops.push(["edit", child.id, "parentId", child.parentId]);
++						if (child.type === "sampling_change")
++							ops.push(["edit", child.id, "activeLeafId", child.activeLeafId]);
++					}
++				}
++				for (const e of additions) ops.push(["add", prepareEntryForPersistence(e, this.#blobs) as SessionEntry]);
++				this.#writeJournal(storage, ops);
++			} else await this.rewriteEntries();
++		} catch (error) {
++			if (storage) {
++				for (const { e, parentId, activeLeafId } of parents) {
++					e.parentId = parentId;
++					e.activeLeafId = activeLeafId;
++				}
++				this.#entries = oldEntries;
++				this.#entries.length = oldLength;
++				this.#index.rebuild(this.#entries);
++				this.#index.setLeaf(oldLeaf);
+ 			}
++			throw error;
++		} finally {
++			this.#journalBatchAdds = undefined;
+ 		}
+-		this.branchWithSummary(leafId, "", {
+-			kind: DISCARDED_ENTRY_BRANCH_MARKER,
+-			discardedEntryId: entryId,
+-		});
+-		await this.rewriteEntries();
++		if (storage) this.#notifyDurableEntries(additions);
+ 	}
+ 
+ 	/** Like branch(), but also records a branch_summary of the abandoned path. */
+@@ -5506,6 +5835,7 @@ export class SessionManager {
+ 		},
+ 	): string | undefined {
+ 		this.#moveWriter.assertWritable();
++		this.assertJournalAdmission();
+ 		const trigger = options?.trigger;
+ 		const sourceSessionFile = this.#sessionFile;
+ 		const branchPath = this.getBranch(leafId);
+@@ -5667,7 +5997,9 @@ export class SessionManager {
+ 			cwd: path.resolve(cwd),
+ 		};
+ 		const file = path.join(sessionDir, `${fileSafeTimestamp(timestamp)}_${id}.jsonl`);
+-		storage.writeTextSync(file, `${serializeTitleSlot({ updatedAt: timestamp })}${JSON.stringify(header)}\n`);
++		if (storage instanceof FileSessionStorage)
++			storage.appendJournal(file, id, null, undefined, `${JSON.stringify({ ...header, stronkJournal: 1 })}\n`);
++		else storage.writeTextSync(file, `${serializeTitleSlot({ updatedAt: timestamp })}${JSON.stringify(header)}\n`);
+ 		return file;
+ 	}
+ 
+diff --git a/packages/coding-agent/src/session/session-migrations.ts b/packages/coding-agent/src/session/session-migrations.ts
+index bb5d19a64cf8b9b8e5905441fc680c5434baac2c..9505e1da13f4613f010f2920857c6aab2ac5e0f1 100644
+--- a/packages/coding-agent/src/session/session-migrations.ts
++++ b/packages/coding-agent/src/session/session-migrations.ts
+@@ -11,7 +11,7 @@ export function generateId(byId: { has(id: string): boolean }): string {
+ }
+ 
+ /** Migrate v1 → v2: add id/parentId tree structure. Mutates in place. */
+-function migrateV1ToV2(entries: FileEntry[]): void {
++function migrateV1ToV2(entries: FileEntry[], legacyIds?: readonly string[]): void {
+ 	const ids = new Set<string>();
+ 	let prevId: string | null = null;
+ 
+@@ -21,7 +21,8 @@ function migrateV1ToV2(entries: FileEntry[]): void {
+ 			continue;
+ 		}
+ 
+-		entry.id = generateId(ids);
++		entry.id = legacyIds?.[ids.size] ?? generateId(ids);
++		if (ids.has(entry.id)) throw new Error("Duplicate migrated session entry id");
+ 		ids.add(entry.id);
+ 		entry.parentId = prevId;
+ 		prevId = entry.id;
+@@ -61,7 +62,7 @@ function migrateV2ToV3(entries: FileEntry[]): void {
+  * Run all necessary migrations to bring entries to current version.
+  * Mutates entries in place. Returns true if any migration was applied.
+  */
+-export function migrateToCurrentVersion(entries: FileEntry[]): boolean {
++export function migrateToCurrentVersion(entries: FileEntry[], legacyIds?: readonly string[]): boolean {
+ 	const header = entries.find(e => e.type === "session") as SessionHeader | undefined;
+ 	const version = header?.version ?? 1;
+ 	const hasNonHeaderEntries = entries.some(e => e.type !== "session");
+@@ -70,7 +71,7 @@ export function migrateToCurrentVersion(entries: FileEntry[]): boolean {
+ 
+ 	if (version >= CURRENT_SESSION_VERSION && !unindexed) return false;
+ 
+-	if (version < 2 || unindexed) migrateV1ToV2(entries);
++	if (version < 2 || unindexed) migrateV1ToV2(entries, legacyIds);
+ 	if (version < 3) migrateV2ToV3(entries);
+ 	else if (header) header.version = CURRENT_SESSION_VERSION;
+ 	return true;
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index cfbd87f846d3277a35791dfe0bb175686fea8ef6..c64222765c9935d374a68a0ab59b72755a1e8f15 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -1050,6 +1050,75 @@ export class FileSessionStorage implements SessionStorage {
+ 		return Promise.resolve();
+ 	}
+ 
++	/**
++	 * Publish bytes without ever obtaining a replacement or truncate descriptor.
++	 * A short write is retried on the same fd. An ambiguous failure leaves the
++	 * physical prefix intact; the caller must establish its outcome before retry.
++	 */
++	appendJournal(
++		fpath: string,
++		sessionId: string,
++		expected: number | null,
++		identity: { dev: number; ino: number } | undefined,
++		text: string,
++	): fs.Stats {
++		const target = sessionPublishTarget(fpath);
++		if (expected === null) this.ensureDirSync(path.dirname(target));
++		let committed: fs.Stats | undefined;
++		this.#withPublishLock(target, () => {
++			const flags =
++				fs.constants.O_RDWR |
++				fs.constants.O_APPEND |
++				(expected === null ? fs.constants.O_CREAT | fs.constants.O_EXCL : 0);
++			const fd = fs.openSync(target, flags, 0o600);
++			try {
++				const prior = fs.fstatSync(fd);
++				if (
++					(identity && (prior.dev !== identity.dev || prior.ino !== identity.ino)) ||
++					prior.size !== (expected ?? 0)
++				)
++					throw new SessionWriteConflictError(target, expected, prior.size);
++				if (prior.size > 0 && readSessionHeaderIdSync(target) !== sessionId)
++					throw new Error("Session ownership changed before append");
++				const bytes = Buffer.from(text);
++				let n = 0;
++				let retried = false;
++				while (n < bytes.length) {
++					try {
++						const wrote = fs.writeSync(fd, bytes, n, bytes.length - n);
++						if (wrote <= 0) throw new Error("Short session journal write");
++						n += wrote;
++					} catch (error) {
++						// A write can land before its acknowledgement fails. Only resume
++						// an exact, nonempty prefix under the same lock and on the same fd.
++						const landed = fs.fstatSync(fd).size - prior.size;
++						if (retried || landed <= 0 || landed > bytes.length) throw error;
++						const check = Buffer.allocUnsafe(landed);
++						if (
++							fs.readSync(fd, check, 0, landed, prior.size) !== landed ||
++							!check.equals(bytes.subarray(0, landed))
++						)
++							throw error;
++						n = landed;
++						retried = true;
++					}
++				}
++				committed = fs.fstatSync(fd);
++				const named = fs.statSync(target);
++				if (
++					named.dev !== committed.dev ||
++					named.ino !== committed.ino ||
++					named.size !== prior.size + bytes.length
++				)
++					throw new Error("Journal changed during append");
++			} finally {
++				fs.closeSync(fd);
++			}
++		});
++		if (!committed) throw new Error("Session append did not commit");
++		return committed;
++	}
++
+ 	openWriter(fpath: string, options?: SessionWriterOptions): SessionStorageWriter {
+ 		const target = path.resolve(sessionPublishTarget(fpath));
+ 		const profile = this.profile ?? getSessionsDir();
+diff --git a/packages/coding-agent/src/session/session-transfer.ts b/packages/coding-agent/src/session/session-transfer.ts
+index 07f0227d1b4f57d8854ca222a2eaea81a033b4e5..5527fb21ce92a6728c344b3770cfc9a8a111aaac 100644
+--- a/packages/coding-agent/src/session/session-transfer.ts
++++ b/packages/coding-agent/src/session/session-transfer.ts
+@@ -278,9 +278,15 @@ export async function packSession(sessionFile: string, outPath: string): Promise
+ 
+ 	const release = claimSessionOrRefuse(id, source, "pack");
+ 	try {
+-		const journal = await fs.promises.readFile(source);
+-		const journalText = journal.toString("utf8");
+-		const header = parseSessionContent(journalText).entries[0];
++		let journal = await fs.promises.readFile(source);
++		let journalText = journal.toString("utf8");
++		const logical = parseSessionContent(journalText);
++		if (logical.journalTorn) throw new SessionTransferError("Cannot pack an unconfirmed journal tail");
++		const header = logical.entries[0];
++		if (header?.type === "session" && header.stronkJournal === 1) {
++			journalText = logical.entries.map(e => JSON.stringify(e)).join("\n") + "\n";
++			journal = Buffer.from(journalText);
++		}
+ 		if (header?.type !== "session") {
+ 			throw new SessionTransferError(`Not an omp session file (no session header): ${source}`);
+ 		}
+@@ -305,9 +311,18 @@ export async function packSession(sessionFile: string, outPath: string): Promise
+ 		const artifactsDir = realSource.slice(0, -".jsonl".length);
+ 		if (realSource.endsWith(".jsonl")) {
+ 			for (const relative of await listFilesRecursive(artifactsDir)) {
+-				const bytes = await fs.promises.readFile(path.join(artifactsDir, ...relative.split("/")));
++				let bytes = await fs.promises.readFile(path.join(artifactsDir, ...relative.split("/")));
++				if (relative.endsWith(".jsonl")) {
++					let text = bytes.toString("utf8");
++					const child = parseSessionContent(text);
++					if (child.journalTorn) throw new SessionTransferError("Cannot pack an unconfirmed child journal tail");
++					if (child.entries[0]?.type === "session" && child.entries[0].stronkJournal === 1) {
++						text = child.entries.map(e => JSON.stringify(e)).join("\n") + "\n";
++						bytes = Buffer.from(text);
++					}
++					collectBlobHashes(text, hashes);
++				}
+ 				members.push([`${ARTIFACTS_PREFIX}${relative}`, bytes]);
+-				if (relative.endsWith(".jsonl")) collectBlobHashes(bytes.toString("utf8"), hashes);
+ 			}
+ 		}
+ 
+@@ -419,6 +434,7 @@ async function readSessionArchive(archive: string): Promise<SessionArchiveConten
+ 
+ 	const parsed = parseSessionContent(TEXT_DECODER.decode(journal));
+ 	const header = parsed.entries[0];
++	if (parsed.journalTorn) throw new SessionTransferError("Cannot unpack an unconfirmed journal tail");
+ 	if (parsed.invalidHeader || header?.type !== "session") {
+ 		throw new SessionTransferError(`Bad session archive ${archive}: session.jsonl has no session header.`);
+ 	}
+diff --git a/packages/coding-agent/src/session/transcript-index.ts b/packages/coding-agent/src/session/transcript-index.ts
+index a3c8ed19833fe58f8a763b875f201e942f9e3b51..0ba9203843ae779fa6e9a7d2c1fb1013a0b5d464 100644
+--- a/packages/coding-agent/src/session/transcript-index.ts
++++ b/packages/coding-agent/src/session/transcript-index.ts
+@@ -30,6 +30,7 @@ import { isTestOnRealAgentDir } from "@oh-my-pi/pi-utils/dirs";
+ import { matchingExcerpt, type WordQuery } from "./search-query";
+ import { listSessionFiles } from "./session-listing";
+ import type { TimeWindow } from "./time-window";
++import { projectJournalFile } from "./journal-replay";
+ 
+ const TRANSCRIPT_INDEX_DDL = `
+ PRAGMA journal_mode=WAL;
+@@ -299,6 +300,37 @@ RETURNING id`);
+ 				.slice(offset, Math.min(size, offset + span))
+ 				.bytes();
+ 			const end = bytes.lastIndexOf(NEWLINE) + 1;
++			// Ordinary appended entries still index incrementally. A control frame
++			// can change an already indexed text, so replace this file's derived rows.
++			const complete = Buffer.from(bytes.buffer, bytes.byteOffset, end);
++			if (complete.includes('"stronk_tx"') || complete.includes('"stronk_begin"')) {
++				const projected = await projectJournalFile(file);
++				if (projected) {
++					const header = projected.entries[0];
++					if (header.type !== "session") return 0;
++					return this.#db.transaction(() => {
++						const row = this.#upsertFile.get(file, header.id, header.cwd, projected.sourceSize, 0) as {
++							id: number;
++						};
++						this.#clearFile.run(row.id);
++						let messages = 0,
++							inserted = 0;
++						for (const entry of projected.entries) {
++							if (entry.type !== "message") continue;
++							messages++;
++							const message = entry.message;
++							if (message.role !== "user" && message.role !== "assistant") continue;
++							const text = textContent(message.content, "\n").trim();
++							if (text) {
++								this.#insertMessage.run(row.id, message.role, Date.parse(entry.timestamp) || 0, text);
++								inserted++;
++							}
++						}
++						this.#advanceFile.run(projected.sourceSize, messages, row.id);
++						return inserted;
++					})();
++				}
++			}
+ 			if (end === 0) {
+ 				// An unterminated last line waits for its newline; a longer line widens the step.
+ 				if (offset + bytes.length >= size) break;
+diff --git a/packages/coding-agent/src/session/turn-recovery.ts b/packages/coding-agent/src/session/turn-recovery.ts
+index 4703fa8bd1e8e4cc7d25d6df7842f3242affab77..99648ed426645f53f0b15660ff34ab08f83b232a 100644
+--- a/packages/coding-agent/src/session/turn-recovery.ts
++++ b/packages/coding-agent/src/session/turn-recovery.ts
+@@ -1390,7 +1390,9 @@ export class TurnRecovery {
+ 			});
+ 		}
+ 		if (retryErrors.length > 0) {
+-			await this.#host.sessionManager.rewriteEntries();
++			await this.#host.sessionManager.rewriteEntries(
++				retryErrors.map(({ entryId }) => ({ id: entryId, field: "message.retryRecovery" })),
++			);
+ 		}
+ 		return retryErrors;
+ 	}
+diff --git a/packages/coding-agent/test/interactive-mode-vibe-toggle.test.ts b/packages/coding-agent/test/interactive-mode-vibe-toggle.test.ts
+index 75d79f83477abad70cc88fc88f30b261765c4e90..0c103bbe9aa45e355d69b7e2076d9e6478743efb 100644
+--- a/packages/coding-agent/test/interactive-mode-vibe-toggle.test.ts
++++ b/packages/coding-agent/test/interactive-mode-vibe-toggle.test.ts
+@@ -390,7 +390,9 @@ describe("InteractiveMode vibe mode toggle", () => {
+ 		await h.mode.handleVibeModeCommand();
+ 		const activeTools = h.session.getActiveToolNames();
+ 		const failure = Object.assign(new Error("journal atomic publish failed"), { code: "ENOSPC" });
+-		vi.spyOn(storage, "writeTextAtomic").mockRejectedValueOnce(failure);
++		vi.spyOn(storage, "appendJournal").mockImplementationOnce(() => {
++			throw failure;
++		});
+ 
+ 		expect(String(await h.mode.handleVibeModeCommand().catch(error => error))).toContain(
+ 			"journal atomic publish failed",
+diff --git a/packages/coding-agent/test/session-manager-append-only.test.ts b/packages/coding-agent/test/session-manager-append-only.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..80bfeeebc8380dd2ad9045c540a7c283a475561b
+--- /dev/null
++++ b/packages/coding-agent/test/session-manager-append-only.test.ts
+@@ -0,0 +1,280 @@
++import { readTranscript } from "@oh-my-pi/pi-coding-agent/archive/activity";
++import { readSessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
++import { expect, spyOn, test } from "bun:test";
++import * as fs from "node:fs";
++import { join } from "node:path";
++import { Tokenizer } from "@oh-my-pi/pi-agent-core";
++import { pruneSupersededToolResults, USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction";
++import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
++import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
++import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
++import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
++import { TempDir } from "@oh-my-pi/pi-utils";
++
++const usage = {
++	input: 1,
++	output: 1,
++	cacheRead: 0,
++	cacheWrite: 0,
++	totalTokens: 2,
++	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++};
++
++test("fifty turns, a prune, a rename and a compaction preserve the physical prefix and replay the logical history", async () => {
++	const tmp = TempDir.createSync("@omp-append-only-");
++	try {
++		const storage = new FileSessionStorage();
++		const appends = spyOn(storage, "appendJournal");
++		const rename = spyOn(storage, "renameSync");
++		const titleSlot = spyOn(storage, "updateSessionTitle");
++		const manager = SessionManager.create(tmp.path(), tmp.path(), storage);
++		const file = manager.getSessionFile()!;
++		let keep = "";
++		for (let turn = 0; turn < 50; turn++) {
++			keep = manager.appendMessage({ role: "user", timestamp: turn, content: `turn ${turn}` });
++			manager.appendMessage({
++				role: "assistant",
++				api: "openai-responses",
++				provider: "openai",
++				model: "fixture",
++				timestamp: turn,
++				stopReason: "toolUse",
++				usage,
++				content: [{ type: "toolCall", id: `call${turn}`, name: "grep", arguments: { pattern: "fixture" } }],
++			});
++			manager.appendMessage({
++				role: "toolResult",
++				toolName: "grep",
++				toolCallId: `call${turn}`,
++				timestamp: turn,
++				isError: false,
++				useless: turn === 48,
++				content: [{ type: "text", text: `unique${turn}:` + "sample ".repeat(600) }],
++			});
++		}
++		const prefix = fs.readFileSync(file);
++		const ino = fs.statSync(file).ino;
++		const prune = pruneSupersededToolResults(manager.getBranchView(), new Tokenizer(), {
++			protectedTools: [],
++			pruneUseless: true,
++		});
++		expect(prune.prunedCount).toBe(1);
++		await manager.rewriteEntries(
++			prune.changedEntryIds.flatMap(id => [
++				{ id, field: "message.content" as const },
++				{ id, field: "message.prunedAt" as const },
++			]),
++		);
++		const size = fs.statSync(file).size;
++		const noop = pruneSupersededToolResults(manager.getBranchView(), new Tokenizer(), {
++			protectedTools: [],
++			pruneUseless: true,
++		});
++		expect(noop.changedEntryIds).toHaveLength(0);
++		await manager.rewriteEntries([]);
++		expect(fs.statSync(file).size).toBe(size);
++		await manager.setSessionName("Append only", "user");
++		const compact = manager.appendCompaction("Summary", undefined, keep, 10000, { tokensAfter: 500 });
++		await manager.close();
++		const actual = fs.readFileSync(file);
++		expect(rename).not.toHaveBeenCalled();
++		expect(titleSlot).not.toHaveBeenCalled();
++		const written = appends.mock.calls.reduce((sum, args) => sum + Buffer.byteLength(args[4]), 0);
++		expect(written).toBe(actual.length);
++		expect(written / actual.length).toBeLessThanOrEqual(1.05);
++		expect(fs.statSync(file).ino).toBe(ino);
++		expect(actual.subarray(0, prefix.length).equals(prefix)).toBe(true);
++		expect(actual.length - prefix.length).toBeLessThan(4096);
++		const reopened = await SessionManager.open(file, tmp.path());
++		expect(reopened.getSessionName()).toBe("Append only");
++		expect(reopened.getEntry(compact)?.type).toBe("compaction");
++		const messages = reopened.getEntries().flatMap(e => (e.type === "message" ? [e.message] : []));
++		expect(messages.filter(m => m.role === "user")).toHaveLength(50);
++		expect(
++			messages.filter(
++				m => m.role === "toolResult" && m.content[0]?.type === "text" && m.content[0].text === USELESS_NOTICE,
++			),
++		).toHaveLength(1);
++		const archived = await readTranscript(file, { limit: 1000, kinds: ["result"] });
++		expect(archived.records.some(r => r.text?.includes("unique48:"))).toBe(false);
++		expect(archived.records.some(r => r.text === USELESS_NOTICE)).toBe(true);
++		expect((await readSessionInfo(file))?.title).toBe("Append only");
++		const fork = await SessionManager.forkFrom(file, tmp.path(), tmp.path());
++		expect(fork.getEntry(compact)).toEqual(reopened.getEntry(compact));
++		await fork.close();
++		await reopened.close();
++	} finally {
++		await tmp.remove();
++	}
++});
++
++test.each([false, true])(
++	"legacy cutover (slot=%s) preserves old bytes, latest title, metadata and lane on fork",
++	async slot => {
++		using tmp = TempDir.createSync("@omp-journal-cutover-");
++		const file = join(tmp.path(), "legacy.jsonl"),
++			id = crypto.randomUUID(),
++			stamp = new Date().toISOString();
++		const header = { type: "session", version: 3, id, timestamp: stamp, cwd: tmp.path(), title: "Old" };
++		const legacy =
++			(slot ? serializeTitleSlot({ updatedAt: stamp, title: "Old", source: "auto" }) : "") +
++			JSON.stringify(header) +
++			"\n";
++		fs.writeFileSync(file, legacy);
++		const m = await SessionManager.open(file, tmp.path());
++		expect(m.getSessionName()).toBe("Old");
++		const last = m.appendMessage({ role: "user", timestamp: 1, content: "kept" });
++		await m.setSessionName("New", "user");
++		await m.setTaskPromptCacheKey("fixture-route");
++		await m.setAdditionalDirectories([join(tmp.path(), "second")]);
++		const requirement = {
++			schemaVersion: 1 as const,
++			path: join(tmp.path(), "extension.ts"),
++			id: "fixture",
++			version: 1,
++			sha256: "0".repeat(64),
++		};
++		const receipt = await m.requireRuntime(requirement, id);
++		expect(receipt.persistence).toBe("flushed");
++		expect(receipt.throughEntryId).toBe(m.getEntries().at(-1)?.id ?? null);
++		await m.close();
++		const bytes = fs.readFileSync(file, "utf8");
++		expect(bytes.startsWith(legacy)).toBe(true);
++		expect(bytes.split("\n").filter(l => l.startsWith('{"type":"stronk_begin"'))).toHaveLength(1);
++		const restored = await SessionManager.open(file, tmp.path());
++		expect(restored.getEntry(last)?.type).toBe("message");
++		expect(restored.getSessionName()).toBe("New");
++		expect(restored.getHeader()?.runtimeRequirements).toEqual([requirement]);
++		expect(restored.getHeader()?.taskPromptCacheKey).toBe("fixture-route");
++		expect(restored.getAdditionalDirectories()).toEqual([join(tmp.path(), "second")]);
++		await restored.close();
++		const fork = await SessionManager.forkFrom(file, tmp.path(), tmp.path());
++		expect(fork.getHeader()?.runtimeRequirements).toEqual([requirement]);
++		await fork.close();
++	},
++);
++
++test("large streamed session folds a discard before presenting earlier records", async () => {
++	using tmp = TempDir.createSync("@omp-journal-stream-");
++	const m = SessionManager.create(tmp.path(), tmp.path());
++	await m.ensureOnDisk();
++	const original = m.appendMessage({ role: "user", content: "remove this", timestamp: 1 });
++	await m.discardEntryDurably(original);
++	// An actual >8 MiB historical file, with ordinary rows before and after the transaction.
++	for (let i = 0; i < 144; i++) m.appendCustomEntry("fixture", { i, data: "x".repeat(65536) });
++	const file = m.getSessionFile()!;
++	await m.close();
++	expect(fs.statSync(file).size).toBeGreaterThan(8 * 1024 * 1024);
++	const loaded = await loadSessionFile(file);
++	expect(loaded.entries.some(e => e.id === original)).toBe(false);
++	expect(loaded.entries.filter(e => e.type === "custom")).toHaveLength(144);
++});
++
++test("short writes complete on the same inode; an unprovable torn transaction never grants admission", async () => {
++	using tmp = TempDir.createSync("@omp-journal-short-");
++	const m = SessionManager.create(tmp.path(), tmp.path());
++	await m.ensureOnDisk();
++	const file = m.getSessionFile()!;
++	const prefix = fs.readFileSync(file);
++	const ino = fs.statSync(file).ino;
++	const write = fs.writeSync;
++	let cut = false;
++	const short = spyOn(fs, "writeSync").mockImplementation(((fd: number, buf: Buffer, off: number, len: number) => {
++		if (!cut && Buffer.isBuffer(buf) && buf.toString("utf8", 0, 80).includes("message")) {
++			cut = true;
++			return write(fd, buf, off, 7);
++		}
++		return write(fd, buf, off, len);
++	}) as typeof fs.writeSync);
++	try {
++		m.appendMessage({ role: "user", timestamp: 1, content: "complete" });
++		await m.flush();
++	} finally {
++		short.mockRestore();
++	}
++	expect(cut).toBe(true);
++	await m.close();
++	expect(fs.statSync(file).ino).toBe(ino);
++	expect(fs.readFileSync(file).subarray(0, prefix.length)).toEqual(prefix);
++	fs.appendFileSync(file, '{"type":"stronk_tx","ops":[["require",');
++	const torn = fs.readFileSync(file);
++	await expect(SessionManager.open(file, tmp.path())).rejects.toThrow(/torn|uncommitted/i);
++	expect(fs.readFileSync(file)).toEqual(torn);
++});
++
++test("an interrupted first cutover marker cannot reopen the legacy session for writing", async () => {
++	using tmp = TempDir.createSync("@omp-journal-begin-");
++	const file = join(tmp.path(), "legacy.jsonl");
++	const header = {
++		type: "session",
++		version: 3,
++		id: crypto.randomUUID(),
++		cwd: tmp.path(),
++		timestamp: new Date().toISOString(),
++	};
++	for (const tail of ["{", '{"type":"stronk_beg']) {
++		const original = `${JSON.stringify(header)}\n${tail}`;
++		fs.writeFileSync(file, original);
++		await expect(SessionManager.open(file, tmp.path())).rejects.toThrow(/torn/i);
++		expect(fs.readFileSync(file, "utf8")).toBe(original);
++	}
++});
++
++test("model_preset entries append to a stronk journal and replay on reopen", async () => {
++	using tmp = TempDir.createSync("@omp-journal-preset-");
++	const storage = new FileSessionStorage();
++	const manager = SessionManager.create(tmp.path(), tmp.path(), storage);
++	const file = manager.getSessionFile()!;
++	manager.appendMessage({ role: "user", timestamp: 1, content: "hi" });
++	manager.appendMessage({
++		role: "assistant",
++		api: "openai-responses",
++		provider: "openai",
++		model: "fixture",
++		timestamp: 2,
++		stopReason: "stop",
++		usage,
++		content: [{ type: "text", text: "ok" }],
++	});
++	manager.appendModelPreset({ preset: "fast" });
++	await manager.flush();
++	await manager.close();
++	const reopened = await SessionManager.open(file, tmp.path(), storage);
++	expect(reopened.getModelPreset()).toEqual({ preset: "fast" });
++	await reopened.close();
++});
++
++test("dropProviderPromptCacheKey appends to the journal and keeps later appends writable", async () => {
++	using tmp = TempDir.createSync("@omp-journal-drop-cache-");
++	const storage = new FileSessionStorage();
++	const parent = SessionManager.create(tmp.path(), tmp.path(), storage);
++	parent.appendMessage({ role: "user", timestamp: 1, content: "parent turn" });
++	parent.appendMessage({
++		role: "assistant",
++		api: "openai-responses",
++		provider: "openai",
++		model: "fixture",
++		timestamp: 2,
++		stopReason: "stop",
++		usage,
++		content: [{ type: "text", text: "ok" }],
++	});
++	await parent.flush();
++	const parentFile = parent.getSessionFile()!;
++	const parentId = parent.getSessionId();
++	await parent.close();
++
++	const forked = await SessionManager.forkFrom(parentFile, tmp.path(), tmp.path(), storage);
++	const forkedFile = forked.getSessionFile()!;
++	expect(forked.getHeader()?.providerPromptCacheKey).toBe(parentId);
++	await forked.dropProviderPromptCacheKey(parentId);
++	expect(forked.getHeader()?.providerPromptCacheKey).toBeUndefined();
++	forked.appendMessage({ role: "user", timestamp: 3, content: "post-switch turn" });
++	await forked.flush();
++	await forked.close();
++
++	const reopened = await SessionManager.open(forkedFile, tmp.path(), storage);
++	expect(reopened.getHeader()?.providerPromptCacheKey).toBeUndefined();
++	expect(reopened.getEntries().filter(e => e.type === "message")).toHaveLength(3);
++	await reopened.close();
++});
+diff --git a/packages/coding-agent/test/session-manager-atomic-rewrite-race.test.ts b/packages/coding-agent/test/session-manager-atomic-rewrite-race.test.ts
+index 5e00bbac28b0627a7fd3e0cbb8ea518e87103b36..9a2fe3b00afd6056c4b78a228c2b5146ffd294ad 100644
+--- a/packages/coding-agent/test/session-manager-atomic-rewrite-race.test.ts
++++ b/packages/coding-agent/test/session-manager-atomic-rewrite-race.test.ts
+@@ -372,8 +372,15 @@ describe("SessionManager cross-process rewrite freshness", () => {
+ 	])("keeps another writer's entries in the file it owns after $path", async ({ tornTail }) => {
+ 		using tempDir = TempDir.createSync("omp-session-rewrite-conflict-");
+ 		const { file } = await createSession(tempDir.path());
+-		// A torn line makes the next append replace the whole file.
+-		if (tornTail) await fs.appendFile(file, '{"type":"message"\n');
++		// A malformed committed frame in the new format must not be repaired
++		// by dropping a potentially restrictive record and rewriting the file.
++		if (tornTail) {
++			await fs.appendFile(file, '{"type":"message"\n');
++			const damaged = await fs.readFile(file);
++			await expect(openFile(file, tempDir.path())).rejects.toThrow(/malformed/i);
++			expect(await fs.readFile(file)).toEqual(damaged);
++			return;
++		}
+ 		const storage = new FileSessionStorage();
+ 		const ours = await openFile(file, tempDir.path(), storage);
+ 		// A writer without the ownership lease appends to the same file.
+@@ -382,9 +389,9 @@ describe("SessionManager cross-process rewrite freshness", () => {
+ 		await theirs.close();
+ 		const { notices, errors } = watch(ours);
+ 
+-		// One attempt meets the other writer's entry and one republishes with it kept.
++		// Reconcile the other writer's additions without replacing either prefix.
+ 		expect(await countFullRewrites(storage, ours, async () => (tornTail ? undefined : ours.rewriteEntries()))).toBe(
+-			2,
++			0,
+ 		);
+ 		expect(ours.getSessionFile()).toBe(file);
+ 		expect(notices).toEqual([]);
+@@ -402,9 +409,9 @@ describe("SessionManager cross-process rewrite freshness", () => {
+ 		race: (() => void) | undefined;
+ 		raced: string | undefined;
+ 
+-		override writeTextAtomic(fpath: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
+-			if (this.raced !== undefined && path.resolve(fpath) === path.resolve(this.raced)) this.race?.();
+-			return super.writeTextAtomic(fpath, content, options);
++		override appendJournal(...args: Parameters<FileSessionStorage["appendJournal"]>) {
++			if (this.raced !== undefined && path.resolve(args[0]) === path.resolve(this.raced)) this.race?.();
++			return super.appendJournal(...args);
+ 		}
+ 	}
+ 
+@@ -424,7 +431,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
+ 		const { notices, errors } = watch(ours);
+ 
+ 		// The first attempt and every read-back retry meet a racing turn; one more publishes the sibling.
+-		expect(await countFullRewrites(storage, ours, () => ours.rewriteEntries())).toBe(5);
++		expect(await countFullRewrites(storage, ours, () => ours.rewriteEntries())).toBe(0);
+ 		expect(racingTurns).toHaveLength(4);
+ 		const sibling = fileOf(ours);
+ 		expect(sibling).not.toBe(file);
+@@ -477,7 +484,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
+ 			// Durable before any later write or close: the last turn before an exit is not left behind.
+ 			expect(await fs.readFile(file, "utf8")).toContain(ourTurnsAfter[0]);
+ 		});
+-		expect(rewrites).toBe(2);
++		expect(rewrites).toBe(0);
+ 		expect(ours.getSessionFile()).toBe(file);
+ 		expect(notices).toEqual([]);
+ 		expect(errors).toEqual([]);
+@@ -542,7 +549,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
+ 				// Saved right after the move, while the background artifact copy may still run.
+ 				laterArtifactId = await ours.saveArtifact("output after the move");
+ 			});
+-			expect(rewrites).toBe(1);
++			expect(rewrites).toBe(0);
+ 
+ 			const sibling = fileOf(ours);
+ 			expect(await Bun.file(owned).text()).toBe(ownedBytes);
+diff --git a/packages/coding-agent/test/session-manager-immediate-persist.test.ts b/packages/coding-agent/test/session-manager-immediate-persist.test.ts
+index 9b81c3e6e3f67b4af99e5710e6915b422bfd8bf0..0b887a487d09673cd81e1d41a5f84dc2e1ba2657 100644
+--- a/packages/coding-agent/test/session-manager-immediate-persist.test.ts
++++ b/packages/coding-agent/test/session-manager-immediate-persist.test.ts
+@@ -3,6 +3,7 @@ import * as fs from "node:fs";
+ import * as path from "node:path";
+ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
++import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+ import {
+ 	FileSessionStorage,
+ 	MemorySessionStorage,
+@@ -104,19 +105,18 @@ describe("SessionManager JSONL software-crash durability", () => {
+ 		).toEqual(["user", "assistant", "user", ...TURN_KINDS]);
+ 	});
+ 
+-	it("rewrites a malformed resumed tail before appending another entry", async () => {
++	it("exposes the confirmed prefix but refuses to write through a torn journal tail", async () => {
+ 		const { manager, sessionFile } = createFileSession();
+ 		manager.appendMessage(assistant("seed"));
+ 		await manager.close();
+ 
+ 		fs.appendFileSync(sessionFile, '{"type":"message","id":"torn","message":{"role":"user","content":"lost');
+-		const resumed = await SessionManager.open(sessionFile);
+-		resumed.appendMessage(user("after resume"));
+-
+-		const entries = readEntries(sessionFile);
+-		expect(entries.map(entryKind)).toEqual(["session", "assistant", "user"]);
+-		expect(entries[2]?.message?.content).toBe("after resume");
+-		await resumed.close();
++		const original = fs.readFileSync(sessionFile);
++		await expect(SessionManager.open(sessionFile)).rejects.toThrow(/torn/i);
++		const loaded = await loadSessionFile(sessionFile);
++		expect(loaded.journalTorn).toBe(true);
++		expect(loaded.entries.map(e => entryKind(e as RawEntry))).toEqual(["session", "assistant"]);
++		expect(fs.readFileSync(sessionFile)).toEqual(original);
+ 	});
+ 
+ 	it("rejects a corrupt session header without overwriting recoverable transcript bytes", async () => {
+@@ -194,35 +194,26 @@ describe("SessionManager JSONL software-crash durability", () => {
+ 		expect(await storedKinds()).toEqual(expected);
+ 	});
+ 
+-	it("replaces a paused rewrite with a synchronous full write on file storage", async () => {
++	it("keeps a completed append durable across an outstanding file-journal confirmation", async () => {
+ 		// Stores that defer publishes (SQL, Redis) wait for the rewrite instead; sql-session-storage-manager.test.ts.
+ 		const storage = new FileSessionStorage();
+ 		const { manager, sessionFile } = createFileSession(storage);
+ 		manager.appendMessage(assistant("seed"));
+ 		await manager.flush();
+ 
+-		const rewriteStarted = Promise.withResolvers<void>();
+-		const allowRewrite = Promise.withResolvers<void>();
+-		const writeLinesAtomic = storage.writeLinesAtomic.bind(storage);
+-		storage.writeLinesAtomic = async (filePath, lines, options) => {
+-			rewriteStarted.resolve();
+-			await allowRewrite.promise;
+-			return writeLinesAtomic(filePath, lines, options);
+-		};
+ 		const syncWrite = spyOn(storage, "writeLinesSync");
+ 
+ 		const rewrite = manager.rewriteEntries();
+-		await rewriteStarted.promise;
++		// An append cannot wait behind the prior confirmation to become visible.
+ 		manager.appendMessage(user("fenced-user"));
+-		expect(syncWrite).toHaveBeenCalledTimes(1);
++		expect(syncWrite).not.toHaveBeenCalled();
+ 		expect(readKinds(sessionFile)).toEqual(["session", "assistant", "user"]);
+-		allowRewrite.resolve();
+ 		await rewrite;
+ 		await manager.flush();
+ 		expect(readKinds(sessionFile)).toEqual(["session", "assistant", "user"]);
+ 	});
+ 
+-	it("alerts once and retries all in-memory entries after a transient write failure", () => {
++	it("alerts once and retries all in-memory entries after a transient write failure", async () => {
+ 		const { manager, sessionFile } = createFileSession();
+ 		manager.appendMessage(assistant("seed"));
+ 		manager.appendMessage(user("ok-user"));
+@@ -242,9 +233,9 @@ describe("SessionManager JSONL software-crash durability", () => {
+ 			writeSpy.mockRestore();
+ 		}
+ 
+-		const users = readEntries(sessionFile)
+-			.filter(entry => entry.message?.role === "user")
+-			.map(entry => entry.message?.content);
++		const users = (await loadSessionFile(sessionFile)).entries.flatMap(e =>
++			e.type === "message" && e.message.role === "user" ? [e.message.content] : [],
++		);
+ 		expect(users).toEqual(["ok-user", "failed-user", "recovered-user"]);
+ 		expect(failures).toHaveLength(1);
+ 	});
+diff --git a/packages/coding-agent/test/session-manager/title-source-persistence.test.ts b/packages/coding-agent/test/session-manager/title-source-persistence.test.ts
+index d3b5dee54936c873be5eb263db23585e80d5836f..623af0e77ca31221b9d237c28e7018e744fa0667 100644
+--- a/packages/coding-agent/test/session-manager/title-source-persistence.test.ts
++++ b/packages/coding-agent/test/session-manager/title-source-persistence.test.ts
+@@ -4,7 +4,6 @@ import * as os from "node:os";
+ import * as path from "node:path";
+ import {
+ 	CURRENT_SESSION_VERSION,
+-	SESSION_TITLE_SLOT_BYTES,
+ 	type SessionHeader,
+ 	TITLE_CHANGE_ENTRY_TYPE,
+ } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+@@ -40,7 +39,7 @@ describe("session title source persistence", () => {
+ 		removeSyncWithRetries(testAgentDir);
+ 	});
+ 
+-	it("persists the auto title in a fixed slot, then renames in place with audit entries", async () => {
++	it("preserves the original title bytes and appends the manual title with its audit entry", async () => {
+ 		const storage = new FileSessionStorage();
+ 		const session = SessionManager.create(cwd, undefined, storage);
+ 		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+@@ -48,17 +47,8 @@ describe("session title source persistence", () => {
+ 		session.appendMessage(makeAssistantMessage());
+ 		await session.flush();
+ 		const sessionFile = session.getSessionFile()!;
+-		const expectSlot = async (title: string, source: string) => {
+-			const text = fs.readFileSync(sessionFile, "utf8");
+-			expect(text.indexOf("\n") + 1).toBe(SESSION_TITLE_SLOT_BYTES);
+-			expect(text.split("\n", 2).map(l => JSON.parse(l))).toMatchObject([
+-				{ type: "title", v: 1, title, source },
+-				{ type: "session" },
+-			]);
+-			expect(await loadHeader(sessionFile)).toMatchObject({ title, titleSource: source });
+-		};
+-
+-		await expectSlot("Auto title", "auto");
++		const original = fs.readFileSync(sessionFile, "utf8");
++		expect(await loadHeader(sessionFile)).toMatchObject({ title: "Auto title", titleSource: "auto" });
+ 		const reopened = await SessionManager.open(sessionFile);
+ 		expect(reopened.getSessionName()).toBe("Auto title");
+ 		expect(reopened.titleSource).toBe("auto");
+@@ -67,10 +57,9 @@ describe("session title source persistence", () => {
+ 		const spies = (["updateSessionTitle", "writeTextSync", "writeTextAtomic"] as const).map(m => spyOn(storage, m));
+ 		await session.setSessionName("Manual title", "user", "rename");
+ 		await session.flush();
+-		// Rename patches the slot in place: no full-file rewrite.
+-		expect(spies.map(spy => spy.mock.calls.length)).toEqual([1, 0, 0]);
+-
+-		await expectSlot("Manual title", "user");
++		expect(spies.map(spy => spy.mock.calls.length)).toEqual([0, 0, 0]);
++		expect(fs.readFileSync(sessionFile, "utf8").startsWith(original)).toBe(true);
++		expect(await loadHeader(sessionFile)).toMatchObject({ title: "Manual title", titleSource: "user" });
+ 		const titleChanges = (await loadEntriesFromFile(sessionFile)).filter(
+ 			entry => entry.type === TITLE_CHANGE_ENTRY_TYPE,
+ 		);
+diff --git a/packages/coding-agent/test/session-manager/workspace-directories.test.ts b/packages/coding-agent/test/session-manager/workspace-directories.test.ts
+index 78027aa45682ef835bed2788500a6a06adbf0057..94a16201c5c943c8a8449e9320325148285136ba 100644
+--- a/packages/coding-agent/test/session-manager/workspace-directories.test.ts
++++ b/packages/coding-agent/test/session-manager/workspace-directories.test.ts
+@@ -3,6 +3,7 @@ import * as fs from "node:fs";
+ import * as os from "node:os";
+ import * as path from "node:path";
+ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
++import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+ import {
+ 	additionalWorkspaceDirectories,
+ 	normalizeSessionWorkspace,
+@@ -17,7 +18,9 @@ async function makeDurable(session: SessionManager): Promise<string> {
+ }
+ 
+ function readHeader(file: string): { additionalDirectories?: string[] } {
+-	return JSON.parse(fs.readFileSync(file, "utf8").split("\n")[1]!);
++	const header = parseSessionContent(fs.readFileSync(file, "utf8")).entries[0];
++	if (header?.type !== "session") throw new Error("Missing session header");
++	return header;
+ }
+ 
+ describe("normalizeSessionWorkspace / additionalWorkspaceDirectories", () => {
+@@ -80,7 +83,7 @@ describe("SessionManager workspace directories", () => {
+ 		expect(forked.getAdditionalDirectories()).toEqual(expected);
+ 	});
+ 
+-	it("rewrites the header on a durable session, clearing the field when the last root is removed", async () => {
++	it("updates the logical header on a durable session, clearing the field when the last root is removed", async () => {
+ 		using tempDir = TempDir.createSync("pi-session-workspace-resume-");
+ 		const root = tempDir.path();
+ 		const session = SessionManager.create(root, root);

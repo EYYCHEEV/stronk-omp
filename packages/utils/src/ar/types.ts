@@ -111,6 +111,7 @@ export interface ArchiveIndexEntry extends ArchiveNode {
 
 /** Context passed to every format reader. */
 export interface FormatReadOptions {
+	rejectUnsafePaths?: boolean;
 	limits: ArchiveLimits;
 	/**
 	 * Filesystem path of the archive when file-backed. Formats that reference

@@ -443,6 +443,7 @@ function skipLateRead(error: unknown, what: string): void {
  */
 export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetails> {
 	readonly name = "wait";
+	readonly compactDescription = "Wait only on owned work or owed answers; never poll.";
 	readonly label = "Wait";
 	readonly summary = "Wait for the next result of a background job or service you started, or a reply you asked for";
 	readonly parameters = waitSchema;

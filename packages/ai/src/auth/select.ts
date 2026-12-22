@@ -17,7 +17,7 @@ import {
 	type CredentialBlocks,
 } from "./blocks";
 import type { AccountPolicies } from "./policy";
-import { authCredentialEquals, type CredentialPool } from "./pool";
+import { authCredentialEquals, launchBound, type CredentialPool } from "./pool";
 import {
 	orderUsageRankedCandidates,
 	planPriority,
@@ -1194,6 +1194,7 @@ export class CredentialSelector {
 
 		let checkPoolExhaustion = this.#deps.affinity.isRestricted(provider, sessionId);
 		for (const pass of passes) {
+			if (pass.allowBlocked && launchBound(provider)) break;
 			if (pass.allowBlocked && checkPoolExhaustion) {
 				checkPoolExhaustion = false;
 				const reason = this.#deps.blocks.describeOrgPolicyPoolExhaustion(
@@ -1256,7 +1257,8 @@ export class CredentialSelector {
 			provider,
 			latestRows.map(row => ({ id: row.id, credential: row.credential })),
 		);
-		return latestRows;
+		const allowed = new Set(this.#deps.pool.entries(provider).map(row => row.id));
+		return latestRows.filter(row => allowed.has(row.id));
 	}
 
 	/** Point `selection` at row `credentialId` in `latestRows`; false when it is gone or no longer OAuth. */

@@ -228,6 +228,8 @@ function resolveStatusEvent(event: EvalStatusEvent): EvalStatusEvent {
 
 export class EvalTool implements AgentTool<typeof evalSchema> {
 	readonly name = "eval";
+	readonly compactDescription =
+		"Persistent cell. Reset only this language; retry failed steps, not setup. Read help://eval for enabled helpers.";
 	readonly approval = "exec" as const;
 	readonly loadMode = "essential";
 	readonly label = "Eval";

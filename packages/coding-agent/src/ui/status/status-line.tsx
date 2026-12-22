@@ -148,6 +148,17 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 			...view,
 		});
 	});
+	for (const def of facts.extensionSegments ?? []) {
+		const text = sanitizeStatusText(def.render() ?? "");
+		if (!text) continue;
+		const anchor = def.placement.afterBuiltin;
+		const at = out.findLastIndex(seg => seg.key === anchor || seg.key.startsWith(`extension:${anchor}:`));
+		const side = out[at]?.side ?? (effective.leftSegments.some(id => id === anchor) ? "left" : "right");
+		const end = side === "left" ? out.findIndex(seg => seg.side === "right") : -1;
+		const piece = { t: text, s: def.color };
+		out.splice(at >= 0 ? at + 1 : end >= 0 ? end : out.length, 0,
+			{ key: `extension:${anchor}:${def.id}`, side, priority: out[at]?.priority ?? 0, spans: [piece], look: { pieces: [piece] } });
+	}
 	return out;
 }
 

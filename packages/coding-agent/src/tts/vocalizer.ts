@@ -40,20 +40,18 @@
  * questions); the event controller wires the per-session model source and
  * enhancer via {@link Vocalizer.setModelSource} and {@link Vocalizer.setEnhancer}.
  */
+import { isSpeechApi, speechModelSupportsFormat } from "@oh-my-pi/pi-ai/speech/policy";
 import type { Api, ApiKeyResolver, Model } from "@oh-my-pi/pi-ai";
-import { isSpeechApi, speechModelSupportsFormat } from "@oh-my-pi/pi-ai/speech";
 import type { ModelBrowserRegistry } from "../modes/view-model/overlays/model-browser";
 import { logger } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
-import { createCloudSpeechStream } from "./cloud-stream";
 import { DEFAULT_TTS_VOICE, TTS_LOCAL_MODELS } from "./models";
-import { SpeakableStream } from "./speakable";
-import { BlockAccumulator, type SpeechEnhancer } from "./speech-enhancer";
-import { createStreamingPlayer, DUCK_GAIN } from "./streaming-player";
-import { type TtsStreamHandle, ttsClient } from "./tts-client";
+import type { SpeakableStream } from "./speakable";
+import type { BlockAccumulator, SpeechEnhancer } from "./speech-enhancer";
+import type { TtsStreamHandle } from "./tts-client";
 
 import { cfgSpeechCloud, cfgSpeechEnabled, cfgSpeechEnhanced, cfgSpeechSpeed, cfgSpeechVoice } from "./settings";
 
@@ -150,6 +148,7 @@ export class Vocalizer {
 	#enhanced: EnhancedUtterance | null = null;
 	/** Per-session rewrite service; wired by the event controller, null elsewhere. */
 	#enhancer: SpeechEnhancer | null = null;
+	#enhancerFactory: (() => SpeechEnhancer) | null = null;
 	/** Live per-session settings and registry used to resolve the speech role. */
 	#modelSource: VocalizerModelSource | null = null;
 	/** Cloud speech models (`provider/id`) that failed permanently, mapped to when they may be tried again. */
@@ -171,13 +170,19 @@ export class Vocalizer {
 	#slotWaiters: Array<() => void> = [];
 	#createPlayer: () => VocalizerPlayer;
 
-	constructor(createPlayer: () => VocalizerPlayer = createStreamingPlayer) {
+	constructor(createPlayer: () => VocalizerPlayer = () => (require("./streaming-player") as typeof import("./streaming-player")).createStreamingPlayer()) {
 		this.#createPlayer = createPlayer;
 	}
 
 	/** Wire (or drop) the per-session enhanced-rewrite service. */
 	setEnhancer(enhancer: SpeechEnhancer | null): void {
+		this.#enhancerFactory = null;
 		this.#enhancer = enhancer;
+	}
+
+	setEnhancerFactory(factory: (() => SpeechEnhancer) | null): void {
+		this.#enhancer = null;
+		this.#enhancerFactory = factory;
 	}
 
 	/** Wire (or drop) the live per-session model source that resolves the speech role. */
@@ -224,11 +229,15 @@ export class Vocalizer {
 		const speechSettings = this.#modelSource?.settings ?? settings;
 		if (!this.enforceProviderPolicy() || this.#suspensions > 0 || !cfgSpeechEnabled.get(speechSettings)) return;
 		if (!text) return;
+		if (this.#enhancerFactory && cfgSpeechEnhanced.get(speechSettings)) {
+			this.#enhancer = this.#enhancerFactory();
+			this.#enhancerFactory = null;
+		}
 		if (this.#enhanced || (!this.#speakable && this.#enhancer && cfgSpeechEnhanced.get(speechSettings))) {
 			this.#pushEnhanced(text);
 			return;
 		}
-		this.#speakable ??= new SpeakableStream();
+		this.#speakable ??= new (require("./speakable") as typeof import("./speakable")).SpeakableStream();
 		const speakable = this.#speakable;
 		this.#pushSegments(speakable.push(text));
 		this.#armIdle(() => {
@@ -307,7 +316,7 @@ export class Vocalizer {
 	/** Lower the volume while the user is speaking (push-to-talk), so speech doesn't drown them out. */
 	duck(): void {
 		this.#ducked = true;
-		for (const player of this.#livePlayers) player.setGain(DUCK_GAIN);
+		for (const player of this.#livePlayers) player.setGain((require("./streaming-player") as typeof import("./streaming-player")).DUCK_GAIN);
 	}
 
 	/** Restore full volume once the user stops speaking. */
@@ -350,8 +359,8 @@ export class Vocalizer {
 		const abort = new AbortController();
 		this.#liveAborts.add(abort);
 		return {
-			blocks: new BlockAccumulator(),
-			speakable: new SpeakableStream(),
+			blocks: new (require("./speech-enhancer") as typeof import("./speech-enhancer")).BlockAccumulator(),
+			speakable: new (require("./speakable") as typeof import("./speakable")).SpeakableStream(),
 			pending: [],
 			pendingChars: 0,
 			dispatchedFirst: false,
@@ -448,7 +457,7 @@ export class Vocalizer {
 		// A local head streams through the worker; a cloud head synthesizes per segment.
 		const handle =
 			source && first && first.api !== "local-inference"
-				? createCloudSpeechStream({
+				? (require("./cloud-stream") as typeof import("./cloud-stream")).createCloudSpeechStream({
 						chain,
 						resolveApiKey: model => source.registry.resolver(model, source.getSessionId?.()),
 						localVoice: voice,
@@ -457,9 +466,9 @@ export class Vocalizer {
 							this.#cloudCooldowns.set(`${model.provider}/${model.id}`, Date.now() + CLOUD_FAILURE_COOLDOWN_MS),
 						signal: abort.signal,
 					})
-				: ttsClient.synthesizeStream(first?.id ?? TTS_LOCAL_MODELS[0].key, { voice, speed, signal: abort.signal });
+				: (require("./tts-client") as typeof import("./tts-client")).ttsClient.synthesizeStream(first?.id ?? TTS_LOCAL_MODELS[0].key, { voice, speed, signal: abort.signal });
 		const player = this.#createPlayer();
-		player.setGain(this.#ducked ? DUCK_GAIN : 1);
+		player.setGain(this.#ducked ? (require("./streaming-player") as typeof import("./streaming-player")).DUCK_GAIN : 1);
 		this.#liveAborts.add(abort);
 		this.#livePlayers.add(player);
 		this.#chain = this.#chain.then(async () => {

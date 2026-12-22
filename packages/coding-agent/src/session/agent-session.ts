@@ -1,3 +1,6 @@
+import { denyEvaluationIngress } from "@oh-my-pi/pi-utils";
+import { runtimeOrigin } from "../extensibility/extensions/loader";
+import { RuntimeRequirementError, sameRuntimeRequirement, validRuntimeRequirementId, sanitizeRuntimeRecoveryHint, type RuntimeRequirement, type RuntimeRequirementDeclaration } from "./runtime-requirements";
 /**
  * AgentSession - Core abstraction for agent lifecycle and session management.
  *
@@ -35,6 +38,8 @@ import {
 	type AgentToolResult,
 	type AgentTurnEndContext,
 	type AsideMessage,
+	ASIDE_MESSAGE_COMMIT,
+	type CommittableAsideMessage,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
 	extractIntent,
@@ -217,6 +222,7 @@ import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { MCPLoadResult } from "../mcp";
 import type {
+	Extension,
 	ExtensionCommandContext,
 	ExtensionRunner,
 	ExtensionUIContext,
@@ -534,6 +540,8 @@ import {
 	CHECKPOINT_ACTIVE_REMINDER_TYPE,
 	type CustomMessage,
 	type CustomMessagePayload,
+	type CustomMessageOptions,
+	type MessageAdmission,
 	convertToLlm,
 	dedupeEphemeralReply,
 	demoteInterruptedThinking,
@@ -2081,6 +2089,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async waitForUser<T>(dialog: () => Promise<T>): Promise<T> {
 		if (this.#userWaitCount++ === 0) {
+			this.#activity("waiting_for_human");
 			this.#userWaitEndedTurn = this.#promptInFlightCount > 0;
 			this.#endComputerTurn();
 		}
@@ -2091,7 +2100,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return await dialog();
 		} finally {
 			releaseUserHold?.();
-			if (--this.#userWaitCount === 0 && this.#promptInFlightCount > 0) {
+			if (--this.#userWaitCount === 0) this.#activity("running");
+			if (this.#userWaitCount === 0 && this.#promptInFlightCount > 0) {
 				if (!this.#userWaitEndedTurn) this.#beginComputerTurn();
 				else this.#resumeComputerTurn();
 			}
@@ -3381,7 +3391,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// instead of sitting behind it. Deferred wakes are not peeked: no
 		// boundary injection would drain them. Foreground tools are unaffected.
 		this.agent.hasQueuedAsides = () => this.#irc.hasAsides();
-		this.agent.setAsideMessageProvider(boundary => {
+		this.agent.setAsideMessageProvider(async boundary => {
+			if (this.#runtimeGuardNeeded()) await this.#checkRuntime();
 			// A passive result not yet presented when the final answer is ready belongs
 			// to explicit wait/proc inspection, not another model call at the stop boundary.
 			if (boundary === "stop" && this.backgroundLifecycle === "externalHost" && !this.#wakeSources()) {
@@ -3657,6 +3668,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Pre-scheduling tool_call wiring: extension handlers run at arg-prep
 		// time so a block/revision lands before access resolution,
 		// tool_execution_start, and the wrapper's approval gate.
+		const beforeWork = (signal?: AbortSignal) => {
+			denyEvaluationIngress("unattested agent run");
+			if (this.#runtimeGuardNeeded()) return this.#checkRuntime(signal);
+		};
+		this.agent.beforeSessionWork = beforeWork;
+		this.#disposers.push(() => { if (this.agent.beforeSessionWork === beforeWork) this.agent.beforeSessionWork = undefined; });
+		this.#disposers.push(this.agent.addBeforeModelCall((_ctx, signal) => {
+			denyEvaluationIngress("unattested model request");
+			if (this.#runtimeGuardNeeded()) return this.#checkRuntime(signal);
+		}));
 		this.agent.beforeToolCall = (ctx, signal) => this.#beforeToolCall(ctx, signal);
 		this.agent.providerSessionState = this.#providerSessionState;
 		// Records this session's work writes name it; the getter follows every
@@ -4907,11 +4928,83 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.agent.logContext ? logger.withContext(this.agent.logContext, work) : work();
 	}
 
+	#runtimeRevision = 0;
+	#declaring = new Set<{ sessionId: string; generation: number }>();
+	#bindings: { sessionId: string; generation: number; extension: Extension; requirement: RuntimeRequirement; declaration: RuntimeRequirementDeclaration }[] = [];
+
+	#runtimeGuardNeeded(): boolean {
+		this.sessionManager.assertJournalAdmission();
+		return this.#declaring.size > 0 || this.sessionManager.getHeader()?.runtimeRequirements !== undefined;
+	}
+
+	async #freshOrigin(ext: Extension, sessionId: string) {
+		const runner = this.#extensionRunner;
+		if (!runner?.getLoadedExtensions().includes(ext) || !runner.isExtensionActive(ext.path) || runner.isExtensionSuspended(ext.resolvedPath))
+			throw new RuntimeRequirementError(sessionId, "the required extension is not active");
+		const origin = await withTimeout(runtimeOrigin(ext), 1000, new RuntimeRequirementError(sessionId, "loader provenance timed out"));
+		if (!origin) throw new RuntimeRequirementError(sessionId, "the loaded extension is missing or changed");
+		return origin;
+	}
+
+	async #checkDeclaration(declaration: RuntimeRequirementDeclaration, sessionId: string, signal?: AbortSignal) {
+		const controller = new AbortController();
+		const checkSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+		try {
+			checkSignal.throwIfAborted();
+			if (await withTimeout(Promise.resolve().then(() => declaration.check({ sessionId, signal: checkSignal })), 1000,
+				new RuntimeRequirementError(sessionId, "fresh check timed out"), checkSignal) !== true) throw new Error();
+		} catch { throw new RuntimeRequirementError(sessionId, "fresh satisfaction check failed", declaration.recoveryHint); }
+		finally { controller.abort(); }
+	}
+
+	async requireRuntime(extension: Extension, input: RuntimeRequirementDeclaration) {
+		const declaration = Object.freeze({ ...input });
+		const sessionId = this.sessionId, generation = this.#sessionGeneration;
+		if (declaration.sessionId !== sessionId || !validRuntimeRequirementId(declaration.id, declaration.version) || typeof declaration.check !== "function")
+			throw new RuntimeRequirementError(sessionId, "invalid declaration or wrong session");
+		const owner = { sessionId, generation };
+		const assertOwner = () => {
+			if (this.#isDisposed || sessionId !== this.sessionId || generation !== this.#sessionGeneration)
+				throw new RuntimeRequirementError(sessionId, "session changed during registration");
+		};
+		this.#declaring.add(owner); this.#runtimeRevision++;
+		try {
+			const origin = await this.#freshOrigin(extension, sessionId);
+			assertOwner();
+			const hint = sanitizeRuntimeRecoveryHint(declaration.recoveryHint);
+			const requirement: RuntimeRequirement = { schemaVersion: 1, ...origin, id: declaration.id, version: declaration.version, ...(hint ? { recoveryHint: hint } : {}) };
+			this.#bindings = this.#bindings.filter(binding => binding.sessionId === sessionId && binding.generation === generation && !sameRuntimeRequirement(binding.requirement, requirement));
+			const receipt = await this.sessionManager.requireRuntime(requirement, sessionId);
+			assertOwner();
+			await this.#checkDeclaration(declaration, sessionId);
+			await this.#freshOrigin(extension, sessionId);
+			assertOwner();
+			this.#bindings.push({ ...owner, extension, requirement, declaration });
+			return receipt;
+		} finally { this.#declaring.delete(owner); this.#runtimeRevision++; }
+	}
+
+	async #checkRuntime(signal?: AbortSignal): Promise<void> {
+		const sessionId = this.sessionId, generation = this.#sessionGeneration, revision = this.#runtimeRevision;
+		if (this.#declaring.size) throw new RuntimeRequirementError(sessionId, "declaration pending");
+		for (const requirement of this.sessionManager.getRuntimeRequirements()) {
+			const binding = this.#bindings.find(b => b.sessionId === sessionId && b.generation === generation && sameRuntimeRequirement(b.requirement, requirement));
+			if (!binding) throw new RuntimeRequirementError(sessionId, "required extension has not declared for this session", requirement.recoveryHint);
+			await this.#freshOrigin(binding.extension, sessionId);
+			await this.#checkDeclaration(binding.declaration, sessionId, signal);
+			await this.#freshOrigin(binding.extension, sessionId);
+		}
+		if (this.#isDisposed || sessionId !== this.sessionId || generation !== this.#sessionGeneration || revision !== this.#runtimeRevision || signal?.aborted)
+			throw new RuntimeRequirementError(sessionId, "requirements changed during check");
+	}
+
 	async #admitSubmission<T>(work: () => Promise<T>): Promise<T> {
+		denyEvaluationIngress("unattested session input");
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		this.#admittedSubmissionCount++;
 		try {
 			if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
+			if (this.#runtimeGuardNeeded()) await this.#checkRuntime();
 			return await this.#inLogContext(work);
 		} finally {
 			if (--this.#admittedSubmissionCount === 0) this.#scheduleRunCheck();
@@ -7346,6 +7439,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * non-loop execution still emit there).
 	 */
 	async #beforeToolCall(ctx: BeforeToolCallContext, signal?: AbortSignal): Promise<BeforeToolCallResult | undefined> {
+		if (this.#runtimeGuardNeeded()) await this.#checkRuntime(signal);
 		const runner = this.#extensionRunner;
 		runner?.markLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
 		const ttsrResult = await this.#ttsr.beforeToolCall(ctx);
@@ -7481,6 +7575,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#scheduleRunCheck();
 	}
 
+	#activityRunId?: string;
+	#activity(state: "running" | "waiting_for_human" | "settled", outcome?: "completed" | "interrupted" | "error"): void {
+		if (!this.#activityRunId) return;
+		void this.#extensionRunner?.emit({ type: "agent_activity_state", runId: this.#activityRunId, state, ...(outcome ? { outcome } : {}) })
+			.catch(error => logger.warn("Extension activity notification failed", { error }));
+	}
+
+	async #emitIdentityReady(): Promise<void> {
+		await this.#extensionRunner?.emit({ type: "session_ready", sessionId: this.sessionId });
+	}
+
 	/**
 	 * Opens a run unless one is open or the session is disposed: dispose abandons the open run
 	 * ({@link beginDispose}), and {@link #checkRun} never ends a disposed session's run, so the
@@ -7491,6 +7596,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#runActive = true;
 		this.#runEnded = Promise.withResolvers<void>();
 		this.#emitRunState("running");
+		this.#activityRunId = `${this.sessionId}:${this.#runEpoch}`;
+		this.#activity(this.#userWaitCount ? "waiting_for_human" : "running");
 	}
 
 	/** Announce `end` as a pause of the open run, once; `awaiting` when only outside work resumes it. */
@@ -7577,7 +7684,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		const end = this.#loopEnd;
-		this.#closeRun();
+		const stop = this.getLastAssistantMessage()?.stopReason;
+		this.#closeRun(stop === "aborted" ? "interrupted" : stop === "error" ? "error" : "completed");
 		void this.#emitSessionEvent(end.event).catch(error =>
 			logger.warn("agent_end session event emission failed", { error: String(error) }),
 		);
@@ -7601,7 +7709,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Close the open run; without a following `agent_end`, a transition or dispose abandons it. */
-	#closeRun(): void {
+	#closeRun(outcome: "completed" | "interrupted" | "error" = "interrupted"): void {
+		this.#activity("settled", outcome);
+		this.#activityRunId = undefined;
 		this.#runActive = false;
 		if (this.backgroundLifecycle === "externalHost") this.#closePassiveDeliveries();
 		this.#loopEnd = undefined;
@@ -9367,6 +9477,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #runUsageAwarePreflightForNextModelCall(signal?: AbortSignal): Promise<boolean> {
+		if (this.#runtimeGuardNeeded()) await this.#checkRuntime(signal);
 		const allowed = await this.#runUsageAwarePreflight(signal);
 		this.#usagePreflightReadyForNextModelCall = allowed;
 		this.#usagePreflightReadyModel = allowed ? this.model : undefined;
@@ -12794,6 +12905,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Queue a steering message to interrupt the agent mid-run.
 	 */
 	async steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
+		if (this.#runtimeGuardNeeded()) await this.#checkRuntime();
 		if (text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
@@ -12860,6 +12972,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * flipping advisor auto-resume.
 	 */
 	async followUp(text: string, images?: ImageContent[], options?: FollowUpOptions): Promise<void> {
+		if (this.#runtimeGuardNeeded()) await this.#checkRuntime();
 		if (text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
@@ -13611,7 +13724,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  are expected) must not assume dispatch happened just because this was awaited. */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
-		options?: { acceptTerminalEmptyStop?: boolean },
+		options?: { acceptTerminalEmptyStop?: boolean; onContext?: () => void },
 	): Promise<boolean> {
 		const inFlightEpoch = this.#beginInFlight();
 		const sessionGeneration = this.#sessionGeneration;
@@ -13628,6 +13741,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
+			if (this.#isDisposed || sessionGeneration !== this.#sessionGeneration) return false;
+			if (options?.onContext) Object.defineProperty(message, ASIDE_MESSAGE_COMMIT, { configurable: true, value: options.onContext });
 			// Like a user prompt on a kept-alive subagent, this turn has no task executor
 			// watching it: observe it so a consumed parent steer reaches the parent (#21768).
 			// A pooled turn owns the worker's yield contract.
@@ -13647,6 +13762,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			turnError = error;
 			throw error;
 		} finally {
+			if (options?.onContext) delete (message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT];
 			// The per-turn before_agent_start override lives only for this turn.
 			this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
@@ -13790,16 +13906,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * agent-initiated turns. Callers that must mirror the resulting `agent_end`
 	 * use this to avoid acting on a turn that never ran.
 	 */
-	async sendCustomMessage<T = unknown>(
-		message: CustomMessagePayload<T>,
-		options?: {
-			triggerTurn?: boolean;
-			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
-			queueChipText?: string;
-			acceptTerminalEmptyStop?: boolean;
-		},
-	): Promise<boolean> {
+	sendCustomMessage<T>(message: CustomMessagePayload<T>, options?: CustomMessageOptions): Promise<boolean> {
 		return this.#admitSubmission(() => this.#sendCustomMessage(message, options));
+	}
+
+	/** Acknowledge ownership separately from completion of an extension-triggered turn. */
+	sendCustomMessageWithReceipt<T>(message: CustomMessagePayload<T>, options?: CustomMessageOptions,
+		observeCompletion?: (completion: Promise<boolean>) => void): Promise<MessageAdmission> {
+		const sessionId = this.sessionId;
+		const receipt = Promise.withResolvers<MessageAdmission>();
+		let admitted = false;
+		const completion = this.#admitSubmission(() => this.#sendCustomMessage(message, options, value => {
+			admitted = value.admitted;
+			receipt.resolve(value);
+		}));
+		void completion.then(() => {
+			if (!admitted) receipt.resolve({ sessionId, admitted: false, reason: "turn-not-started" });
+		}, error => {
+			if (!admitted) receipt.resolve({ sessionId, admitted: false, reason: "admission-failed" });
+			else if (!observeCompletion) logger.warn("Extension send failed after admission", { error });
+		});
+		observeCompletion?.(completion);
+		return receipt.promise;
 	}
 
 	/** Append a custom message to the agent context and persist it as a session entry. */
@@ -13820,12 +13948,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #sendCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options?: {
-			triggerTurn?: boolean;
-			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
-			queueChipText?: string;
-			acceptTerminalEmptyStop?: boolean;
-		},
+		options?: CustomMessageOptions,
+		onAdmission?: (receipt: MessageAdmission) => void,
 	): Promise<boolean> {
 		// An extension command parked on a manual compaction may fire this
 		// (`pi.sendMessage(..., { triggerTurn: true })`) and return without awaiting
@@ -13835,9 +13959,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// live agent turn this message was queued into, counts as a claim.
 		const release = this.#maintenance.claimPendingResume();
 		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-		if (!release) return this.#dispatchCustomMessage(message, options, outcome);
+		if (!release) return this.#dispatchCustomMessage(message, options, outcome, onAdmission);
 		try {
-			return await this.#dispatchCustomMessage(message, options, outcome);
+			return await this.#dispatchCustomMessage(message, options, outcome, onAdmission);
 		} finally {
 			release(outcome.sessionClaimed);
 		}
@@ -13845,18 +13969,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #dispatchCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options:
-			| {
-					triggerTurn?: boolean;
-					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
-					queueChipText?: string;
-					acceptTerminalEmptyStop?: boolean;
-			  }
-			| undefined,
+		options: CustomMessageOptions | undefined,
 		outcome: PromptDispatchOutcome,
+		onAdmission?: (receipt: MessageAdmission) => void,
 	): Promise<boolean> {
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
+		const sessionId = this.sessionId;
+		const admit = onAdmission && ((location: "queue" | "context") =>
+			onAdmission({ sessionId, admitted: true, location, deliverAs: options?.deliverAs ?? "steer" }));
 		// A turn-triggering message waits out context replacement; plain appends do not.
 		const contextReplacement =
 			options?.triggerTurn || options?.deliverAs === "aside"
@@ -13904,6 +14025,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
+		if (onAdmission && (this.#isDisposed || this.sessionId !== sessionId || sessionGeneration !== this.#sessionGeneration)) {
+			onAdmission({ sessionId, admitted: false, reason: this.#isDisposed ? "session-disposed" : "session-changed" });
+			return false;
+		}
 		if (normalizedAppMessage.excludeFromContext) {
 			// The model never sees this row, so it must not start or extend a turn: a steer or aside would
 			// buy a provider call on unchanged context. Mid-run (prompt setup included) it is queued like
@@ -13911,6 +14036,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// appended where the caller asked.
 			if (this.isStreaming) {
 				this.#pendingExcludedRows.push(normalizedAppMessage);
+				admit?.("queue");
 				return false;
 			}
 			options = {
@@ -13925,6 +14051,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			outcome.sessionClaimed = this.agent.state.isStreaming;
 			if (options?.deliverAs === "nextTurn") {
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, options?.triggerTurn ?? false);
+				admit?.("queue");
 				return false;
 			}
 			if (options?.deliverAs === "aside") {
@@ -13934,6 +14061,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// batch. Not an agent-core queue entry, so no drain-retry latch and no idle-queue drain
 				// scheduling here.
 				this.#irc.queueAside([normalizedAppMessage]);
+				admit?.("queue");
 				return false;
 			}
 			this.#allowQueuedMessageDrainRetry();
@@ -13944,6 +14072,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.agent.steer(normalizedAppMessage);
 			}
 			this.#scheduleIdleQueueDrain();
+			admit?.("queue");
 			return false;
 		}
 
@@ -13951,14 +14080,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (options?.triggerTurn) {
 				if (this.#clientBridge?.deferAgentInitiatedTurns) {
 					this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
+					admit?.("queue");
 					return false;
 				}
 				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
+				onContext: admit ? () => admit("context") : undefined,
 				});
 				return outcome.sessionClaimed;
 			}
 			this.#appendCustomMessage(normalizedAppMessage);
+			admit?.("context");
 			return false;
 		}
 
@@ -13970,6 +14102,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// event-emitting fold path (not a direct append) so a displayable aside that began
 				// streaming still gets the message_end its sender's rebuild-skip decision expects.
 				this.#recordWithoutTurn([normalizedAppMessage]);
+				admit?.("context");
 				return false;
 			}
 			if (this.#advisors.autoResumeSuppressed) {
@@ -13980,10 +14113,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// as the plan-mode branch above) and stay user-driven, matching
 				// #resumeStrandedIrcAsides's post-interrupt fold branch.
 				this.#recordWithoutTurn([normalizedAppMessage]);
+				admit?.("context");
 				return false;
 			}
 			if (this.#clientBridge?.deferAgentInitiatedTurns) {
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
+				admit?.("queue");
 				return false;
 			}
 			// The generation check suspends after the isStreaming check above, so a concurrent
@@ -13993,10 +14128,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.isStreaming) {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				this.#irc.queueAside([normalizedAppMessage]);
+				admit?.("queue");
 				return false;
 			}
 			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
 				acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
+				onContext: admit ? () => admit("context") : undefined,
 			});
 			return outcome.sessionClaimed;
 		}
@@ -14004,13 +14141,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options?.triggerTurn) {
 			if (this.#clientBridge?.deferAgentInitiatedTurns) {
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
+				admit?.("queue");
 				return false;
 			}
-			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage);
+			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, { onContext: admit ? () => admit("context") : undefined });
 			return outcome.sessionClaimed;
 		}
 
 		this.#appendCustomMessage(normalizedAppMessage);
+
+		admit?.("context");
 		if (normalizedAppMessage.display === true) {
 			// Idle display append with no turn: notify session listeners so the interactive
 			// transcript paints it now instead of on the next rebuild. The entry is persisted
@@ -14961,6 +15101,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		customSystemPrompt?: string,
 		signal?: AbortSignal,
 	): Promise<string | null> {
+		if (this.#runtimeGuardNeeded()) await this.#checkRuntime(signal);
 		const parentSessionId = this.sessionId;
 		const sessionGeneration = this.#sessionGeneration;
 		const sessionId = this.#resolveTitleProviderSessionId(parentSessionId);
@@ -14992,6 +15133,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					costGate.record(message.usage.cost.total);
 					this.#reportTitleUsage(usageOwner, "title", message, prompt);
 				},
+				() => this.#runtimeGuardNeeded() ? this.#checkRuntime(titleSignal) : undefined,
 			),
 		);
 		if (await this.#sessionGenerationChanged(sessionGeneration)) return null;
@@ -15600,6 +15742,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			this.#releasePersistedBrowserTabs();
+			await this.#emitIdentityReady();
 			return true;
 		} finally {
 			try {
@@ -15739,6 +15882,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 
+			await this.#emitIdentityReady();
 			return true;
 		} finally {
 			if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
@@ -17018,8 +17162,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @param options.onRecorded Receives the `bashExecution` message the run is recorded as, once it is persisted or queued; a throw is logged
 	 */
 	executeBash(command: string, onChunk?: (chunk: string) => void, options?: BashExecuteOptions): Promise<BashResult> {
+		denyEvaluationIngress("user shell execution");
 		if (this.#projectMoveInput)
 			return this.#projectMoveInput.promise.then(() => this.executeBash(command, onChunk, options));
+		if (this.#runtimeGuardNeeded()) return this.#checkRuntime().then(() => this.#bash.executeBash(command, onChunk, options));
 		return this.#bash.executeBash(command, onChunk, options);
 	}
 
@@ -17060,8 +17206,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		onChunk?: (chunk: string) => void,
 		options?: PythonExecuteOptions,
 	): Promise<PythonResult> {
+		denyEvaluationIngress("user Python execution");
 		if (this.#projectMoveInput)
 			return this.#projectMoveInput.promise.then(() => this.executePython(code, onChunk, options));
+		if (this.#runtimeGuardNeeded()) return this.#checkRuntime().then(() => this.#eval.executePython(code, onChunk, options));
 		return this.#eval.executePython(code, onChunk, options);
 	}
 
@@ -18182,6 +18330,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			generationSettled.resolve();
 			this.#sessionGenerationSettled = previousSessionGenerationSettled;
+			await this.#emitIdentityReady();
 			if (modelFallbackWarning) {
 				if (options?.onModelFallback) options.onModelFallback(modelFallbackWarning);
 				else this.emitNotice("warning", modelFallbackWarning);
@@ -18513,6 +18662,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
 			await this.#reconcileModeAfterTransition();
+			await this.#emitIdentityReady();
 			return true;
 		} finally {
 			if (advisorRecordersDetached) {
@@ -18646,6 +18796,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			advisorRecordersDetached = false;
 			await this.#reconcileModeAfterTransition();
 
+			await this.#emitIdentityReady();
 			return { cancelled: false, sessionFile: this.sessionFile };
 		} finally {
 			if (advisorRecordersDetached) {

@@ -75,6 +75,7 @@ import {
 	shouldFetchRemoteSources,
 } from "@oh-my-pi/pi-catalog/model-manager";
 import {
+	bundledProviderHasApi,
 	getBundledCatalogHash,
 	getBundledModels,
 	getBundledModelSlice,
@@ -99,7 +100,12 @@ import { apiServesKind, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/t
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
 import { STENCIL_PROVIDER, stencilCloudOriginOverride } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
-import { groupModelCandidates, resolveProviderModelReference } from "../config/model-resolver";
+import {
+	groupModelCandidates,
+	modelSelectorProviderHint,
+	resolveConfiguredModelPatterns,
+	resolveProviderModelReference,
+} from "../config/model-resolver";
 import { generateCodexAttestation } from "../live/attestation";
 import type { AuthStorage } from "../session/auth-storage";
 import { redactUrlForLog } from "../utils/redact-url";
@@ -200,7 +206,8 @@ import type { ModelOverride, ModelsConfig, ProviderAuthMode } from "./models-con
 import { setConfiguredProviderIcons } from "./provider-icons";
 import { type Settings, settings } from "./settings";
 
-import { cfgDisabledProviders } from "./model-settings";
+import { cfgDisabledProviders, cfgEnabledModels } from "./model-settings";
+import { cfgRetryFallbackChains } from "../session/settings";
 import {
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
@@ -662,6 +669,7 @@ export class ModelRegistry {
 	// re-materializes refreshed headers, not just the apiKey (#9760).
 	#commandConfigsByProvider: Map<string, Set<string>> = new Map();
 	#keylessProviders: Set<string> = new Set();
+	#configuredProviders: ReadonlySet<string> = new Set();
 	#discoverableProviders: DiscoveryProviderConfig[] = [];
 	/** models.yml providers whose endpoint type may be fingerprinted, keyed by provider; rebuilt per load. */
 	#configEndpointProbes: Map<string, EndpointProbeTarget> = new Map();
@@ -706,6 +714,9 @@ export class ModelRegistry {
 	#cacheDbPath?: string;
 	#suppressedSelectors: Map<string, number> = new Map();
 	#backgroundRefresh?: Promise<void>;
+	// A picker may open before the terminal's quiet-start timer or while its scoped pass is running.
+	#startPendingInteractiveDiscovery?: () => void;
+	#needsFullDiscovery = false;
 	/** When the last catalog refresh that may reach the network started; undefined until one runs. */
 	#lastOnlineRefreshAt?: number;
 	#discoveryRetry?: Promise<void>;
@@ -1283,21 +1294,31 @@ export class ModelRegistry {
 		options?: ModelRegistryRefreshOptions,
 	): Promise<void> {
 		if (this.#owner) return this.#owner.refresh(strategy, options);
+		return this.#refreshCatalog(strategy, options);
+	}
+
+	async #refreshCatalog(
+		strategy: ModelRefreshStrategy,
+		options?: ModelRegistryRefreshOptions,
+		activeProvider?: () => string | undefined,
+	): Promise<void> {
 		// Credential minting is opt-in. `strategy: "online"` only means "hit the
 		// network for catalogs" — the unscoped model hub opens with that strategy
 		// as a background reconcile, and must not spawn `!command` helpers.
 		this.#reloadStaticModelsForRefresh(options);
 		if (!options?.keepSuppressedSelectors) this.#suppressedSelectors.clear();
-		if (strategy !== "offline") this.#lastOnlineRefreshAt = Date.now();
+		const scope = activeProvider && (await this.#interactiveDiscoveryScope(activeProvider()));
+		if (!scope && strategy !== "offline") this.#lastOnlineRefreshAt = Date.now();
 		const probes = strategy === "offline" ? undefined : this.#probeEndpointTypes();
 		await this.#refreshRuntimeDiscoveries(
 			strategy,
-			undefined,
+			scope,
 			undefined,
 			options?.refreshCommandCredentials === true,
 		);
 		// New detections re-type static overlays; discovered rows re-type at projection.
 		if (probes && (await probes)) this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
+		if (!scope && strategy !== "offline") this.#needsFullDiscovery = false;
 	}
 
 	/** Fingerprint every probe target without a fresh cached detection. */
@@ -1519,17 +1540,81 @@ export class ModelRegistry {
 		this.#startBackgroundRefresh("online-if-uncached", undefined, hydrateOffline);
 	}
 
+	/** Arm only the fresh interactive host. A catalog view may start the deferred work early. */
+	prepareInteractiveDiscovery(
+		activeProvider: () => string | undefined,
+		hydrateOffline: HydrateStartupModelCaches,
+	): () => void {
+		if (this.#owner) throw new Error("Interactive startup discovery belongs to the catalog owner");
+		this.#needsFullDiscovery = true;
+		const start = () => {
+			if (this.#startPendingInteractiveDiscovery !== start) return;
+			this.#startPendingInteractiveDiscovery = undefined;
+			this.#startBackgroundRefresh(
+				"online-if-uncached",
+				undefined,
+				async () => hydrateOffline(await this.#interactiveDiscoveryScope(activeProvider())),
+				activeProvider,
+			);
+		};
+		this.#startPendingInteractiveDiscovery = start;
+		return start;
+	}
+
+	/** Undefined requires full resolution: unknown model patterns and whole-roster modifiers cannot be narrowed. */
+	async #interactiveDiscoveryScope(active: string | undefined): Promise<Set<string> | undefined> {
+		if (!active || (await this.#pollStartupCacheCredentials()) === undefined || this.#runtimeModelModifiers.size)
+			return undefined;
+		const scope = new Set([
+			active,
+			...this.#configuredProviders,
+			...this.#runtimeProviderSourceByName.keys(),
+			...this.#runtimeModelManagers.keys(),
+			...this.#discoverableProviders.map(config => config.provider),
+		]);
+		if (this.#settings) {
+			const chains = cfgRetryFallbackChains.get(this.#settings) ?? {};
+			const selectors = [
+				...Object.values(this.#settings.getModelRoles()),
+				...cfgEnabledModels.get(this.#settings),
+				...Object.keys(chains).filter(key => key.includes("/")),
+				...Object.values(chains).flat(),
+			];
+			for (const selector of selectors) {
+				if (typeof selector !== "string") return undefined;
+				const patterns = resolveConfiguredModelPatterns(selector, this.#settings);
+				if (!patterns.length) return undefined;
+				for (const pattern of patterns) {
+					const provider = modelSelectorProviderHint(pattern);
+					if (!provider) return undefined;
+					scope.add(provider);
+				}
+			}
+		}
+		for (const provider of STARTUP_MODEL_CACHE_PROVIDER_IDS) {
+			// An anonymous listing or a synthetic local/web roster is not a configured credential.
+			if (
+				this.authStorage.keys.source(provider, { env: "aliases" }) !== undefined ||
+				this.authStorage.keys.keyless(provider) ||
+				this.authStorage.credentials.hasOAuth(provider)
+			)
+				scope.add(provider);
+		}
+		return scope;
+	}
+
 	#startBackgroundRefresh(
 		strategy: ModelRefreshStrategy,
 		options?: ModelRegistryRefreshOptions,
 		hydrateOffline?: () => Promise<void>,
+		activeProvider?: () => string | undefined,
 	): void {
 		const previousRefresh = this.#backgroundRefresh;
 		if (previousRefresh && !hydrateOffline) return;
 		// `refresh()` synchronously reloads static config, which can reset startup
 		// discovery states. Start it on a microtask so a caller can validate
 		// against the hydrated startup catalog right after kicking the refresh off.
-		const refresh = () => this.refresh(strategy, options);
+		const refresh = () => activeProvider ? this.#refreshCatalog(strategy, options, activeProvider) : this.refresh(strategy, options);
 		const refreshPromise = (previousRefresh ?? Promise.resolve())
 			.then(
 				hydrateOffline
@@ -1604,6 +1689,7 @@ export class ModelRegistry {
 	 */
 	async refreshIfStale(): Promise<boolean> {
 		if (this.#owner) return this.#owner.refreshIfStale();
+		this.#startPendingInteractiveDiscovery?.();
 		let changed = false;
 		if (this.#backgroundRefresh) {
 			await this.#backgroundRefresh;
@@ -1615,8 +1701,10 @@ export class ModelRegistry {
 			this.#queueCatalogLanded();
 			changed = true;
 		}
-		if (this.#lastOnlineRefreshAt === undefined) return changed;
-		if (Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS) {
+		if (
+			this.#needsFullDiscovery ||
+			(this.#lastOnlineRefreshAt !== undefined && Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS)
+		) {
 			// Providers whose cache is still fresh (another process refreshed them)
 			// replay it; only expired ones fetch. Opening a picker lifts no
 			// retry-fallback cooldown.
@@ -1624,6 +1712,7 @@ export class ModelRegistry {
 			await this.#backgroundRefresh;
 			return true;
 		}
+		if (this.#lastOnlineRefreshAt === undefined) return changed;
 		const revalidation = this.#revalidateForView();
 		if (!revalidation) return changed;
 		await revalidation;
@@ -2074,6 +2163,7 @@ export class ModelRegistry {
 		} = logger.time("modelRegistry:loadCustomModels", () => this.#loadCustomModels());
 		this.#configError = configError;
 		this.#keylessProviders = keylessProviders;
+		this.#configuredProviders = configuredProviders;
 		this.#discoverableProviders = discoverableProviders;
 		this.#customModelOverlays = customModels;
 		// Cold startup can select bundled rows before Stencil discovery runs.
@@ -5240,6 +5330,11 @@ export class ModelRegistry {
 		return this.#modelsConfigFile.path();
 	}
 
+	/** Whether an optional observer can read the complete catalog without composing it. */
+	get hasComposedCatalog(): boolean {
+		return this.#hasFullSnapshot;
+	}
+
 	/**
 	 * Get all models (built-in + custom) of one catalog kind.
 	 * If custom config had errors, returns only built-in models. The default
@@ -5384,7 +5479,7 @@ export class ModelRegistry {
 			if (mayBeAvailable(provider) && rows.some(couldBeNative)) return false;
 		}
 		for (const provider of getBundledProviders()) {
-			if (mayBeAvailable(provider) && getBundledModelSlice(provider).some(couldBeNative)) return false;
+			if (mayBeAvailable(provider) && bundledProviderHasApi(provider, api => isNativeApi(api) || apiProjections.has(provider))) return false;
 		}
 		return true;
 	}

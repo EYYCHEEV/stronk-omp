@@ -18,6 +18,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { VIBE_LIFECYCLE_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -264,6 +266,35 @@ describe("InteractiveMode vibe mode toggle", () => {
 		expect(incoming).toHaveLength(2);
 	});
 
+	it("restores journaled workers on plain-mode startup but not workers with a tombstone", async () => {
+		const manager = h.session.sessionManager;
+		const ownerId = h.session.getAgentId() ?? MAIN_AGENT_ID;
+		const ids = ["restored-probe", "retired-probe"];
+		const child = SessionManager.create(h.dir, h.dir);
+		child.appendSessionInit({ systemPrompt: ["fixture"], tools: ["read"], task: "fixture", spawns: "" });
+		await child.ensureOnDisk();
+		await child.close();
+		for (const id of ids) {
+			const childSessionFile = `${id}.jsonl`;
+			const event = { version: 1, id, ownerId, parentSessionId: manager.getSessionId() };
+			await Bun.write(path.join(manager.getArtifactsDir()!, childSessionFile), Bun.file(child.getSessionFile()!));
+			manager.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, {
+				...event, action: "spawn", cli: "fast", agent: "sonic", childSessionFile, createdAt: 1,
+			});
+			manager.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, { ...event, action: "turn-started", turn: 1 });
+			if (id === "retired-probe") {
+				manager.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, { ...event, action: "tombstone", reason: "explicit-kill" });
+			}
+		}
+		try {
+			await h.mode.init({ suppressWelcomeIntro: true });
+			expect(h.mode.vibeModeEnabled).toBe(false);
+			expect(VibeSessionRegistry.global().listIdsByOwner(ownerId)).toEqual(["restored-probe"]);
+		} finally {
+			for (const id of ids) AgentRegistry.global().unregister(id);
+		}
+	});
+
 	it("preserves workers, Todo access, mode metadata and the active model on a same-session reload", async () => {
 		const sessionFile = await persistVibe();
 		const registry = VibeSessionRegistry.global();
@@ -390,7 +421,9 @@ describe("InteractiveMode vibe mode toggle", () => {
 		await h.mode.handleVibeModeCommand();
 		const activeTools = h.session.getActiveToolNames();
 		const failure = Object.assign(new Error("journal atomic publish failed"), { code: "ENOSPC" });
-		vi.spyOn(storage, "writeTextAtomic").mockRejectedValueOnce(failure);
+		vi.spyOn(storage, "appendJournal").mockImplementationOnce(() => {
+			throw failure;
+		});
 
 		expect(String(await h.mode.handleVibeModeCommand().catch(error => error))).toContain(
 			"journal atomic publish failed",

@@ -1,4 +1,5 @@
 import { hasSessionModelPresetEdits, type SessionModelPreset } from "../config/model-settings";
+import { readRuntimeRequirements, RuntimeRequirementError, sameRuntimeRequirement, type RuntimeRequirement, type SessionPersistenceReceipt } from "./runtime-requirements";
 import type { Settings } from "../config/settings";
 import { cfgDefaultThinkingLevel } from "./settings";
 import * as fs from "node:fs";
@@ -155,6 +156,7 @@ import {
 	writeTerminalBreadcrumb,
 } from "./session-paths";
 import { forgetExternalizedBlobs, prepareEntryForPersistence } from "./session-persistence";
+import { diffJournal, journalEdit, type JournalChange, type JournalOp } from "./session-journal";
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
 	customSessionStorage,
@@ -1365,6 +1367,10 @@ export class SessionManager {
 	#loadedMalformedRecords = 0;
 	/** Byte length this manager last loaded or durably wrote; `null` means the path was absent. */
 	#expectedDiskSize: number | null = null;
+	#journalIdentity?: { path: string; dev: number; ino: number };
+	#journalDirIdentity?: { file: string; dev: bigint; ino: bigint; birthtimeNs: bigint };
+	#unconfirmedJournal?: string;
+	#journalBatchAdds?: SessionEntry[];
 	/**
 	 * Generation of the latest deferred publish queued on a `defersSyncPublish`
 	 * backend. A deferred-rewrite confirmation older than the latest queued
@@ -2073,6 +2079,11 @@ export class SessionManager {
 			sessionFile === this.#sessionFile && this.#sessionOwnedElsewhere()
 				? this.#moveOffSessionFile("open-elsewhere")
 				: sessionFile;
+		if (this.#storage instanceof FileSessionStorage) {
+			if (commitGuard && !commitGuard()) throw new Error("Journal repair superseded");
+			this.#writeJournal(this.#storage);
+			return;
+		}
 		const body = this.#serializeBody();
 		const options = { expectedSize: this.#expectedDiskSize, commitGuard };
 		try {
@@ -2121,6 +2132,193 @@ export class SessionManager {
 	}
 	#recordDurableAppend(line: string): void {
 		this.#expectedDiskSize = (this.#expectedDiskSize ?? 0) + Buffer.byteLength(line, "utf8");
+	}
+
+	/** A competing writer may have declared another lane. Do not dispatch more
+	 * work on a stale view until a fresh, verified session open. */
+	assertJournalAdmission(): void {
+		if (this.#unconfirmedJournal === this.#sessionId) {
+			throw new RuntimeRequirementError(this.#sessionId, "journal changed; reopen before continuing");
+		}
+	}
+
+	#recordJournalDir(file: string): void {
+		try {
+			const stat = fs.statSync(path.dirname(file), { bigint: true });
+			this.#journalDirIdentity = { file, dev: stat.dev, ino: stat.ino, birthtimeNs: stat.birthtimeNs };
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+			this.#journalDirIdentity = undefined;
+		}
+	}
+
+	#journalDirKept(file: string): boolean {
+		let stat: fs.BigIntStats;
+		try {
+			stat = fs.statSync(path.dirname(file), { bigint: true });
+		} catch (error) {
+			if (isEnoent(error)) return false;
+			throw error;
+		}
+		const kept = this.#journalDirIdentity;
+		if (!kept || kept.file !== file) return true;
+		return stat.ino === kept.ino && stat.dev === kept.dev && stat.birthtimeNs === kept.birthtimeNs;
+	}
+
+	/** A missing journal is materialized once. Subsequent writes are ordinary entries or one atomic delta line. */
+	#writeJournal(storage: FileSessionStorage, changes?: JournalOp[], ordinary?: SessionEntry, retries = 0): void {
+		let file = this.#liveRelocationWritePath() ?? this.#sessionFile;
+		if (!file || this.#released) return;
+		this.assertJournalAdmission();
+		if (this.#sessionOwnedElsewhere()) {
+			this.#unconfirmedJournal = this.#sessionId;
+			// A stale manager must not continue without a restriction since added to
+			// its source journal. A new session ID is not a fresh admission.
+			const disk = parseSessionContent(storage.readTextSync(file));
+			const h = disk.entries[0];
+			if (disk.journalTorn || disk.invalidHeader || h?.type !== "session")
+				throw new RuntimeRequirementError(this.#sessionId, "unconfirmed source journal");
+			if (h.id === this.#sessionId) {
+				const ours = readRuntimeRequirements(this.#header.runtimeRequirements, this.#sessionId);
+				if (
+					readRuntimeRequirements(h.runtimeRequirements, h.id).some(
+						r => !ours.some(s => sameRuntimeRequirement(r, s)),
+					)
+				)
+					throw new RuntimeRequirementError(this.#sessionId, "changed source requirements; reopen the session");
+			}
+			this.#unconfirmedJournal = undefined;
+			file = this.#moveOffSessionFile("open-elsewhere");
+		}
+		let expected = this.#expectedDiskSize;
+		if (this.#diskFailure) {
+			// Do not confirm a later lane/header receipt while a preceding completed
+			// event is still missing. Reconcile the confirmed prefix first.
+			changes = undefined;
+			ordinary = undefined;
+		}
+		if (expected !== null && expected > 0) {
+			let stat: fs.Stats | undefined;
+			try {
+				stat = fs.statSync(file);
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+				if (!this.#journalDirKept(file)) return;
+				logger.warn("Session file was deleted while open; rewriting it", { sessionFile: file });
+				expected = null;
+				this.#journalIdentity = undefined;
+			}
+			if (stat && expected !== null) {
+				const previous = this.#journalIdentity;
+				if (
+					previous?.path === file &&
+					(previous.dev !== stat.dev || previous.ino !== stat.ino || stat.size < expected)
+				) {
+					this.#unconfirmedJournal = this.#sessionId;
+					throw new Error("Session journal was replaced or shortened; reopen before appending");
+				}
+				if (stat.size > expected) {
+					this.#unconfirmedJournal = this.#sessionId;
+					// Only independent ordinary additions can be reconciled. A competing
+					// transaction could have changed admission, an edit target or a branch.
+					const fd = fs.openSync(file, "r");
+					try {
+						const tail = Buffer.allocUnsafe(stat.size - expected);
+						if (fs.readSync(fd, tail, 0, tail.length, expected) !== tail.length || tail.at(-1) !== 10)
+							throw new Error("Session journal has an unconfirmed write");
+						const foreign: SessionEntry[] = [];
+						for (const line of tail.toString("utf8").trimEnd().split("\n")) {
+							const e = JSON.parse(line);
+							if (
+								e.type !== "message" ||
+								typeof e.id !== "string" ||
+								(!this.#index.has(e.parentId) && e.parentId !== null && !foreign.some(p => p.id === e.parentId)) ||
+								this.#index.has(e.id)
+							)
+								throw new Error("Concurrent journal mutation; reopen before appending");
+							foreign.push(e);
+						}
+						resolveBlobRefsInEntriesSync(foreign, this.#blobs);
+						this.#adoptForeignEntries(foreign, stat.size);
+						this.#unconfirmedJournal = undefined;
+					} finally {
+						fs.closeSync(fd);
+					}
+					if (retries >= MAX_WRITE_CONFLICT_RECOVERIES) this.#moveOffSessionFile("contested");
+					return this.#writeJournal(storage, changes, ordinary, retries + 1);
+				}
+			}
+		}
+		let bytes = "";
+		if (expected === null || expected === 0) {
+			bytes = `${JSON.stringify({ ...this.#header, stronkJournal: 1 })}\n`;
+			for (const e of this.#entries) bytes += this.#lineFor(e);
+		} else {
+			const cutover = this.#header.stronkJournal !== 1;
+			if (cutover || (!ordinary && !changes)) {
+				const content = storage.readTextSync(file);
+				if (Buffer.byteLength(content) !== expected)
+					throw new SessionWriteConflictError(file, expected, Buffer.byteLength(content));
+				const disk = parseSessionContent(content);
+				if (disk.journalTorn) throw new Error("Torn session journal; cannot safely reconcile");
+				const header = disk.entries[0];
+				if (header?.type !== "session" || header.id !== this.#sessionId)
+					throw new Error("Session journal identity mismatch");
+				if (cutover) {
+					if (!content.endsWith("\n")) {
+						JSON.parse(content.slice(content.lastIndexOf("\n") + 1)); // Never commit a torn suffix.
+						bytes += "\n";
+					}
+					const unindexed = disk.entries.length > 1 && disk.entries.slice(1).every(e => !e.id);
+					const legacyIds =
+						(header.version ?? 1) < 2 || unindexed
+							? this.#entries.slice(0, disk.entries.length - 1).map(e => e.id)
+							: undefined;
+					migrateToCurrentVersion(disk.entries, legacyIds);
+					bytes += `${JSON.stringify({ type: "stronk_begin", v: 1, sid: this.#sessionId, legacyIds })}\n`;
+				}
+				if (!ordinary && !changes)
+					changes = diffJournal(
+						disk.entries,
+						this.#header,
+						this.#entries.map(e => JSON.parse(this.#lineFor(e))),
+					);
+			}
+			if (ordinary) bytes += this.#lineFor(ordinary);
+			else if (changes?.length)
+				bytes += `${JSON.stringify({ type: "stronk_tx", v: 1, sid: this.#sessionId, tx: Bun.randomUUIDv7(), at: expected + Buffer.byteLength(bytes), ops: changes })}\n`;
+		}
+		const identity = this.#journalIdentity?.path === file && expected !== null ? this.#journalIdentity : undefined;
+		let stat: fs.Stats;
+		try {
+			stat = storage.appendJournal(file, this.#sessionId, expected, identity, bytes);
+		} catch (error) {
+			if (isEnoent(error) && expected !== null && retries <= MAX_WRITE_CONFLICT_RECOVERIES) {
+				if (!this.#journalDirKept(file)) return;
+				logger.warn("Session file was deleted while open; rewriting it", { sessionFile: file });
+				this.#expectedDiskSize = null;
+				this.#journalIdentity = undefined;
+				return this.#writeJournal(storage, changes, ordinary, retries + 1);
+			}
+			if (
+				error instanceof SessionWriteConflictError &&
+				retries <= MAX_WRITE_CONFLICT_RECOVERIES &&
+				error.actualSize !== null &&
+				expected !== null &&
+				error.actualSize > expected
+			)
+				return this.#writeJournal(storage, changes, ordinary, retries);
+			throw error;
+		}
+		this.#journalIdentity = { path: file, dev: stat.dev, ino: stat.ino };
+		this.#recordJournalDir(file);
+		this.#header.stronkJournal = 1;
+		this.#expectedDiskSize = stat.size;
+		this.#fileIsCurrent = true;
+		this.#rewriteRequired = false;
+		this.#hasTitleSlot = false;
+		this.#clearDiskError();
+		if (expected === null || expected === 0) this.#materializeBreadcrumb();
 	}
 
 	#recordFullRewrite(bytes: number): void {
@@ -2256,6 +2454,10 @@ export class SessionManager {
 		if (!targetPath) return;
 
 		try {
+			if (this.#storage instanceof FileSessionStorage) {
+				this.#writeJournal(this.#storage);
+				return;
+			}
 			if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
 			let body = this.#serializeBody();
 			this.#diskEpoch++;
@@ -2350,6 +2552,10 @@ export class SessionManager {
 	async #rewriteAtomically(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#released) return;
+		if (this.#storage instanceof FileSessionStorage) {
+			this.#writeJournal(this.#storage);
+			return;
+		}
 
 		const startEpoch = this.#diskEpoch;
 		await this.#scheduleDiskWork(
@@ -2546,6 +2752,15 @@ export class SessionManager {
 	}
 
 	#appendToCurrentSessionFile(entry: SessionEntry): void {
+		if (this.#storage instanceof FileSessionStorage) {
+			try {
+				const reconcile = this.#rewriteRequired || this.#diskFailure;
+				this.#writeJournal(this.#storage, undefined, reconcile ? undefined : entry);
+			} catch (error) {
+				this.#noteDiskFailure(error);
+			}
+			return;
+		}
 		// Atomic replacement / move window: do not open a fresh append writer that
 		// a Windows EPERM replace could detach from the current JSONL path.
 		// - moveTo: write a full body to the live relocation path (source pre-
@@ -2849,6 +3064,10 @@ export class SessionManager {
 			// An off-branch entry replays to the leaf it captured, not to itself.
 			batch.externalLeafId = sessionEntryLeafId(entry);
 		}
+		if (this.#journalBatchAdds) {
+			this.#journalBatchAdds.push(entry);
+			return;
+		}
 		this.#appendToSessionFile(entry);
 		if (batch) batch.deferredNotifications.push(entry);
 		else this.#notifyEntryAppended(entry);
@@ -3008,6 +3227,7 @@ export class SessionManager {
 	 * Set `persist` false when the original session is intentionally being dropped.
 	 */
 	cloneCurrentSession(options?: { persist?: boolean }): SessionManager {
+		this.assertJournalAdmission();
 		const persist = options?.persist ?? this.#persist;
 		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#sessionStorageDirs);
 		clone.#suppressBreadcrumb = true;
@@ -3221,7 +3441,7 @@ export class SessionManager {
 			this.#expectedDiskSize = relocatedDiskSize;
 			this.#forceFileCreation = true;
 			this.#rewriteRequired = true;
-			await this.#rewriteAtomically();
+			await this.#persistRelocatedFile();
 		}
 	}
 	/** Switch to a different session file (resume / branch). */
@@ -3240,6 +3460,7 @@ export class SessionManager {
 		this.#draftOnlySessionCleanupArmed = false;
 		const resolvedSessionFile = path.resolve(sessionFile);
 		const loaded = loadedSession ?? (await loadSessionFile(resolvedSessionFile, this.#storage));
+		if (loaded.journalTorn) throw new Error("Torn session journal; history is readable but execution is refused");
 		const sourceSize =
 			loaded.sourceSize !== undefined
 				? loaded.sourceSize
@@ -3310,7 +3531,13 @@ export class SessionManager {
 		}
 
 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
+		this.#unconfirmedJournal = undefined;
 		this.#expectedDiskSize = sourceSize;
+		this.#journalIdentity = loaded.sourceIdentity
+			? { path: resolvedSessionFile, ...loaded.sourceIdentity }
+			: undefined;
+		if (loaded.sourceIdentity) this.#recordJournalDir(resolvedSessionFile);
+		else this.#journalDirIdentity = undefined;
 		this.#additionalDirectories = header.additionalDirectories ?? [];
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
 		this.#hasTitleSlot = titleSlot !== undefined;
@@ -3438,6 +3665,7 @@ export class SessionManager {
 		subagentTree?: SubagentTreeSpend,
 	): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
 		using _writer = this.#moveWriter.enter();
+		this.assertJournalAdmission();
 		if (!this.#persist || !this.#sessionFile) return undefined;
 
 		const oldSessionFile = this.#sessionFile;
@@ -3467,6 +3695,7 @@ export class SessionManager {
 			parentSession: parentSessionId,
 			forkTrigger: "fork",
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
+			runtimeRequirements: structuredClone(this.#header.runtimeRequirements),
 			taskPromptCacheKey: this.#header.taskPromptCacheKey,
 			inheritedThroughEntryId: inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries),
 			forkBaseline: subagentTree && this.#forkBaseline(subagentTree),
@@ -3738,7 +3967,7 @@ export class SessionManager {
 			const hasAssistant = this.#historyContainsAssistantMessage();
 			if (this.#persist && this.#sessionFile && (sessionFileExisted || hasAssistant)) {
 				this.#forceFileCreation = true;
-				await this.#rewriteAtomically();
+				await this.#persistRelocatedFile();
 			}
 
 			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
@@ -3779,12 +4008,30 @@ export class SessionManager {
 		await this.#rewriteAtomically();
 	}
 
+	/** Only an explicit move/rollback may replace the relocated header and body. */
+	async #persistRelocatedFile(): Promise<void> {
+		const file = this.#sessionFile;
+		if (!file || !(this.#storage instanceof FileSessionStorage) || this.#expectedDiskSize === null)
+			return this.#rewriteAtomically();
+		if (this.#sessionOwnedElsewhere()) throw new Error("Session is owned elsewhere");
+		this.#header.stronkJournal = 1;
+		const body = this.#serializeBody();
+		this.#storage.writeLinesSync(file, body.lines, { expectedSize: this.#expectedDiskSize });
+		const stat = fs.statSync(file);
+		this.#journalIdentity = { path: file, dev: stat.dev, ino: stat.ino };
+		this.#recordJournalDir(file);
+		this.#recordFullRewrite(body.bytes);
+		this.#fileIsCurrent = true;
+		this.#rewriteRequired = false;
+	}
+
 	/** Persist this session's transcript as a newly identified OMP session. */
 	async persistCopy(
 		options?: { sessionDir?: string; suppressBreadcrumb?: boolean },
 		storage: SessionStorage = new FileSessionStorage(),
 	): Promise<SessionManager> {
 		using _writer = this.#moveWriter.enter();
+		this.assertJournalAdmission();
 		const sessionDir = options?.sessionDir ?? SessionManager.getDefaultSessionDir(this.#cwd, undefined, storage);
 		const manager = new SessionManager(this.#cwd, sessionDir, true, storage, this.#sessionStorageDirs);
 		manager.#rememberSessionStorageDir(manager.#sessionDir);
@@ -3795,6 +4042,7 @@ export class SessionManager {
 		manager.#titleUpdatedAt = this.#titleUpdatedAt;
 		manager.#header.title = this.#sessionName;
 		manager.#header.titleSource = this.#titleSource;
+			manager.#header.runtimeRequirements = structuredClone(this.#header.runtimeRequirements);
 		manager.#additionalDirectories = [...this.#additionalDirectories];
 		manager.#header.additionalDirectories =
 			manager.#additionalDirectories.length > 0 ? [...manager.#additionalDirectories] : undefined;
@@ -3868,7 +4116,13 @@ export class SessionManager {
 				batch.collecting = false;
 			}
 			if (batch.appendOnly) await this.flush();
-			else await this.#rewriteAtomically();
+			else if (this.#storage instanceof FileSessionStorage) {
+				const ops: JournalOp[] = batch.deferredNotifications.map(e => [
+					"add",
+					prepareEntryForPersistence(e, this.#blobs) as SessionEntry,
+				]);
+				this.#writeJournal(this.#storage, ops);
+			} else await this.#rewriteAtomically();
 			if (!this.#fileIsCurrent || this.#rewriteRequired) {
 				throw new Error("Atomic session batch was superseded before commit.");
 			}
@@ -4007,6 +4261,7 @@ export class SessionManager {
 				const onDisk = parseSessionContent(content);
 				return (
 					!onDisk.invalidHeader &&
+					!onDisk.journalTorn &&
 					onDisk.malformedRecords === 0 &&
 					(onDisk.entries.slice(1) as SessionEntry[]).every(isDraftOnlyMetadataEntry)
 				);
@@ -4198,8 +4453,12 @@ export class SessionManager {
 	 */
 	async #persistWorkspaceDirectoriesChange(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
-		this.#rewriteRequired = true;
-		await this.#rewriteAtomically();
+		if (this.#storage instanceof FileSessionStorage)
+			this.#writeJournal(this.#storage, [["roots", this.#additionalDirectories]]);
+		else {
+			this.#rewriteRequired = true;
+			await this.#rewriteAtomically();
+		}
 	}
 
 	/**
@@ -4339,6 +4598,50 @@ export class SessionManager {
 		if (this.#persist && !this.#sessionStorageDirs.includes(dir)) {
 			this.#sessionStorageDirs = [...this.#sessionStorageDirs, dir];
 		}
+	}
+
+	/** Monotonic header declaration. Failed persistence retains the condition in memory, never authority. */
+	requireRuntime(requirement: RuntimeRequirement, expectedSessionId: string): Promise<SessionPersistenceReceipt> {
+		const owner = this.#header;
+		if (this.#released || expectedSessionId !== this.#sessionId) {
+			return Promise.reject(
+				new RuntimeRequirementError(expectedSessionId, "the declaring session is no longer active"),
+			);
+		}
+		const requirements = readRuntimeRequirements(owner.runtimeRequirements, expectedSessionId);
+		if (!requirements.some(saved => sameRuntimeRequirement(saved, requirement))) {
+			owner.runtimeRequirements = [...requirements, Object.freeze({ ...requirement })];
+		}
+		return this.#withAtomicPersistenceLock(async () => {
+			const assertOwner = () => {
+				if (this.#released || this.#header !== owner || this.#sessionId !== expectedSessionId) {
+					throw new RuntimeRequirementError(expectedSessionId, "the session changed during declaration");
+				}
+			};
+			assertOwner();
+			if (!this.#persist)
+				return {
+					sessionId: expectedSessionId,
+					throughEntryId: this.#entries.at(-1)?.id ?? null,
+					persistence: "memory-only",
+				};
+			if (this.#storage instanceof FileSessionStorage) this.#writeJournal(this.#storage, [["require", requirement]]);
+			else await this.#rewriteAtomically();
+			assertOwner();
+			await this.flush();
+			assertOwner();
+			if (!this.#fileIsCurrent || this.#rewriteRequired)
+				throw new RuntimeRequirementError(expectedSessionId, "declaration persistence was superseded");
+			return {
+				sessionId: expectedSessionId,
+				throughEntryId: this.#entries.at(-1)?.id ?? null,
+				persistence: "flushed",
+			};
+		});
+	}
+
+	getRuntimeRequirements(): readonly RuntimeRequirement[] {
+		return structuredClone(readRuntimeRequirements(this.#header.runtimeRequirements, this.#sessionId));
 	}
 
 	getSessionId(): string {
@@ -4576,6 +4879,10 @@ export class SessionManager {
 		if (!title) return false;
 
 		const previousTitle = this.#sessionName;
+		const priorSource = this.#titleSource,
+			priorUpdated = this.#titleUpdatedAt,
+			priorRevision = this.#titleRevision;
+		const priorLeaf = this.#index.leafId();
 		const timestamp = nowIso();
 		this.#sessionName = title;
 		this.#titleSource = source;
@@ -4595,8 +4902,22 @@ export class SessionManager {
 		if (trigger) entry.trigger = trigger;
 		this.#entries.push(entry);
 		this.#index.insert(entry);
+		if (this.#storage instanceof FileSessionStorage && this.#persist && this.#sessionFile) {
+			try {
+				if (this.#shouldHaveSessionFile())
+					this.#writeJournal(this.#storage, undefined, this.#rewriteRequired ? undefined : entry);
+			} catch (error) {
+				this.#entries = this.#entries.filter(e => e !== entry);
+				this.#index.rebuild(this.#entries);
+				this.#index.setLeaf(priorLeaf);
+				this.#sessionName = this.#header.title = previousTitle;
+				this.#titleSource = this.#header.titleSource = priorSource;
+				this.#titleUpdatedAt = priorUpdated;
+				this.#titleRevision = priorRevision;
+				throw error;
+			}
+		} else await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
 		this.#notifyEntryAppended(entry);
-		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
 		// Keep the recent-sessions title index current so welcome-screen lookups
 		// never have to content-scan this session's file. Another client's session
 		// stays out: the picker lists indexed titles without reading the header.
@@ -4958,10 +5279,20 @@ export class SessionManager {
 	 * Rewrite the session file after in-place entry updates (e.g. pruning old tool
 	 * outputs). Use sparingly.
 	 */
-	async rewriteEntries(): Promise<void> {
+	async rewriteEntries(changes?: readonly JournalChange[]): Promise<void> {
 		using _writer = this.#moveWriter.enter();
 		this.#bodyRevision++;
 		if (!this.#persist || !this.#sessionFile) return;
+		if (changes && this.#storage instanceof FileSessionStorage) {
+			if (changes.length === 0) return;
+			const ops = changes.map(({ id, field }) => {
+				const entry = this.#index.get(id);
+				if (!entry) throw new Error("Unknown journal edit target");
+				return journalEdit(prepareEntryForPersistence(entry, this.#blobs) as SessionEntry, field);
+			});
+			this.#writeJournal(this.#storage, ops);
+			return;
+		}
 		await this.#rewriteAtomically();
 		// Readers that edited the journal in place may have loaded stowed fields.
 		this.#stowColdEntries();
@@ -5293,8 +5624,11 @@ export class SessionManager {
 		this.#header.taskPromptCacheKey = key;
 		this.#header.providerPromptCacheKey = undefined;
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
-		this.#rewriteRequired = true;
-		await this.#rewriteAtomically();
+		if (this.#storage instanceof FileSessionStorage) this.#writeJournal(this.#storage, [["cache", key]]);
+		else {
+			this.#rewriteRequired = true;
+			await this.#rewriteAtomically();
+		}
 	}
 
 	/** Forget an inherited `providerPromptCacheKey` the live session stopped sending; a different key is kept. */
@@ -5303,8 +5637,12 @@ export class SessionManager {
 		if (this.#header.providerPromptCacheKey !== key) return;
 		this.#header.providerPromptCacheKey = undefined;
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
-		this.#rewriteRequired = true;
-		await this.#rewriteAtomically();
+		if (this.#storage instanceof FileSessionStorage)
+			this.#writeJournal(this.#storage, [["cache", this.#header.taskPromptCacheKey ?? null]]);
+		else {
+			this.#rewriteRequired = true;
+			await this.#rewriteAtomically();
+		}
 	}
 
 	/**
@@ -5385,41 +5723,78 @@ export class SessionManager {
 			child =>
 				child.type === "service_tier_change" || child.type === "model_preset" || child.type === "sampling_change",
 		);
-		let leafId = entry.parentId;
-		if (canReparentChildren) {
-			for (const child of children) {
-				child.parentId = leafId;
-				if (child.type === "sampling_change") child.activeLeafId = leafId;
-				else leafId = child.id;
+		const storage =
+			this.#persist && this.#sessionFile && this.#storage instanceof FileSessionStorage ? this.#storage : undefined;
+		const oldEntries = this.#entries,
+			oldLength = oldEntries.length,
+			oldLeaf = this.#index.leafId();
+		const parents = storage ? children.map(e => ({ e, parentId: e.parentId, activeLeafId: e.activeLeafId })) : [];
+		const additions: SessionEntry[] = [];
+		if (storage) this.#journalBatchAdds = additions;
+		try {
+			let leafId = entry.parentId;
+			if (canReparentChildren) {
+				for (const child of children) {
+					child.parentId = leafId;
+					if (child.type === "sampling_change") child.activeLeafId = leafId;
+					else leafId = child.id;
+				}
+				this.#entries = this.#entries.filter(candidate => candidate.id !== entryId);
+				this.#index.rebuild(this.#entries);
+				if (entry.type === "message" && entry.message.role === "assistant") {
+					const { api, provider, model, usage, stopReason, errorMessage } = entry.message;
+					// Off-branch like late usage: totals count every entry, and the kept
+					// chain stays made of entries collab guests replicate.
+					this.#recordEntry({
+						type: "model_usage",
+						id: generateId(this.#index),
+						parentId: leafId,
+						timestamp: entry.timestamp,
+						runtime: currentRuntimeIdentity(),
+						activeLeafId: leafId,
+						purpose: DISCARDED_TURN_USAGE_PURPOSE,
+						api,
+						provider,
+						model,
+						usage,
+						stopReason,
+						...(errorMessage === undefined ? {} : { errorMessage }),
+					});
+				}
 			}
-			this.#entries = this.#entries.filter(candidate => candidate.id !== entryId);
-			this.#index.rebuild(this.#entries);
-			if (entry.type === "message" && entry.message.role === "assistant") {
-				const { api, provider, model, usage, stopReason, errorMessage } = entry.message;
-				// Off-branch like late usage: totals count every entry, and the kept
-				// chain stays made of entries collab guests replicate.
-				this.#recordEntry({
-					type: "model_usage",
-					id: generateId(this.#index),
-					parentId: leafId,
-					timestamp: entry.timestamp,
-					runtime: currentRuntimeIdentity(),
-					activeLeafId: leafId,
-					purpose: DISCARDED_TURN_USAGE_PURPOSE,
-					api,
-					provider,
-					model,
-					usage,
-					stopReason,
-					...(errorMessage === undefined ? {} : { errorMessage }),
-				});
+			this.branchWithSummary(leafId, "", {
+				kind: DISCARDED_ENTRY_BRANCH_MARKER,
+				discardedEntryId: entryId,
+			});
+			if (storage) {
+				const ops: JournalOp[] = [];
+				if (canReparentChildren) {
+					ops.push(["drop", entryId]);
+					for (const child of children) {
+						ops.push(["edit", child.id, "parentId", child.parentId]);
+						if (child.type === "sampling_change")
+							ops.push(["edit", child.id, "activeLeafId", child.activeLeafId]);
+					}
+				}
+				for (const e of additions) ops.push(["add", prepareEntryForPersistence(e, this.#blobs) as SessionEntry]);
+				this.#writeJournal(storage, ops);
+			} else await this.rewriteEntries();
+		} catch (error) {
+			if (storage) {
+				for (const { e, parentId, activeLeafId } of parents) {
+					e.parentId = parentId;
+					e.activeLeafId = activeLeafId;
+				}
+				this.#entries = oldEntries;
+				this.#entries.length = oldLength;
+				this.#index.rebuild(this.#entries);
+				this.#index.setLeaf(oldLeaf);
 			}
+			throw error;
+		} finally {
+			this.#journalBatchAdds = undefined;
 		}
-		this.branchWithSummary(leafId, "", {
-			kind: DISCARDED_ENTRY_BRANCH_MARKER,
-			discardedEntryId: entryId,
-		});
-		await this.rewriteEntries();
+		if (storage) this.#notifyDurableEntries(additions);
 	}
 
 	/** Like branch(), but also records a branch_summary of the abandoned path. */
@@ -5460,6 +5835,7 @@ export class SessionManager {
 		},
 	): string | undefined {
 		this.#moveWriter.assertWritable();
+		this.assertJournalAdmission();
 		const trigger = options?.trigger;
 		const sourceSessionFile = this.#sessionFile;
 		const branchPath = this.getBranch(leafId);
@@ -5506,6 +5882,7 @@ export class SessionManager {
 			// discarded on partial sessions (see the catalog rules README).
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
 			additionalDirectories: this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
+			runtimeRequirements: structuredClone(this.#header.runtimeRequirements),
 			inheritedThroughEntryId: inheritedMarkerWithin(
 				entriesToKeep,
 				this.#entries,
@@ -5620,7 +5997,9 @@ export class SessionManager {
 			cwd: path.resolve(cwd),
 		};
 		const file = path.join(sessionDir, `${fileSafeTimestamp(timestamp)}_${id}.jsonl`);
-		storage.writeTextSync(file, `${serializeTitleSlot({ updatedAt: timestamp })}${JSON.stringify(header)}\n`);
+		if (storage instanceof FileSessionStorage)
+			storage.appendJournal(file, id, null, undefined, `${JSON.stringify({ ...header, stronkJournal: 1 })}\n`);
+		else storage.writeTextSync(file, `${serializeTitleSlot({ updatedAt: timestamp })}${JSON.stringify(header)}\n`);
 		return file;
 	}
 
@@ -5706,6 +6085,7 @@ export class SessionManager {
 		);
 		manager.#header.title = sourceHeader?.title;
 		manager.#header.titleSource = sourceHeader?.titleSource;
+			manager.#header.runtimeRequirements = structuredClone(sourceHeader?.runtimeRequirements);
 		// A reset makes everything copied the parent's; a plain copy keeps the source's own inherited prefix.
 		manager.#header.inheritedThroughEntryId = options?.resetInheritedCost
 			? history.at(-1)?.id

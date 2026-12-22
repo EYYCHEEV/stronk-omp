@@ -50,6 +50,22 @@ describe("Agent.prunesToolDescriptions", () => {
 });
 
 describe("normalizeTools — pruneDescriptions", () => {
+	it("keeps full instructions without the help reader and preserves validation with it", () => {
+		const schema = type({ mode: "'safe' | 'preview'", "rows?": type("number.integer >= 1").describe("row count") });
+		const tool = makeTool(schema, { compactDescription: "Choose a mode." });
+		const reader = makeTool(toolSchema, { name: "read", compactDescription: "Read files." });
+		const full = normalizeTools([tool], { injectIntent: true })![0];
+		const small = normalizeTools([tool, reader], { injectIntent: true })![0];
+		expect(full.description).toBe(tool.description);
+		expect(small.description).toBe("Choose a mode.");
+		const expected = structuredClone(full.parameters) as Record<string, any>;
+		delete expected.properties.rows.description;
+		expect(small.parameters).toEqual(expected);
+		expect(wireProps(full.parameters).rows.description).toBe("row count");
+		const replacement = makeTool(schema, { name: "demo", description: "Extension instructions" });
+		expect(normalizeTools([replacement, reader], { injectIntent: true })![0].description).toBe(replacement.description);
+	});
+
 	it("strips every description, the injected intent's included, while keeping the schema structure", () => {
 		expect(normalizeTools([makeTool(toolSchema)], { injectIntent: false })?.[0]?.description).toBe(
 			"top-level tool description",

@@ -569,6 +569,14 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 
 export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	readonly name = "edit";
+	get compactDescription(): string | undefined {
+		return !this.#magic && this.mode === "hashline" ? "Copy latest [PATH#TAG]; original visible lines only. See help://edit/grammar." : undefined;
+	}
+
+	docTopics(): Record<string, string> {
+		const grammar = this.customFormat?.definition;
+		return { grammar: grammar ? `${this.description}\n\n${grammar}` : this.description };
+	}
 	readonly label = "Edit";
 	readonly loadMode = "essential";
 	readonly strict = true;

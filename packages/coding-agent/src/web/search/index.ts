@@ -672,6 +672,7 @@ function formatSearchApprovalDetails(args: unknown): string[] {
  */
 export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchResultDetails>, FileTouchingTool {
 	readonly name = "web_search";
+	readonly compactDescription = "Search; cite sources.";
 	readonly approval = "read" as const;
 	readonly formatApprovalDetails = formatSearchApprovalDetails;
 	/** Touches no file: later edits need not wait for the search. */

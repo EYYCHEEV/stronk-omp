@@ -394,6 +394,7 @@ function writeSqliteRow(db: Database, table: string, key: string | undefined, co
 /** Creates or overwrites files (and archive members / SQLite rows) with optional LSP formatting and diagnostics. */
 export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails>, FileTouchingTool {
 	readonly name = "write";
+	readonly compactDescription = "Write whole files.";
 	readonly approval = (args: unknown): ToolApprovalDecision => {
 		const rawPath = stringArg(args, "path");
 		if (rawPath === undefined) return "write";

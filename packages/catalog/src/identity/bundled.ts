@@ -7,9 +7,15 @@
  * ({@link buildModelReferenceIndex}).
  */
 import { isBareIdReferenceProvider } from "../compat/behavior";
-import { getBundledModels, getBundledProviders } from "../models";
+import { bundledSource } from "../model-catalog-source";
+import { getBundledModel, getBundledModels, getBundledProviders } from "../models";
 import type { Api, Model } from "../types";
-import { buildModelReferenceIndex, type ModelReferenceIndex } from "./reference";
+import {
+	buildModelReferenceIndex,
+	lookupModelReference,
+	resolveModelReference,
+	type ModelReferenceIndex,
+} from "./reference";
 
 let bundledModels: readonly Model<Api>[] | undefined;
 
@@ -26,4 +32,14 @@ let referenceIndex: ModelReferenceIndex | undefined;
 export function getBundledModelReferenceIndex(): ModelReferenceIndex {
 	referenceIndex ??= buildModelReferenceIndex(getBundledModelList());
 	return referenceIndex;
+}
+
+/** Resolve the single winning bundled row without composing a full runtime index in the release. */
+export function resolveBundledModelReference(id: string): Model<Api> | undefined {
+	const find = bundledSource.reference;
+	if (!find) return resolveModelReference(id, getBundledModelReferenceIndex());
+	return lookupModelReference(id, key => {
+		const target = find(key);
+		return target && getBundledModel(target[0], target[1]);
+	});
 }

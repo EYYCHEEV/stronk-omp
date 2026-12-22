@@ -1,3 +1,4 @@
+import type { RuntimeRequirementDeclaration, SessionPersistenceReceipt } from "../../session/runtime-requirements";
 /**
  * Extension system types.
  *
@@ -113,7 +114,7 @@ import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/age
 import type { ExtensionAgentAccess } from "./agent-run";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
 import type { CompactMode } from "../../session/compaction";
-import type { CustomMessagePayload } from "../../session/messages";
+import type { CustomMessagePayload, MessageAdmission } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
 import type { TodoOperation, TodoPhase } from "../../tools/details/todo";
@@ -122,6 +123,7 @@ import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../
 import type { EventBus } from "../../utils/event-bus";
 import type {
 	AgentEndEvent,
+	AgentActivityStateEvent,
 	AgentStartEvent,
 	AutoCompactionEndEvent,
 	AutoCompactionStartEvent,
@@ -150,6 +152,7 @@ import type {
 	SessionCompactingResult,
 	SessionEvent,
 	SessionShutdownEvent,
+	SessionReadyEvent,
 	SessionStartEvent,
 	SessionStopEvent,
 	SessionStopEventResult,
@@ -537,6 +540,8 @@ export interface ExtensionUIContext {
 
 	/** Set status text in the footer/status bar. Pass undefined to clear. */
 	setStatus(key: string, text: string | undefined): void;
+	registerStatusSegment?(key: string, definition: ExtensionStatusSegmentDefinition): () => void;
+	requestStatusLineRender?(): void;
 
 	/** Set the working/loading message shown during streaming. Call with no argument to restore default. */
 	setWorkingMessage(message?: string): void;
@@ -1450,6 +1455,7 @@ export type {
 	SessionCompactingEvent,
 	SessionEvent,
 	SessionShutdownEvent,
+	SessionReadyEvent,
 	SessionStartEvent,
 	SessionSwitchEvent,
 	SessionTreeEvent,
@@ -1522,6 +1528,7 @@ export interface BeforeSubagentSpawnEvent {
 
 export type {
 	AgentEndEvent,
+	AgentActivityStateEvent,
 	AgentStartEvent,
 	SessionStopEvent,
 	SessionStopEventResult,
@@ -1987,6 +1994,7 @@ export type ExtensionEvent =
 	| AfterProviderResponseEvent
 	| BeforeAgentStartEvent
 	| BeforeSubagentSpawnEvent
+	| AgentActivityStateEvent
 	| AgentStartEvent
 	| AgentEndEvent
 	| SessionStopEvent
@@ -2207,7 +2215,17 @@ export type ShortcutConflict =
  *
  * Methods retain their extension binding when destructured or passed as callbacks.
  */
+export interface ExtensionStatusSegmentDefinition {
+	id: string;
+	placement: { afterBuiltin: string; fallback: "anchor-side-end-else-right" };
+	color?: string;
+	render(): string | undefined;
+}
+
 export interface ExtensionAPI {
+	requireRuntime(declaration: RuntimeRequirementDeclaration): Promise<SessionPersistenceReceipt>;
+	registerStatusSegment(definition: ExtensionStatusSegmentDefinition): () => void;
+	requestStatusLineRender(): void;
 	// =========================================================================
 	// Module Access
 	// =========================================================================
@@ -2232,6 +2250,8 @@ export interface ExtensionAPI {
 	// =========================================================================
 
 	on(event: "resources_discover", handler: ExtensionHandler<ResourcesDiscoverEvent, ResourcesDiscoverResult>): void;
+	on(event: "session_ready", handler: ExtensionHandler<SessionReadyEvent>): void;
+	on(event: "agent_activity_state", handler: ExtensionHandler<AgentActivityStateEvent>): void;
 	on(event: "session_start", handler: ExtensionHandler<SessionStartEvent>): void;
 	on(
 		event: "session_before_switch",
@@ -2514,6 +2534,11 @@ export interface ExtensionAPI {
 	 * the in-flight tool batch; when the session is idle it starts a turn regardless of `triggerTurn`
 	 * (plan mode folds it into context instead).
 	 */
+	sendMessageWithReceipt<T = unknown>(
+		message: CustomMessagePayload<T>,
+		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
+	): Promise<MessageAdmission>;
+
 	sendMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
@@ -2833,6 +2858,8 @@ export interface ExtensionRuntimeState {
 
 /** Action implementations for ExtensionAPI methods. */
 export interface ExtensionActions {
+	bindRuntimeRequirement?: (extension: Extension, declaration: RuntimeRequirementDeclaration) => Promise<SessionPersistenceReceipt>;
+	sendMessageWithReceipt?: ExtensionAPI["sendMessageWithReceipt"];
 	sendMessage: SendMessageHandler;
 	sendUserMessage: SendUserMessageHandler;
 	appendEntry: AppendEntryHandler;
@@ -2870,8 +2897,8 @@ export interface ExtensionContextActions {
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (instructionsOrOptions?: string | CompactOptions) => Promise<void>;
 	getSystemPrompt: () => string[];
-	getSkills: () => readonly Skill[];
-	setSkillHidden: (name: string, hidden: boolean) => Promise<void>;
+	getSkills?: () => readonly Skill[];
+	setSkillHidden?: (name: string, hidden: boolean) => Promise<void>;
 	getContextBreakdown?: () => Promise<ContextBreakdown | undefined>;
 	runEphemeralTurn?: (options: EphemeralTurnOptions) => Promise<EphemeralTurnResult>;
 	startLive?: (options: ExtensionLiveStartOptions) => Promise<ExtensionLiveSession>;
@@ -2894,12 +2921,14 @@ export interface ExtensionCommandContextActions {
 
 /** Full runtime = state + actions, including host-compatible service-tier fallbacks. */
 export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionActions {
+	statusUI?: Pick<ExtensionUIContext, "registerStatusSegment" | "requestStatusLineRender">;
 	getServiceTiers: GetServiceTiersHandler;
 	setServiceTier: SetServiceTierHandler;
 }
 
 /** Loaded extension with all registered items. */
 export interface Extension {
+	statusSegments?: Map<string, { definition: ExtensionStatusSegmentDefinition; disposeUI?: () => void }>;
 	path: string;
 	resolvedPath: string;
 	label?: string;
