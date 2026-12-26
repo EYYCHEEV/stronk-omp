@@ -26,9 +26,8 @@ import { formatOutputNotice, type OutputMeta } from "../tools/output-meta-format
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../tools";
 import { buildCallContext, callCommand, callSummary } from "./context";
-import { RecordingScorer, SCORE_FREE_SCORER } from "./scorer";
-import { SpotlightExperiment } from "./session";
-import { countTokens, noteCall, type ShapedBlock, shapeBlock, syncSeen, traceUnchanged } from "./shape";
+import type { SpotlightExperiment } from "./session";
+import type { ShapedBlock } from "./shape";
 import {
 	type ShapedLines,
 	type ShapedTool,
@@ -71,7 +70,7 @@ export function shapesOutput(session: Pick<ToolSession, "spotlight" | "isToolAct
 export function shapingExperiment(
 	session: Pick<ToolSession, "spotlight" | "isToolActive">,
 ): SpotlightExperiment | undefined {
-	if (!(session.spotlight instanceof SpotlightExperiment)) return undefined;
+	if (!session.spotlight || !(session.spotlight instanceof (require("./session") as typeof import("./session")).SpotlightExperiment)) return undefined;
 	return session.isToolActive?.("read") === false ? undefined : session.spotlight;
 }
 
@@ -153,6 +152,8 @@ export async function shapeToolBlocks(
 	const texts: (string | undefined)[] = blocks.map(() => undefined);
 	const experiment = shapingExperiment(session);
 	if (!experiment?.shapesTool(call.tool)) return { texts };
+	const { RecordingScorer, SCORE_FREE_SCORER } = (require("./scorer") as typeof import("./scorer"));
+	const { countTokens, noteCall, shapeBlock, syncSeen, traceUnchanged } = (require("./shape") as typeof import("./shape"));
 	experiment.claimCall(toolCallId);
 	// Drawn before shaping, so held-out and score-free results are random shares of the results shaping would cut.
 	const coins = experiment.drawCoins();

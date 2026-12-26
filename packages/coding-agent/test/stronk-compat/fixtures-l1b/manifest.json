@@ -1,0 +1,26 @@
+{
+  "sha256": {
+    "extensions/agent-turn-timer.ts": "24b7193d3578d55e15464dc3fdcc013a81b82e6352994e4ced623f8c5c85c251",
+    "extensions/auto-resume-aborted.ts": "2ee71e68e75e84d6294da87c719530d46eee513617ff3fe8aeed30258baf39a0",
+    "extensions/dollar-skill-trigger.ts": "0f76d672ccb50a812762e8fed48f8b3c294e9c668b281968636d71226089598c",
+    "extensions/lane-loader.ts": "2259cf2fe5a4f6c39d5e7996bcb1728509ec64c885510ea2d44f45b282204a4b",
+    "extensions/profile-marker.ts": "069a8147aac17b9961ccde3d165de87c707581925f0de4c85776a49d1bf70081",
+    "extensions/safe-read-block/index.ts": "0b53830351b38289cb80a018964675d335bf653531840576b50a1e215f5601f7",
+    "extensions/safe-read-block/path-policy.json": "3532c7ef0a3669883c6663b86f035a36a65bcf23ce575fade90390636a2b7562",
+    "extensions/safe-read-block/path-policy.ts": "af1d9622a2fa4fcaa19417cec441b08325eff97a066b6dd2a29c4fbee7667a38",
+    "extensions/skill-use-record.ts": "661075ea33a371c67face6a170b3781f5c05ab626ee08ad5814057969703bb60",
+    "extensions/thinking-divider.ts": "6342318c3ac964f9083ab33fbbdb92246be0c0ef38170edd3bbd09dec69d4b02",
+    "neil/clean-global.yml": "aabd1c47fcd34883aef4afa47b475c676d71369a1b891a975132da2c49a389fb",
+    "neil/global.yml": "058e1a58887d44516cf76d60ed1acd1c7db862d97ad7ee847a201bba04463989",
+    "neil/launch.yml": "da217216951043f13daf09a4ec8a586983aa08c17b2b69c932b36d60a2f951d3",
+    "neil/project.yml": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+    "profiles/sp-cohi.yml": "f98d044391ece81e18164e331000c96c3d799d99e3c76b450b47a6d140a3bb1b",
+    "profiles/sp-coxhi.yml": "50489fcb14c19ad10bbbe45911ce1c6a9cae2b5349454f2804514e28d20058df",
+    "profiles/sp-csxhi.yml": "8a14dd89c03145b889587593b58b358095b0bf003784667bb6e6fad18b9c0355",
+    "profiles/sp-dbb.yml": "51629138fe94ffc21081d7568b4e01f24d9671987fbda3f57362e30ec2627fc1",
+    "profiles/sp-oaxhi.yml": "a1d62bc00e6b463219129a5ea33b2015b1f820b20025e9131d8431bc53af1564",
+    "profiles/sp-osxhi.yml": "d7b8eb47757f33616fbea81c03b5ffe4c07e744b5cd550020c590a117ace36f1",
+    "profiles/sp-sdsf.yml": "bd223e45b26f06ef7733137cee4878c52b3313763a8584558fe4f391d4f48d8a",
+    "profiles/sp-xgxhi.yml": "7487e48be7c37404adae65cc42a0a5598d3c533c1f085c81cd9203f8a22d0e4e"
+  }
+}

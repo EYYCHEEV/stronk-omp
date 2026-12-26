@@ -3,10 +3,9 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getVariantAliasSources, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
 import {
 	costReference,
-	getBundledModelReferenceIndex,
 	inheritReferenceInput,
 	inheritReferenceThinking,
-	resolveModelReference,
+	resolveBundledModelReference,
 } from "@oh-my-pi/pi-catalog/identity";
 import { type InputModality, runnerApiKind } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -139,9 +138,7 @@ function referenceCompatForProvider(
 }
 
 export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: CustomModelBuildOptions): Model<Api> {
-	const reference = options.useDefaults
-		? resolveModelReference(resolvedModel.id, getBundledModelReferenceIndex())
-		: undefined;
+	const reference = options.useDefaults ? resolveBundledModelReference(resolvedModel.id) : undefined;
 	const cost =
 		resolvedModel.cost ??
 		costReference(resolvedModel.id, reference)?.cost ??

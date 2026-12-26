@@ -133,6 +133,7 @@ interface NativePreparedTarget {
 
 export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 	readonly name = "glob";
+	readonly compactDescription = "Find matching paths.";
 	readonly approval = (args: unknown) => searchPathTier({ path: globSearchPath(args) });
 	/**
 	 * `always-ask-cached` keys: the folders and files this glob searches, so a

@@ -231,6 +231,27 @@ function sourcedProvider(source: string, cacheVersion: number | undefined) {
 const claudeUsageBody = { five_hour: { utilization: 25, resets_at: "2099-09-23T00:00:00Z" } };
 
 describe("AuthStorage usage cache: last-good failure fallback", () => {
+	it("resolves even an absent endpoint just once for two eligible credentials", async () => {
+		const fetch = vi.fn(async () => null);
+		const provider = fakeProvider("anthropic", fetch);
+		const { storage } = await setup({ provider }, [
+			oauthRow(1, "first@example.invalid"),
+			oauthRow(2, "second@example.invalid"),
+		]);
+		const baseUrlResolver = vi.fn(() => undefined);
+		await storage.usage.reports({ baseUrlResolver });
+		expect(baseUrlResolver).toHaveBeenCalledTimes(1);
+		expect(fetch).toHaveBeenCalledTimes(2);
+	});
+
+	it("does not resolve a usage endpoint until a request has a credential", async () => {
+		const provider = fakeProvider("anthropic", async () => null);
+		const baseUrlResolver = vi.fn(() => undefined);
+		const { storage } = await setup({ provider }, []);
+		await storage.usage.reports({ baseUrlResolver });
+		expect(baseUrlResolver).not.toHaveBeenCalled();
+	});
+
 	it("backs off after a cold failure, replays cached success, serves last-good through a failure, then retries", async () => {
 		const { store, storage } = await setup();
 		const fetchSpy = stubClaude(null, makeReport("a@example.com"), null, makeReport("a@example.com"));

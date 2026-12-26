@@ -1,3 +1,4 @@
+import type { RuntimeRequirementDeclaration, SessionPersistenceReceipt } from "../../session/runtime-requirements";
 /**
  * Extension loader - loads TypeScript extension modules using native Bun import.
  */
@@ -21,6 +22,7 @@ import { isRuleDirective } from "@oh-my-pi/pi-catalog/compat/axes";
 import { hasFsCode, isEacces, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { type ExtensionModule, extensionModuleCapability } from "../../capability/extension-module";
 import { type Hook, hookCapability } from "../../capability/hook";
+import { STATUS_LINE_SEGMENT_IDS } from "../../config/status-line-schema";
 import { isServiceTierFamily, isServiceTierForFamily } from "../../config/service-tier";
 import { loadCapability } from "../../discovery";
 import { getExtensionNameFromPath } from "../../discovery/helpers";
@@ -51,6 +53,7 @@ import type {
 	ExtensionContext,
 	ExtensionFactory,
 	ExtensionRuntime as IExtensionRuntime,
+	ExtensionStatusSegmentDefinition,
 	LoadExtensionsResult,
 	MessageRenderer,
 	PreparedExtension,
@@ -65,6 +68,37 @@ import type {
 } from "./types";
 
 installLegacyPiSpecifierShim();
+
+type Origin = Readonly<{ path: string; sha256: string }>;
+const importedOrigins = new WeakMap<ExtensionFactory, Origin>();
+const ambiguousFactories = new WeakSet<ExtensionFactory>();
+const preparedOrigins = new WeakMap<PreparedExtension, Origin & { factory: ExtensionFactory }>();
+const activeOrigins = new WeakMap<Extension, Origin>();
+const entryDigest = async (file: string) => new Bun.CryptoHasher("sha256").update(await Bun.file(file).arrayBuffer()).digest("hex");
+
+export async function runtimeOrigin(extension: Extension): Promise<Origin | undefined> {
+	const origin = activeOrigins.get(extension);
+	if (!origin || extension.resolvedPath !== origin.path) return undefined;
+	try {
+		return (await entryDigest(origin.path)) === origin.sha256 && activeOrigins.get(extension) === origin ? origin : undefined;
+	} catch { return undefined; }
+}
+const activeExtensions = new WeakSet<Extension>();
+const segmentOwners = new WeakMap<IExtensionRuntime, Set<string>>();
+
+function disposeRegistrations(extension: Extension, runtime: IExtensionRuntime): void {
+	if (!activeExtensions.delete(extension)) return;
+	activeOrigins.delete(extension);
+	for (const registration of extension.statusSegments?.values() ?? []) {
+		segmentOwners.get(runtime)?.delete(registration.definition.id);
+		registration.disposeUI?.();
+	}
+	extension.statusSegments?.clear();
+}
+
+export function disposeLoadedExtensions(result: Pick<LoadExtensionsResult, "extensions" | "runtime">): void {
+	for (const extension of result.extensions) extension.disposeEvents?.();
+}
 
 type HandlerFn = (...args: unknown[]) => Promise<unknown>;
 type LoadedExtensionModule = ExtensionFactory | { default?: ExtensionFactory };
@@ -244,13 +278,17 @@ async function bindFactory(
 ): Promise<Extension> {
 	const events = new ExtensionEventBus(eventBus);
 	const api = new ConcreteExtensionAPI(extension, binding, cwd, events);
+	activeExtensions.add(extension);
+	extension.disposeEvents = () => {
+		events.dispose();
+		disposeRegistrations(extension, binding.runtime);
+	};
 	try {
 		await runExtensionFactory(factory, api, binding.runtime);
 	} catch (error) {
-		events.dispose();
+		extension.disposeEvents();
 		throw error;
 	}
-	extension.disposeEvents = events.dispose;
 	if (!isFilesystemSourcePath(extension.resolvedPath)) extension.factory = factory;
 	return extension;
 }
@@ -365,6 +403,35 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		this.extension.messageRenderers.set(customType, renderer as MessageRenderer);
 	}
 
+	registerStatusSegment(definition: ExtensionStatusSegmentDefinition): () => void {
+		if (!activeExtensions.has(this.extension)) throw new Error("Extension has been disposed");
+		let ids = segmentOwners.get(this.#runtime);
+		if (!ids) segmentOwners.set(this.#runtime, ids = new Set());
+		if (ids.has(definition.id) || STATUS_LINE_SEGMENT_IDS.some(id => id === definition.id)) {
+			throw new Error(`Duplicate or reserved status segment: ${definition.id}`);
+		}
+		const key = `${this.extension.path}:${definition.id}`;
+		const entries = this.extension.statusSegments ??= new Map();
+		const registration = { definition, disposeUI: this.#runtime.statusUI?.registerStatusSegment?.(key, definition) };
+		entries.set(key, registration);
+		ids.add(definition.id);
+		return () => {
+			if (entries.get(key) !== registration) return;
+			entries.delete(key);
+			ids.delete(definition.id);
+			registration.disposeUI?.();
+		};
+	}
+
+	requireRuntime(declaration: RuntimeRequirementDeclaration): Promise<SessionPersistenceReceipt> {
+		if (!this.#runtime.bindRuntimeRequirement) throw new Error("This extension host cannot persist a runtime requirement");
+		return this.#runtime.bindRuntimeRequirement(this.extension, declaration);
+	}
+
+	requestStatusLineRender(): void {
+		if (activeExtensions.has(this.extension)) this.#runtime.statusUI?.requestStatusLineRender?.();
+	}
+
 	registerAssistantThinkingRenderer(renderer: AssistantThinkingRenderer): void {
 		this.extension.assistantThinkingRenderers.push(renderer);
 	}
@@ -461,6 +528,11 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	getFlag(name: string): boolean | string | undefined {
 		if (!this.extension.flags.has(name)) return undefined;
 		return this.#runtime.flagValues.get(name);
+	}
+
+	sendMessageWithReceipt(...args: Parameters<ExtensionAPI["sendMessageWithReceipt"]>) {
+		if (!this.#runtime.sendMessageWithReceipt) throw new ExtensionRuntimeNotInitializedError();
+		return this.#runtime.sendMessageWithReceipt(...args);
 	}
 
 	sendMessage<T = unknown>(
@@ -595,6 +667,7 @@ async function runExtensionFactory(
 export async function importExtensionModule(extensionPath: string, cwd: string): Promise<PreparedExtension> {
 	const resolvedPath = resolvePath(extensionPath, cwd);
 	try {
+		const digest = await entryDigest(resolvedPath);
 		const module = (await withHostGuard(() => loadLegacyPiModule(resolvedPath))) as LoadedExtensionModule;
 		const factory = getExtensionFactory(module);
 
@@ -607,7 +680,15 @@ export async function importExtensionModule(extensionPath: string, cwd: string):
 			};
 		}
 
-		return { path: extensionPath, factory, resolvedPath, error: null };
+		const prepared = { path: extensionPath, factory, resolvedPath, error: null };
+		const prior = importedOrigins.get(factory);
+		if (digest !== await entryDigest(resolvedPath) || (prior && (prior.path !== resolvedPath || prior.sha256 !== digest))) ambiguousFactories.add(factory);
+		if (!ambiguousFactories.has(factory)) {
+			const origin = Object.freeze({ path: resolvedPath, sha256: digest });
+			importedOrigins.set(factory, origin);
+			preparedOrigins.set(prepared, { ...origin, factory });
+		}
+		return prepared;
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		return { path: extensionPath, factory: null, resolvedPath, error: `Failed to load extension: ${message}` };
@@ -628,6 +709,10 @@ async function bindExtension(
 	try {
 		const extension = createExtension(extensionPath, imported.resolvedPath);
 		await withHostGuard(() => bindFactory(extension, factory, cwd, eventBus, binding));
+		const origin = preparedOrigins.get(imported);
+		if (origin && origin.factory === factory && origin.path === extension.resolvedPath && !ambiguousFactories.has(factory)) {
+			activeOrigins.set(extension, Object.freeze({ path: origin.path, sha256: origin.sha256 }));
+		}
 		return { extension, error: null };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
@@ -702,7 +787,11 @@ export async function bindPreparedExtensions(
 		bound.push(prepared);
 		if (result.extension) extensions.push(result.extension);
 	}
-	if (runtimeAfterBinding) binding.runtime = runtimeAfterBinding;
+	if (runtimeAfterBinding) {
+		const owners = segmentOwners.get(runtime);
+		if (owners) segmentOwners.set(runtimeAfterBinding, owners);
+		binding.runtime = runtimeAfterBinding;
+	}
 
 	return {
 		extensions,

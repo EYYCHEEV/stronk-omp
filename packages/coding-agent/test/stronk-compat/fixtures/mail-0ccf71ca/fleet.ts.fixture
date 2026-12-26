@@ -1,0 +1,87 @@
+import { join } from "node:path";
+
+// Which fleet a session is in is decided by the pinned messdeck package, through fleet-bridge.py: the own session name,
+// the fleet rows, the name pair decisions, the fleet's folders and its Messdeck instance all come from messdeck's own
+// fleettable, commander, fleetdefs and paths code, never from a copy in this add-on. This file only asks and reads.
+
+export const INSTANCE_NAME = /^[a-z][a-z0-9]{0,15}$/;
+
+export const REFUSED_PREFIX = "messdeck refused: ";
+// The refusals of commander.py that a whoami answer may show the model. UNREADABLE is left out on purpose: it carries
+// the text of an error.
+export const REFUSALS = {
+  FOREIGN_ROLE: "role {} belongs to another fleet's Messdeck server; nothing was done",
+  FOREIGN_INSTANCE: "the Messdeck server {} belongs to another fleet; nothing was done",
+  NO_SERVER: "this fleet has no Messdeck server; nothing was done",
+};
+
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
+
+export type FleetSetting = { root: string; state: string; session: string };
+export type Fleet =
+  | { bad: true }
+  | { bad: false; setting: FleetSetting; registryPath: string; configRoot: string };
+
+// The program that decides: the same interpreter and flags the messdeck command itself starts with, and the bridge
+// that lives beside this file.
+export const BRIDGE_PROGRAM = ["/usr/bin/python3", "-I", "-S", "-B", join(import.meta.dir, "fleet-bridge.py")];
+
+// A pin that the launcher would refuse is refused by the bridge in the launcher's own words and with its exit code.
+export const PIN_REFUSED_LINE = "Messdeck refused: pin files changed";
+export const PIN_REFUSED_EXIT = 126;
+
+// Two name pairs may name a fleet: the fleet launcher's and messdeck's own. A name that is set counts, even empty.
+const NAME_PAIRS = [
+  ["FLEET_ROOT", "FLEET_COMMANDER_STATE"],
+  ["MESSDECK_ROOT", "MESSDECK_FLEET_STATE"],
+] as const;
+
+// What the bridge is asked, or undefined when the omp names no session and no pair: then there is nothing to decide and
+// the session is in Ives's fleet, exactly as before.
+export function fleetRequest(environment: Record<string, string | undefined>, home: string): string | undefined {
+  const pairs = NAME_PAIRS.map(([root, state]) => [environment[root] ?? null, environment[state] ?? null]);
+  const session = environment.HERDR_SESSION;
+  if (!session && pairs.every(([root, state]) => root === null && state === null)) return undefined;
+  return JSON.stringify({ home, session: session ?? null, pairs });
+}
+
+const UNUSABLE: Fleet = { bad: true };
+
+function absolute(value: unknown): value is string {
+  return typeof value === "string" && value.startsWith("/") && !CONTROL_CHARACTERS.test(value);
+}
+
+// The bridge's answer: undefined for Ives's fleet, a fleet of the table, or `bad` for anything else.
+export function fleetAnswer(stdout: string): Fleet | undefined {
+  let answer: unknown;
+  try {
+    answer = JSON.parse(stdout);
+  } catch {
+    return UNUSABLE;
+  }
+  if (typeof answer !== "object" || answer === null) return UNUSABLE;
+  const fleet: unknown = Reflect.get(answer, "fleet");
+  if (fleet === null) return undefined;
+  if (typeof fleet !== "object") return UNUSABLE;
+  const root: unknown = Reflect.get(fleet, "root");
+  const state: unknown = Reflect.get(fleet, "state");
+  const session: unknown = Reflect.get(fleet, "session");
+  const registry: unknown = Reflect.get(fleet, "registry");
+  const configRoot: unknown = Reflect.get(fleet, "configRoot");
+  if (!absolute(root) || !absolute(state) || !absolute(registry)) return UNUSABLE;
+  if (typeof session !== "string" || session.length === 0 || CONTROL_CHARACTERS.test(session)) return UNUSABLE;
+  // A fleet whose Messdeck instance the pinned code could not decide has no role folder of its own, and ours is not its:
+  // the fleet is unusable, so nothing binds and no registry is read and no messdeck call is made for it.
+  if (!absolute(configRoot)) return UNUSABLE;
+  return { bad: false, setting: { root, state, session }, registryPath: registry, configRoot };
+}
+
+// The last standard error line of a whoami that messdeck refused, when it is exactly one of the listed refusals.
+export function allowedRefusal(line: string | undefined, role: string): string | undefined {
+  if (line === undefined || !line.startsWith(REFUSED_PREFIX)) return undefined;
+  const text = line.slice(REFUSED_PREFIX.length);
+  if (text === REFUSALS.NO_SERVER || text === REFUSALS.FOREIGN_ROLE.replace("{}", () => role)) return line;
+  const [head, tail] = REFUSALS.FOREIGN_INSTANCE.split("{}");
+  if (text.length < head.length + tail.length || !text.startsWith(head) || !text.endsWith(tail)) return undefined;
+  return INSTANCE_NAME.test(text.slice(head.length, text.length - tail.length)) ? line : undefined;
+}

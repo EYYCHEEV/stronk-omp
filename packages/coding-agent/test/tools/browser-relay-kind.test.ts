@@ -25,7 +25,7 @@ describe("resolveRelayKind", () => {
 });
 
 function sessionWith(settings: Record<string, unknown> = {}, taskDepth?: number) {
-	return toolSession(process.cwd(), { settings: Settings.isolated(settings), taskDepth });
+	return toolSession(process.cwd(), { settings: Settings.isolated({ "browser.enabled": true, ...settings }), taskDepth });
 }
 
 describe("Windows relay acquisition", () => {

@@ -17,7 +17,7 @@ import {
 	type CredentialBlocks,
 } from "./blocks";
 import type { AccountPolicies } from "./policy";
-import { authCredentialEquals, type CredentialPool } from "./pool";
+import { authCredentialEquals, launchBound, type CredentialPool } from "./pool";
 import {
 	orderUsageRankedCandidates,
 	planPriority,
@@ -215,7 +215,15 @@ export class CredentialSelector {
 			);
 
 		if (credentials.length === 0) return undefined;
-		if (credentials.length === 1) return credentials[0];
+		if (credentials.length === 1) {
+			if (
+				launchBound(provider) &&
+				this.#deps.blocks.isBlocked(provider, providerTypeKey(provider, type), credentials[0].index)
+			) {
+				return undefined;
+			}
+			return credentials[0];
+		}
 
 		const providerKey = providerTypeKey(provider, type);
 		const order = sessionId
@@ -794,6 +802,12 @@ export class CredentialSelector {
 		const blockScope = strategy?.blockScope?.(rankingContext);
 		// Reads honour every scope that applies; the scalar above is for args that persist.
 		const blockScopes = credentialBlockScopesForRequest(strategy, rankingContext, blockScope);
+		if (
+			launchBound(provider) &&
+			this.#deps.blocks.isBlocked(provider, providerKey, credentials[0].index, blockScopes)
+		) {
+			return undefined;
+		}
 		const planGate = strategy?.planGate?.(rankingContext);
 		const hasPlanRequirement = planGate !== undefined;
 		const tier = this.#serviceTierPreference(strategy, rankingContext, options);
@@ -1190,6 +1204,7 @@ export class CredentialSelector {
 
 		let checkPoolExhaustion = this.#deps.affinity.isRestricted(provider, sessionId);
 		for (const pass of passes) {
+			if (pass.allowBlocked && launchBound(provider)) break;
 			if (pass.allowBlocked && checkPoolExhaustion) {
 				checkPoolExhaustion = false;
 				const reason = this.#deps.blocks.describeOrgPolicyPoolExhaustion(
@@ -1272,7 +1287,8 @@ export class CredentialSelector {
 			provider,
 			latestRows.map(row => ({ id: row.id, credential: row.credential })),
 		);
-		return latestRows;
+		const allowed = new Set(this.#deps.pool.entries(provider).map(row => row.id));
+		return latestRows.filter(row => allowed.has(row.id));
 	}
 
 	/** Point `selection` at row `credentialId` in `latestRows`; false when it is gone or no longer OAuth. */
@@ -1363,7 +1379,7 @@ export class CredentialSelector {
 			allowFallback = true,
 		} = usageOptions;
 		if (
-			!allowBlocked &&
+			(!allowBlocked || launchBound(provider)) &&
 			this.#deps.blocks.isBlocked(provider, providerKey, selection.index, blockScopes ?? blockScope)
 		) {
 			return undefined;
@@ -1447,6 +1463,15 @@ export class CredentialSelector {
 					usageChecked = true;
 				}
 				if (rejectsUsage(usage)) return undefined;
+			}
+			if (
+				launchBound(provider) &&
+				(credentialId === undefined ||
+					!this.#syncOAuthSelectionFromStore(provider, selection, credentialId) ||
+					selection.credential.access !== updated.access ||
+					this.#deps.blocks.isBlocked(provider, providerKey, selection.index, blockScopes ?? blockScope))
+			) {
+				return undefined;
 			}
 			this.#deps.pool.noteBearer(provider, result.apiKey, credentialId);
 			if (options?.recordAffinity !== false) {

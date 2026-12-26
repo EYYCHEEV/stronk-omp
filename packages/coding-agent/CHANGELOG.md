@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `OMP_MODELS_OFFLINE=1` to list cached and bundled models without online catalog discovery. Explicit `models refresh` still goes online.
+
 ### Changed
 
 - `/reload` and `/reload keep` re-import extension modules and report load failures without restarting the session. Extensions receive `session_shutdown` with `reason: "reload"` before the replacement starts. ([#15774](https://github.com/can1357/oh-my-pi/pull/15774) by [@mvid](https://github.com/mvid))
@@ -13,6 +17,7 @@
 
 ### Fixed
 
+- `--oauth-account` accepts an active OAuth row in the configured store and stops instead of switching accounts when it becomes unavailable.
 - omp no longer starts another background daemon while the last one it started is still hanging, which could pile up thousands of processes; the error names the hung process ([#24061](https://github.com/can1357/oh-my-pi/issues/24061))
 - `/compact spotlight` asks for Spotlight access again after a refusal, instead of failing for up to six hours after you get access ([#24537](https://github.com/can1357/oh-my-pi/issues/24537))
 - Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch

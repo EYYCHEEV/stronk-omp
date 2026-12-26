@@ -196,6 +196,15 @@ export function encodeModelCatalog(models: Record<string, Record<string, Model<A
 	return JSON.stringify({ ...data, providerHashes: hashes } satisfies CatalogData);
 }
 
+export function catalogContentHash(data: ModelCatalog["data"]): string {
+	const hashes = data.providerHashes;
+	return Bun.hash(
+		hashes && Object.keys(hashes).length === data.providers.length
+			? `${data.version}:${JSON.stringify(hashes)}`
+			: JSON.stringify(data),
+	).toString(36);
+}
+
 /** Open a parsed catalog without materializing its provider models. */
 export function openModelCatalog(value: unknown): ModelCatalog {
 	const data = value as CatalogData;

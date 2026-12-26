@@ -12,7 +12,10 @@
  * ends ({@link CellTouchLog.record}), or midway when a call reads the change journal
  * ({@link CellTouchLog.sync}).
  */
-import { type ShellFileChange, TouchSession } from "@oh-my-pi/pi-natives";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ipcEndpoint, type ShellFileChange, TouchBroker, TouchOwner, TouchSession } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { shellChangeSnapshots } from "../commit/selective/journal";
 import { openDaemonTouch } from "../daemon/touch-client";
@@ -29,6 +32,28 @@ export function recordEvalChange(
 	const snapshots = shellChangeSnapshots(change);
 	onFileChange?.(snapshots);
 	session?.recordFileChange?.({ tool: "eval", ...snapshots });
+}
+
+async function openEmbeddedTouch(step: string) {
+	// A headless embedded tool session has no process-shared service owner. Keep file
+	// tracking, but close the broker with the cell instead of starting a detached daemon.
+	const dir = await mkdtemp(join(tmpdir(), "omp-touch-"));
+	const sock = ipcEndpoint(dir, "touch"), token = crypto.randomUUID();
+	let broker: TouchBroker | undefined, owner: TouchOwner | undefined;
+	async function close() {
+		owner?.close();
+		try { await broker?.close(); } finally { await rm(dir, { recursive: true, force: true }); }
+	}
+	try {
+		broker = await TouchBroker.listen(sock, token, () => {});
+		owner = await TouchOwner.connect(sock, token);
+		const id = await owner.open(step);
+		return { sock, id, close };
+	} catch (error) {
+		await close();
+		logger.debug("Embedded eval touch route unavailable", { error: String(error) });
+		return undefined;
+	}
 }
 
 /** One eval cell's touch log. */
@@ -58,13 +83,14 @@ export async function openCellTouchLog(
 	stepId?: string,
 ): Promise<CellTouchLog | undefined> {
 	if (!session?.recordFileChange && !onFileChange) return undefined;
-	const route = await openDaemonTouch(stepId ?? crypto.randomUUID());
+	const open = !session?.getSessionFile?.() && !session?.recordFileChange ? openEmbeddedTouch : openDaemonTouch;
+	const route = await open(stepId ?? crypto.randomUUID());
 	if (!route) return undefined;
 	let live: TouchSession;
 	try {
 		live = TouchSession.open(route.id, getFileChangePrivacy({ session }));
 	} catch (error) {
-		route.close();
+		await route.close();
 		logger.warn("Eval touch channel unavailable", { error: String(error) });
 		return undefined;
 	}
@@ -83,8 +109,8 @@ export async function openCellTouchLog(
 		id: route.id,
 		beforeWrite: path => live.beforeWrite(path),
 		sync: () => drain("Eval touch channel not synced", () => live.flush()),
-		record: () => {
-			route.close();
+		record: async () => {
+			await route.close();
 			return drain("Eval touch channel not recorded", () => live.close());
 		},
 	};

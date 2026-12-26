@@ -7,7 +7,7 @@ import { register } from "../../config/registry";
 export const cfgBrowserEnabled = register({
 	id: "browser.enabled",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "tools",
 		group: "Available Tools",

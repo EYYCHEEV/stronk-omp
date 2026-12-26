@@ -9,6 +9,7 @@ export {
 	discoverExtensionPaths,
 	ExtensionRuntimeNotInitializedError,
 	extensionToolSourceInfo,
+	disposeLoadedExtensions,
 	loadExtensionFromFactory,
 	loadExtensions,
 } from "./loader";

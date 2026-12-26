@@ -1,0 +1,1076 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type {
+	BeforeAgentStartEvent,
+	ExtensionAPI,
+	ExtensionContext,
+	InputEvent,
+	SlashCommandInfo,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+
+export type SkillUseRoute = "$name" | "skill://" | "/skill:name" | "SKILL.md";
+
+export type FleetSessionIdentity =
+	| { owned: false }
+	| { owned: true; agent: string };
+
+export type SkillUseRecordEntry = {
+	etTime: string;
+	etDate: string;
+	agent: string;
+	skill: string;
+	route: SkillUseRoute;
+};
+
+export type SkillUseRecorderOptions = {
+	env?: Record<string, string | undefined>;
+	homeDir?: string;
+	now?: () => Date;
+	logWarning?: (message: string) => void;
+};
+
+type SkillRecord = {
+	name: string;
+	filePath: string | undefined;
+	realPath: string | undefined;
+};
+
+type SkillInventory = {
+	skills: SkillRecord[];
+	byName: Map<string, SkillRecord[]>;
+	byRealPath: Map<string, SkillRecord>;
+};
+
+type LoggerLike = {
+	warn?: (message: string) => void;
+	error?: (message: string) => void;
+};
+
+type ExtensionApiWithOptionalLogger = ExtensionAPI & {
+	logger?: LoggerLike;
+	pi?: ExtensionAPI["pi"] & {
+		logger?: LoggerLike;
+	};
+};
+
+type ToolCallLike = {
+	toolName?: unknown;
+	toolCallId?: unknown;
+	input?: unknown;
+};
+
+type ToolResultLike = {
+	toolName?: unknown;
+	toolCallId?: unknown;
+	input?: unknown;
+	isError?: unknown;
+};
+
+type MessageEndLike = {
+	message?: {
+		role?: unknown;
+		customType?: unknown;
+		details?: Record<string, unknown>;
+	};
+};
+
+const MENTION_RE = /(^|[^\\$A-Za-z0-9_:-])\$([A-Za-z0-9_][A-Za-z0-9_:-]*)/g;
+const LINKED_MENTION_RE = /\[\$([A-Za-z0-9_][A-Za-z0-9_:-]*)\]\((skill:\/\/[^)\s]+|\/[^)\s]*SKILL\.md)\)/g;
+const LEADING_DOLLAR_RE = /^(\s*)\$([A-Za-z0-9_][A-Za-z0-9_:-]*)(?=\s|$)/;
+const LEADING_SLASH_SKILL_RE = /^\s*\/skill:([A-Za-z0-9_][A-Za-z0-9_:-]*)(?=\s|$)/;
+const READ_SELECTOR_RE =
+	/(?::raw(?::(?:\d+(?:-\d*)?|-\d+|\d+\+\d+)(?:,\d+(?:-\d+)?)*)?|:(?:\d+(?:-\d*)?|-\d+|\d+\+\d+)(?:,\d+(?:-\d+)?)*(?::raw)?)$/;
+const SAFE_AGENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SAFE_SKILL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+const SKILL_READ_LIMIT_BYTES = 256 * 1024;
+const SKILL_METADATA_READ_LIMIT_BYTES = 64 * 1024;
+const MAX_PROJECT_ROOT_ASCENT = 12;
+const MAX_PENDING_READS = 256;
+
+const OWN_FLEET_NAME = "ives";
+const RECORD_DIR_ENV = "OMP_SKILL_USE_RECORD_DIR";
+
+const FLEET_NAME_ENV_KEYS = [
+	"SFLEET_FLEET",
+	"FLEET_NAME",
+	"MESSDECK_FLEET",
+	"FLEET_COMMANDER",
+] as const;
+
+const FLEET_ROOT_ENV_KEYS = [
+	"SFLEET_ROOT",
+	"FLEET_ROOT",
+	"MESSDECK_FLEET_ROOT",
+] as const;
+
+const AGENT_NAME_ENV_KEYS = [
+	"SFLEET_AGENT",
+	"FLEET_AGENT",
+	"MESSDECK_AGENT",
+	"SFLEET_SEAT",
+	"FLEET_SEAT",
+] as const;
+
+const VALID_ROUTES = new Set<SkillUseRoute>(["$name", "skill://", "/skill:name", "SKILL.md"]);
+
+const ENV_VAR_SUPPRESSIONS = new Set([
+	"PATH",
+	"HOME",
+	"USER",
+	"SHELL",
+	"PWD",
+	"TMPDIR",
+	"TEMP",
+	"TMP",
+	"LANG",
+	"TERM",
+	"XDG_CONFIG_HOME",
+]);
+
+const EASTERN_FORMATTER = new Intl.DateTimeFormat("en-US", {
+	timeZone: "America/New_York",
+	year: "numeric",
+	month: "2-digit",
+	day: "2-digit",
+	hour: "2-digit",
+	minute: "2-digit",
+	second: "2-digit",
+	hourCycle: "h23",
+});
+
+export function resolveFleetIdentity(
+	cwd: string,
+	env: Record<string, string | undefined>,
+	homeDir: string,
+): FleetSessionIdentity {
+	const resolvedHome = resolveRealOrNormalized(homeDir);
+	const fleetsDir = resolveRealOrNormalized(path.join(resolvedHome, "messdeck", "fleets"));
+	const ownFleetRoot = resolveRealOrNormalized(path.join(fleetsDir, OWN_FLEET_NAME));
+
+	let hasOwnEnvMarker = false;
+
+	for (const key of FLEET_NAME_ENV_KEYS) {
+		const raw = env[key]?.trim();
+		if (!raw) {
+			continue;
+		}
+		if (raw.toLowerCase() !== OWN_FLEET_NAME) {
+			return { owned: false };
+		}
+		hasOwnEnvMarker = true;
+	}
+
+	for (const key of FLEET_ROOT_ENV_KEYS) {
+		const raw = env[key]?.trim();
+		if (!raw) {
+			continue;
+		}
+		const realRoot = safeRealDirectoryPath(raw);
+		if (!realRoot || !isWithinDirectory(ownFleetRoot, realRoot)) {
+			return { owned: false };
+		}
+		hasOwnEnvMarker = true;
+	}
+
+	const realCwd = safeRealDirectoryPath(cwd);
+	if (realCwd && isWithinDirectory(fleetsDir, realCwd) && !isWithinDirectory(ownFleetRoot, realCwd)) {
+		return { owned: false };
+	}
+
+	const isOwnCwd = realCwd !== undefined && isWithinDirectory(ownFleetRoot, realCwd);
+	if (!isOwnCwd && !hasOwnEnvMarker) {
+		return { owned: false };
+	}
+
+	return {
+		owned: true,
+		agent: extractAgentName(env),
+	};
+}
+
+export function formatEasternTimeParts(date: Date): { etDate: string; etTime: string } {
+	const parts = EASTERN_FORMATTER.formatToParts(date);
+	const values = new Map<string, string>();
+	for (const part of parts) {
+		if (part.type !== "literal") {
+			values.set(part.type, part.value);
+		}
+	}
+
+	const year = values.get("year") ?? "1970";
+	const month = values.get("month") ?? "01";
+	const day = values.get("day") ?? "01";
+	const rawHour = values.get("hour") ?? "00";
+	const hour = rawHour === "24" ? "00" : rawHour;
+	const minute = values.get("minute") ?? "00";
+	const second = values.get("second") ?? "00";
+
+	const etWallMs = Date.UTC(
+		Number(year),
+		Number(month) - 1,
+		Number(day),
+		Number(hour),
+		Number(minute),
+		Number(second),
+	);
+	const utcWholeSecondMs = Math.floor(date.getTime() / 1000) * 1000;
+	const offsetMinutes = Math.round((etWallMs - utcWholeSecondMs) / 60_000);
+	const sign = offsetMinutes < 0 ? "-" : "+";
+	const absMinutes = Math.abs(offsetMinutes);
+	const offsetHours = String(Math.floor(absMinutes / 60)).padStart(2, "0");
+	const offsetRemainder = String(absMinutes % 60).padStart(2, "0");
+
+	const etDate = `${year}-${month}-${day}`;
+	const etTime = `${etDate}T${hour}:${minute}:${second}${sign}${offsetHours}:${offsetRemainder}`;
+	return { etDate, etTime };
+}
+
+export function resolveRecordDirectory(
+	env: Record<string, string | undefined>,
+	homeDir: string,
+): string {
+	const override = env[RECORD_DIR_ENV]?.trim();
+	if (override && path.isAbsolute(override) && !/[\r\n\0]/.test(override)) {
+		return override;
+	}
+	return path.join(homeDir, ".local", "state", "fleet-commander", "skill-use");
+}
+
+export function formatRecordLine(entry: SkillUseRecordEntry): string | undefined {
+	if (!isValidSkillName(entry.skill) || !VALID_ROUTES.has(entry.route)) {
+		return undefined;
+	}
+	if (/[\t\r\n]/.test(entry.etTime) || !entry.etTime) {
+		return undefined;
+	}
+	const agent = sanitizeAgentName(entry.agent);
+	return `${entry.etTime}\t${agent}\t${entry.skill}\t${entry.route}\n`;
+}
+
+export function appendSkillUseRecord(recordDir: string, entry: SkillUseRecordEntry): void {
+	const line = formatRecordLine(entry);
+	if (!line) {
+		return;
+	}
+
+	ensurePrivateDirectory(recordDir);
+	const filePath = path.join(recordDir, `${entry.etDate}.tsv`);
+	const openFlags =
+		fs.constants.O_WRONLY |
+		fs.constants.O_APPEND |
+		fs.constants.O_CREAT |
+		fs.constants.O_NOFOLLOW;
+	const fd = fs.openSync(filePath, openFlags, 0o600);
+	try {
+		const stat = fs.fstatSync(fd);
+		if (!stat.isFile()) {
+			throw new Error("Record target is not a regular file");
+		}
+		fs.writeSync(fd, line, undefined, "utf8");
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+export function registerSkillUseRecord(
+	api: ExtensionAPI,
+	options: SkillUseRecorderOptions = {},
+): void {
+	const env = options.env ?? process.env;
+	const homeDir = options.homeDir ?? env.HOME ?? os.homedir();
+	const now = options.now ?? (() => new Date());
+	const logWarning = options.logWarning ?? resolveLogger(api as ExtensionApiWithOptionalLogger);
+
+	let currentCwd = process.cwd();
+	let loggedWriteFailure = false;
+	let turnRecordedSlashSkill: string | undefined;
+	let turnRecordedFilelessDollarSkill: string | undefined;
+	const pendingReads = new Map<string, string>();
+
+	const noteWriteFailureOnce = (error: unknown): void => {
+		if (loggedWriteFailure) {
+			return;
+		}
+		loggedWriteFailure = true;
+		const code = extractSafeErrorCode(error);
+		try {
+			logWarning(`skill-use-record: append failed (${code})`);
+		} catch {
+			return;
+		}
+	};
+
+	const recordLoad = (cwd: string, skill: string, route: SkillUseRoute): void => {
+		try {
+			const identity = resolveFleetIdentity(cwd, env, homeDir);
+			if (!identity.owned) {
+				return;
+			}
+			const { etDate, etTime } = formatEasternTimeParts(now());
+			const recordDir = resolveRecordDirectory(env, homeDir);
+			appendSkillUseRecord(recordDir, {
+				etDate,
+				etTime,
+				agent: identity.agent,
+				skill,
+				route,
+			});
+		} catch (error) {
+			noteWriteFailureOnce(error);
+		}
+	};
+
+	const resetTurnSkillState = (): void => {
+		turnRecordedSlashSkill = undefined;
+		turnRecordedFilelessDollarSkill = undefined;
+	};
+
+	const resetSessionTransientState = (resetFailureFlag: boolean): void => {
+		pendingReads.clear();
+		resetTurnSkillState();
+		if (resetFailureFlag) {
+			loggedWriteFailure = false;
+		}
+	};
+
+	api.on("session_start", (_event, ctx) => {
+		if (ctx?.cwd) {
+			currentCwd = ctx.cwd;
+		}
+	});
+
+	api.on("session_switch", (_event, ctx) => {
+		if (ctx?.cwd) {
+			currentCwd = ctx.cwd;
+		}
+		resetSessionTransientState(true);
+	});
+
+	api.on("session_shutdown", () => {
+		resetSessionTransientState(false);
+	});
+
+	api.on("turn_end", () => {
+		resetTurnSkillState();
+	});
+
+	api.on("input", (event: InputEvent, ctx?: ExtensionContext) => {
+		try {
+			const cwd = ctx?.cwd || currentCwd;
+			const text = typeof event?.text === "string" ? event.text : "";
+			if (!text) {
+				resetTurnSkillState();
+				return undefined;
+			}
+
+			const disabledEntries = readDisabledExtensionEntries(api);
+			const disabledSkillNames = extractDisabledSkillNames(disabledEntries);
+			const inventory = buildInventory(api, cwd, homeDir, disabledSkillNames);
+
+			const slashSkill = extractLeadingSlashSkill(text);
+			if (slashSkill) {
+				if (turnRecordedFilelessDollarSkill === slashSkill) {
+					return undefined;
+				}
+				resetTurnSkillState();
+				if (!disabledSkillNames.has(slashSkill) && inventory.byName.has(slashSkill)) {
+					recordLoad(cwd, slashSkill, "/skill:name");
+					turnRecordedSlashSkill = slashSkill;
+				}
+				return undefined;
+			}
+
+			resetTurnSkillState();
+			const filelessDollar = extractLeadingFilelessDollarSkill(text, inventory, disabledEntries);
+			if (filelessDollar) {
+				recordLoad(cwd, filelessDollar, "$name");
+				turnRecordedFilelessDollarSkill = filelessDollar;
+			}
+		} catch {
+			return undefined;
+		}
+		return undefined;
+	});
+
+	api.on("before_agent_start", (event: BeforeAgentStartEvent, ctx?: ExtensionContext) => {
+		try {
+			const cwd = ctx?.cwd || currentCwd;
+			const prompt = typeof event?.prompt === "string" ? event.prompt : "";
+			if (!prompt) {
+				return undefined;
+			}
+
+			const disabledEntries = readDisabledExtensionEntries(api);
+			const disabledSkillNames = extractDisabledSkillNames(disabledEntries);
+			const inventory = buildInventory(api, cwd, homeDir, disabledSkillNames);
+
+			const slashSkill = extractLeadingSlashSkill(prompt);
+			if (slashSkill) {
+				if (turnRecordedFilelessDollarSkill === slashSkill || turnRecordedSlashSkill === slashSkill) {
+					return undefined;
+				}
+				if (!disabledSkillNames.has(slashSkill) && inventory.byName.has(slashSkill)) {
+					recordLoad(cwd, slashSkill, "/skill:name");
+					turnRecordedSlashSkill = slashSkill;
+				}
+				return undefined;
+			}
+
+			resetTurnSkillState();
+
+			const dollarSkills = extractDollarSkills(prompt, inventory, disabledEntries);
+			for (const skillName of dollarSkills) {
+				recordLoad(cwd, skillName, "$name");
+			}
+		} catch {
+			return undefined;
+		}
+		return undefined;
+	});
+
+	api.on("message_end", (event: unknown, ctx?: ExtensionContext) => {
+		try {
+			const cwd = ctx?.cwd || currentCwd;
+			const payload = event as MessageEndLike | undefined;
+			const message = payload?.message;
+			if (!message || message.role !== "custom" || message.customType !== "skill-prompt") {
+				return undefined;
+			}
+			const rawName = message.details?.name ?? message.details?.skill;
+			if (typeof rawName !== "string" || !isValidSkillName(rawName)) {
+				return undefined;
+			}
+			if (turnRecordedSlashSkill === rawName || turnRecordedFilelessDollarSkill === rawName) {
+				return undefined;
+			}
+			recordLoad(cwd, rawName, "/skill:name");
+			turnRecordedSlashSkill = rawName;
+		} catch {
+			return undefined;
+		}
+		return undefined;
+	});
+
+	api.on("tool_call", (event: unknown) => {
+		try {
+			const payload = event as ToolCallLike | undefined;
+			if (payload?.toolName !== "read" || typeof payload.toolCallId !== "string") {
+				return undefined;
+			}
+			const rawPath = extractReadPath(payload.input);
+			if (!rawPath) {
+				return undefined;
+			}
+			if (pendingReads.size >= MAX_PENDING_READS) {
+				const oldestKey = pendingReads.keys().next().value;
+				if (oldestKey !== undefined) {
+					pendingReads.delete(oldestKey);
+				}
+			}
+			pendingReads.set(payload.toolCallId, rawPath);
+		} catch {
+			return undefined;
+		}
+		return undefined;
+	});
+
+	api.on("tool_result", (event: unknown, ctx?: ExtensionContext) => {
+		try {
+			const payload = event as ToolResultLike | undefined;
+			if (payload?.toolName !== "read") {
+				return undefined;
+			}
+			const callId = typeof payload.toolCallId === "string" ? payload.toolCallId : undefined;
+			const savedPath = callId ? pendingReads.get(callId) : undefined;
+			if (callId) {
+				pendingReads.delete(callId);
+			}
+			if (payload.isError === true) {
+				return undefined;
+			}
+			const rawPath = savedPath ?? extractReadPath(payload.input);
+			if (!rawPath) {
+				return undefined;
+			}
+			const cwd = ctx?.cwd || currentCwd;
+			const disabledEntries = readDisabledExtensionEntries(api);
+			const disabledSkillNames = extractDisabledSkillNames(disabledEntries);
+			const inventory = buildInventory(api, cwd, homeDir, disabledSkillNames);
+			const match = extractSkillFromReadPath(rawPath, cwd, inventory, homeDir);
+			if (match) {
+				recordLoad(cwd, match.skill, match.route);
+			}
+		} catch {
+			return undefined;
+		}
+		return undefined;
+	});
+}
+
+export default function skillUseRecord(api: ExtensionAPI): void {
+	registerSkillUseRecord(api);
+}
+
+function resolveLogger(api: ExtensionApiWithOptionalLogger): (message: string) => void {
+	if (typeof api.logger?.warn === "function") {
+		return message => api.logger?.warn?.(message);
+	}
+	if (typeof api.pi?.logger?.warn === "function") {
+		return message => api.pi?.logger?.warn?.(message);
+	}
+	return message => console.warn(message);
+}
+
+function extractSafeErrorCode(error: unknown): string {
+	if (error && typeof error === "object" && "code" in error) {
+		const code = (error as { code?: unknown }).code;
+		if (typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code)) {
+			return code;
+		}
+	}
+	if (error instanceof Error && /^[A-Za-z0-9_]{1,32}$/.test(error.name)) {
+		return error.name;
+	}
+	return "write_error";
+}
+
+function ensurePrivateDirectory(dirPath: string): void {
+	try {
+		const existing = fs.lstatSync(dirPath);
+		if (!existing.isDirectory()) {
+			throw new Error("Record directory path is not a directory");
+		}
+		return;
+	} catch (error) {
+		const code = (error as { code?: unknown } | undefined)?.code;
+		if (code !== "ENOENT") {
+			throw error;
+		}
+	}
+
+	fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+	fs.chmodSync(dirPath, 0o700);
+}
+
+function extractAgentName(env: Record<string, string | undefined>): string {
+	for (const key of AGENT_NAME_ENV_KEYS) {
+		const raw = env[key]?.trim();
+		if (raw) {
+			return sanitizeAgentName(raw);
+		}
+	}
+	return "unknown";
+}
+
+function sanitizeAgentName(value: string): string {
+	const trimmed = value.trim();
+	if (!SAFE_AGENT_RE.test(trimmed) || trimmed.includes("..")) {
+		return "unknown";
+	}
+	return trimmed;
+}
+
+function isValidSkillName(value: string): boolean {
+	return SAFE_SKILL_RE.test(value) && !value.includes("..");
+}
+
+function resolveRealOrNormalized(targetPath: string): string {
+	const normalized = path.resolve(targetPath);
+	try {
+		return fs.realpathSync(normalized);
+	} catch {
+		return normalized;
+	}
+}
+
+function safeRealDirectoryPath(dirPath: string): string | undefined {
+	if (!dirPath) {
+		return undefined;
+	}
+	try {
+		const resolved = path.resolve(dirPath);
+		const stat = fs.statSync(resolved);
+		if (!stat.isDirectory()) {
+			return undefined;
+		}
+		return fs.realpathSync(resolved);
+	} catch {
+		return undefined;
+	}
+}
+
+function safeRealSkillPath(filePath: string | undefined): string | undefined {
+	if (!filePath || path.basename(filePath) !== "SKILL.md") {
+		return undefined;
+	}
+	try {
+		const stat = fs.statSync(filePath);
+		if (!stat.isFile()) {
+			return undefined;
+		}
+		return fs.realpathSync(filePath);
+	} catch {
+		return undefined;
+	}
+}
+
+function isWithinDirectory(parent: string, child: string): boolean {
+	const relative = path.relative(parent, child);
+	return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+function stripReadSelector(rawPath: string): string {
+	let cleaned = rawPath.trim();
+	const queryIndex = cleaned.indexOf("?q=");
+	if (queryIndex >= 0) {
+		cleaned = cleaned.slice(0, queryIndex);
+	}
+	return cleaned.replace(READ_SELECTOR_RE, "");
+}
+
+function extractReadPath(input: unknown): string | undefined {
+	if (!input || typeof input !== "object" || Array.isArray(input)) {
+		return undefined;
+	}
+	const candidate = (input as Record<string, unknown>).path;
+	return typeof candidate === "string" && candidate.trim() ? candidate : undefined;
+}
+
+function extractLeadingSlashSkill(text: string): string | undefined {
+	const match = LEADING_SLASH_SKILL_RE.exec(text);
+	if (!match) {
+		return undefined;
+	}
+	const name = match[1];
+	return isValidSkillName(name) ? name : undefined;
+}
+
+function isDollarSkillTriggerDisabled(disabledEntries: Set<string>): boolean {
+	for (const entry of disabledEntries) {
+		const normalized = entry.toLowerCase();
+		if (
+			normalized === "dollar-skill-trigger" ||
+			normalized === "extension:dollar-skill-trigger" ||
+			normalized.endsWith("/dollar-skill-trigger.ts") ||
+			normalized.endsWith("/dollar-skill-trigger")
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function extractLeadingFilelessDollarSkill(
+	text: string,
+	inventory: SkillInventory,
+	disabledEntries: Set<string>,
+): string | undefined {
+	if (isDollarSkillTriggerDisabled(disabledEntries)) {
+		return undefined;
+	}
+	const match = LEADING_DOLLAR_RE.exec(text);
+	if (!match) {
+		return undefined;
+	}
+	const skill = resolvePlainSkill(inventory, match[2]);
+	if (!skill || skill.filePath) {
+		return undefined;
+	}
+	return skill.name;
+}
+
+function extractDollarSkills(
+	prompt: string,
+	inventory: SkillInventory,
+	disabledEntries: Set<string>,
+): string[] {
+	if (isDollarSkillTriggerDisabled(disabledEntries) || prompt.trimStart().startsWith("/skill:")) {
+		return [];
+	}
+
+	const selected: SkillRecord[] = [];
+	const seen = new Set<string>();
+
+	for (const match of prompt.matchAll(LINKED_MENTION_RE)) {
+		const name = match[1];
+		const filePath = decodeSkillUriPath(match[2]);
+		const skill = resolveLinkedSkill(inventory, name, filePath);
+		if (skill) {
+			addSelected(selected, seen, skill);
+		}
+	}
+
+	for (const match of prompt.matchAll(MENTION_RE)) {
+		const skill = resolvePlainSkill(inventory, match[2]);
+		if (skill) {
+			addSelected(selected, seen, skill);
+		}
+	}
+
+	const hasCatalog = inventory.skills.some(skill => Boolean(skill.filePath));
+	const loadedNames: string[] = [];
+	for (const skill of selected) {
+		const hasReadableFile = Boolean(skill.filePath && readBoundedTextFile(skill.filePath, SKILL_READ_LIMIT_BYTES));
+		const loadsCatalogOnly = skill.name === "skill-loadout" && hasCatalog;
+		if ((hasReadableFile || loadsCatalogOnly) && isValidSkillName(skill.name)) {
+			loadedNames.push(skill.name);
+		}
+	}
+	return loadedNames;
+}
+
+function extractSkillFromReadPath(
+	rawPath: string,
+	cwd: string,
+	inventory: SkillInventory,
+	homeDir: string,
+): { skill: string; route: "skill://" | "SKILL.md" } | undefined {
+	const cleaned = stripReadSelector(rawPath);
+	if (!cleaned) {
+		return undefined;
+	}
+
+	if (cleaned.startsWith("skill://")) {
+		const remainder = cleaned.slice("skill://".length);
+		if (remainder.startsWith("/")) {
+			const decodedPath = safeDecodeUri(remainder);
+			const skillName = resolveSkillNameFromSkillMdPath(decodedPath, inventory, cwd, homeDir);
+			return skillName ? { skill: skillName, route: "skill://" } : undefined;
+		}
+		const segment = remainder.split(/[/?#]/, 1)[0] ?? "";
+		const decodedName = safeDecodeUri(segment);
+		if (!decodedName || !isValidSkillName(decodedName)) {
+			return undefined;
+		}
+		return { skill: decodedName, route: "skill://" };
+	}
+
+	const expanded = cleaned.startsWith("~/") ? path.join(homeDir, cleaned.slice(2)) : cleaned;
+	const absolutePath = path.isAbsolute(expanded) ? expanded : path.resolve(cwd, expanded);
+	const skillName = resolveSkillNameFromSkillMdPath(absolutePath, inventory, cwd, homeDir);
+	return skillName ? { skill: skillName, route: "SKILL.md" } : undefined;
+}
+
+function resolveSkillNameFromSkillMdPath(
+	filePath: string | undefined,
+	inventory: SkillInventory,
+	cwd: string,
+	homeDir: string,
+): string | undefined {
+	if (!filePath || path.basename(filePath) !== "SKILL.md") {
+		return undefined;
+	}
+	const realPath = safeRealSkillPath(filePath);
+	if (!realPath) {
+		return undefined;
+	}
+
+	const known = inventory.byRealPath.get(realPath);
+	if (known && isValidSkillName(known.name)) {
+		return known.name;
+	}
+
+	const skillDir = path.dirname(realPath);
+	const metadata = readSkillFrontmatter(realPath);
+	const roots = discoverReadSkillRoots(cwd, homeDir);
+	const insideKnownRoot = roots.some(root => isWithinDirectory(root, skillDir) && skillDir !== root);
+
+	if (insideKnownRoot) {
+		if (!roots.includes(path.dirname(skillDir))) {
+			return undefined;
+		}
+		const candidate = metadata?.name || path.basename(skillDir);
+		return candidate && isValidSkillName(candidate) ? candidate : undefined;
+	}
+
+	if (metadata?.name && metadata.description && isValidSkillName(metadata.name)) {
+		return metadata.name;
+	}
+
+	return undefined;
+}
+
+function buildInventory(
+	api: ExtensionAPI,
+	cwd: string,
+	homeDir: string,
+	disabledSkillNames: Set<string>,
+): SkillInventory {
+	const records = new Map<string, SkillRecord>();
+
+	for (const skill of readActiveSkills(api)) {
+		addInventorySkill(records, skill.name, skill.filePath, disabledSkillNames);
+	}
+
+	for (const command of readSkillCommands(api)) {
+		const name = skillNameFromCommand(command.name);
+		if (name) {
+			addInventorySkill(records, name, command.path, disabledSkillNames);
+		}
+	}
+
+	for (const root of discoverDollarCatalogRoots(cwd, homeDir)) {
+		let entries: fs.Dirent[];
+		try {
+			entries = fs.readdirSync(root, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const entry of entries) {
+			if (!entry.isDirectory() && !entry.isSymbolicLink()) {
+				continue;
+			}
+			const skillFile = path.join(root, entry.name, "SKILL.md");
+			const realPath = safeRealSkillPath(skillFile);
+			if (!realPath) {
+				continue;
+			}
+			const frontmatter = readSkillFrontmatter(realPath);
+			const name = frontmatter?.name || entry.name;
+			addInventorySkill(records, name, skillFile, disabledSkillNames);
+		}
+	}
+
+	const skills = [...records.values()];
+	const byName = new Map<string, SkillRecord[]>();
+	const byRealPath = new Map<string, SkillRecord>();
+
+	for (const skill of skills) {
+		const existing = byName.get(skill.name) ?? [];
+		existing.push(skill);
+		byName.set(skill.name, existing);
+		if (skill.realPath) {
+			byRealPath.set(skill.realPath, skill);
+		}
+	}
+
+	return { skills, byName, byRealPath };
+}
+
+function addInventorySkill(
+	records: Map<string, SkillRecord>,
+	name: string,
+	filePath: string | undefined,
+	disabledSkillNames: Set<string>,
+): void {
+	if (!name || ENV_VAR_SUPPRESSIONS.has(name) || disabledSkillNames.has(name) || !isValidSkillName(name)) {
+		return;
+	}
+	const realPath = safeRealSkillPath(filePath);
+	const key = realPath || `name:${name}`;
+	if (records.has(key)) {
+		return;
+	}
+	records.set(key, {
+		name,
+		filePath: realPath || filePath,
+		realPath,
+	});
+}
+
+function discoverDollarCatalogRoots(cwd: string, homeDir: string): string[] {
+	const candidates: string[] = [path.join(homeDir, ".agents", "skills")];
+
+	let current = path.resolve(cwd || process.cwd());
+	for (let depth = 0; depth < MAX_PROJECT_ROOT_ASCENT; depth += 1) {
+		candidates.push(path.join(current, ".agents", "skills"));
+		if (pathExists(path.join(current, ".git"))) {
+			break;
+		}
+		const parent = path.dirname(current);
+		if (parent === current) {
+			break;
+		}
+		current = parent;
+	}
+
+	return uniqueRealDirectories(candidates);
+}
+
+function discoverReadSkillRoots(cwd: string, homeDir: string): string[] {
+	return uniqueRealDirectories([
+		...discoverDollarCatalogRoots(cwd, homeDir),
+		path.join(homeDir, ".omp", "agent", "skills"),
+		path.join(homeDir, ".omp", "agent", "managed-skills"),
+	]);
+}
+
+function uniqueRealDirectories(candidates: readonly string[]): string[] {
+	const seen = new Set<string>();
+	const roots: string[] = [];
+	for (const candidate of candidates) {
+		const realPath = safeRealDirectoryPath(candidate);
+		if (realPath && !seen.has(realPath)) {
+			seen.add(realPath);
+			roots.push(realPath);
+		}
+	}
+	return roots;
+}
+
+function readDisabledExtensionEntries(api: ExtensionAPI): Set<string> {
+	const entries = new Set<string>();
+	const settings = api.pi?.settings;
+	if (!settings || typeof settings.get !== "function") {
+		return entries;
+	}
+
+	for (const key of ["disabledExtensions", "skills.disabledExtensions"] as const) {
+		try {
+			const raw = settings.get(key as never);
+			if (Array.isArray(raw)) {
+				for (const item of raw) {
+					if (typeof item === "string" && item.trim()) {
+						entries.add(item.trim());
+					}
+				}
+			}
+		} catch {
+			continue;
+		}
+	}
+
+	return entries;
+}
+
+function extractDisabledSkillNames(disabledEntries: Set<string>): Set<string> {
+	const names = new Set<string>();
+	for (const entry of disabledEntries) {
+		if (entry.startsWith("skill:")) {
+			names.add(entry.slice("skill:".length));
+		}
+	}
+	return names;
+}
+
+function readActiveSkills(api: ExtensionAPI): Array<{ name: string; filePath?: string }> {
+	try {
+		const getter = api.pi?.getActiveSkills;
+		return typeof getter === "function" ? [...getter()] : [];
+	} catch {
+		return [];
+	}
+}
+
+function readSkillCommands(api: ExtensionAPI): SlashCommandInfo[] {
+	try {
+		return typeof api.getCommands === "function"
+			? api.getCommands().filter(command => command.source === "skill")
+			: [];
+	} catch {
+		return [];
+	}
+}
+
+function skillNameFromCommand(commandName: string): string | undefined {
+	if (commandName.startsWith("skill:")) {
+		return commandName.slice("skill:".length);
+	}
+	return commandName || undefined;
+}
+
+function resolvePlainSkill(inventory: SkillInventory, name: string): SkillRecord | undefined {
+	if (ENV_VAR_SUPPRESSIONS.has(name)) {
+		return undefined;
+	}
+	const matches = inventory.byName.get(name) ?? [];
+	return matches.length === 1 ? matches[0] : undefined;
+}
+
+function resolveLinkedSkill(
+	inventory: SkillInventory,
+	name: string,
+	filePath: string | undefined,
+): SkillRecord | undefined {
+	if (!filePath) {
+		return undefined;
+	}
+	const realPath = safeRealSkillPath(filePath);
+	if (!realPath) {
+		return undefined;
+	}
+	const skill = inventory.byRealPath.get(realPath);
+	return skill && skill.name === name ? skill : undefined;
+}
+
+function addSelected(selected: SkillRecord[], seen: Set<string>, skill: SkillRecord): void {
+	const key = skill.realPath || skill.name;
+	if (seen.has(key)) {
+		return;
+	}
+	seen.add(key);
+	selected.push(skill);
+}
+
+function decodeSkillUriPath(value: string): string | undefined {
+	if (value.startsWith("skill://")) {
+		return safeDecodeUri(value.slice("skill://".length));
+	}
+	return value;
+}
+
+function safeDecodeUri(value: string): string | undefined {
+	try {
+		return decodeURI(value);
+	} catch {
+		return undefined;
+	}
+}
+
+function readSkillFrontmatter(filePath: string): { name?: string; description?: string } | undefined {
+	const content = readBoundedTextFile(filePath, SKILL_METADATA_READ_LIMIT_BYTES);
+	if (!content) {
+		return undefined;
+	}
+	const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content);
+	if (!match) {
+		return undefined;
+	}
+	const yaml = match[1];
+	return {
+		name: readYamlScalar(yaml, "name"),
+		description: readYamlScalar(yaml, "description"),
+	};
+}
+
+function readYamlScalar(yaml: string, key: string): string | undefined {
+	const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const match = new RegExp(`^\\s*${escapedKey}:\\s*(.*?)\\s*$`, "m").exec(yaml);
+	if (!match) {
+		return undefined;
+	}
+	const value = match[1].trim();
+	if (value === "" || value === "|" || value === ">") {
+		return undefined;
+	}
+	if (
+		(value.startsWith('"') && value.endsWith('"')) ||
+		(value.startsWith("'") && value.endsWith("'"))
+	) {
+		return value.slice(1, -1).trim();
+	}
+	return value;
+}
+
+function readBoundedTextFile(filePath: string, maxBytes: number): string | undefined {
+	try {
+		const stat = fs.statSync(filePath);
+		if (!stat.isFile() || stat.size > maxBytes) {
+			return undefined;
+		}
+		return fs.readFileSync(filePath, "utf8");
+	} catch {
+		return undefined;
+	}
+}
+
+function pathExists(targetPath: string): boolean {
+	try {
+		fs.accessSync(targetPath);
+		return true;
+	} catch {
+		return false;
+	}
+}

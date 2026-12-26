@@ -29,12 +29,20 @@
  * });
  */
 import { logger } from "@oh-my-pi/pi-utils";
+import { HybridAuthCredentialStore } from "../auth-broker/hybrid-store";
+import { RemoteAuthCredentialStore } from "../auth-broker/remote-store";
 import * as AIError from "../error";
-import { refreshProviderOAuthToken } from "../registry/oauth";
+import { providerPauseReason, refreshProviderOAuthToken } from "../registry/oauth";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
-import { authCredentialEquals } from "./pool";
-import { credentialDataMatches, resolveCredentialIdentityKey, USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
+import { authCredentialEquals, launchAllowsRow, launchBound } from "./pool";
+import {
+	credentialDataMatches,
+	resolveCredentialIdentityKey,
+	SqliteAuthCredentialStore,
+	USAGE_REPORT_TTL_MS,
+} from "./sqlite-credential-store";
+import { buildUsageCredential, usageCacheIdentity } from "./usage-cache";
 import type {
 	AuthCredentialStore,
 	CredentialBlockStore,
@@ -146,7 +154,7 @@ export class CredentialSources {
 
 	/** Lend `source`'s logins to `provider`, replacing its previous source. */
 	set(provider: string, source: CredentialSource): void {
-		if (this.#closed) return;
+		if (this.#closed || launchBound(provider)) return;
 		const dropped = this.#drop(provider);
 		const lender: Lender = {
 			provider,
@@ -523,16 +531,39 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 		}
 		if (has(base, "listCacheKeys")) this.listCacheKeys = prefix => base.listCacheKeys(prefix);
 		if (has(base, "recordUsageSnapshots")) this.recordUsageSnapshots = entries => base.recordUsageSnapshots(entries);
-		if (has(base, "listUsageHistory")) this.listUsageHistory = query => base.listUsageHistory(query);
+		if (has(base, "listUsageHistory")) {
+			this.listUsageHistory = query => {
+				const history = base.listUsageHistory(query);
+				if (!launchBound(query?.provider)) return history;
+				const row = this.listAuthCredentials(query?.provider).find(entry => launchBound(entry.provider));
+				const key =
+					row && providerPauseReason(row.provider) === undefined
+						? usageCacheIdentity(buildUsageCredential(row.credential))
+						: undefined;
+				return history.filter(entry => !launchBound(entry.provider) || entry.accountKey === key);
+			};
+		}
 		if (has(base, "recordObservedUsage")) {
 			this.recordObservedUsage = (...args) => base.recordObservedUsage(...args);
 		}
 		if (has(base, "recordClientUsage")) this.recordClientUsage = report => base.recordClientUsage(report);
 		if (has(base, "getClientUsageSummary")) this.getClientUsageSummary = since => base.getClientUsageSummary(since);
 		if (has(base, "invalidateUsageCache")) {
-			this.invalidateUsageCache = (...args) => base.invalidateUsageCache(...args);
+			this.invalidateUsageCache = async (provider, signal) => {
+				if (!launchBound(provider)) return base.invalidateUsageCache(provider, signal);
+				if (provider === undefined) {
+					await Promise.all(this.#unboundProviders().map(id => base.invalidateUsageCache(id, signal)));
+				}
+			};
 		}
-		if (has(base, "fetchUsageReports")) this.fetchUsageReports = (...args) => base.fetchUsageReports(...args);
+		if (has(base, "fetchUsageReports")) {
+			this.fetchUsageReports = async (signal, provider) => {
+				if (!launchBound(provider)) return base.fetchUsageReports(signal, provider);
+				if (provider !== undefined) return [];
+				const reports = await Promise.all(this.#unboundProviders().map(id => base.fetchUsageReports(signal, id)));
+				return reports.some(batch => batch === null) ? null : reports.flatMap(batch => batch ?? []);
+			};
+		}
 		if (has(base, "localUsageProviders")) this.localUsageProviders = () => base.localUsageProviders();
 
 		// Leases serve base rows only: lent rows never exchange a token.
@@ -621,6 +652,22 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 		}
 	}
 
+	launchOwner(id: number): string | object | undefined {
+		if (!Number.isSafeInteger(id) || id <= 0 || isLentId(id)) return undefined;
+		const base = this.#base;
+		if (base instanceof SqliteAuthCredentialStore) return base.accountStoreIdentity;
+		if (base instanceof HybridAuthCredentialStore || base instanceof RemoteAuthCredentialStore) return base;
+		return undefined;
+	}
+
+	#unboundProviders(): Provider[] {
+		const providers = new Set<Provider>();
+		for (const row of this.#base.listAuthCredentials()) {
+			if (!launchBound(row.provider)) providers.add(row.provider);
+		}
+		return [...providers];
+	}
+
 	close(): void {
 		this.#base.close();
 	}
@@ -697,7 +744,9 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 	/** The upstream's usage hooks answer for base rows only; lent logins are probed on this machine. */
 	coversUsage(provider: Provider, credential: OAuthCredential): boolean {
 		return (
-			!this.#sources.lends(provider, credential.access) && (this.#base.coversUsage?.(provider, credential) ?? true)
+			!launchBound(provider) &&
+			!this.#sources.lends(provider, credential.access) &&
+			(this.#base.coversUsage?.(provider, credential) ?? true)
 		);
 	}
 
@@ -709,8 +758,12 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 
 	/** `rows` plus the lent logins of `provider` (every source's when omitted) whose accounts `rows` lacks. */
 	#withLent(rows: StoredAuthCredential[], provider: string | undefined): StoredAuthCredential[] {
+		if (launchBound(provider)) {
+			rows = rows.filter(row => launchAllowsRow(this, row.provider, row));
+		}
 		let lent: StoredAuthCredential[] | undefined;
 		for (const lentProvider of provider === undefined ? this.#sources.providers() : [provider]) {
+			if (launchBound(lentProvider)) continue;
 			const active = this.#sources.active(lentProvider);
 			if (active.length === 0) continue;
 			const held = new Set<string>();

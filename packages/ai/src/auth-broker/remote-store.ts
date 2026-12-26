@@ -1442,8 +1442,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		reason?: OAuthRefreshReason,
 	): Promise<RemoteOAuthCredential> {
 		const local = () => this.#snapshot.credentials.find(candidate => candidate.id === credentialId);
-		const before = JSON.stringify(local()?.credential);
+		const previous = local();
+		const before = JSON.stringify(previous?.credential);
 		let { entry } = await this.#client.refreshCredential(credentialId, signal, reason);
+		if (entry.id !== credentialId || (previous && entry.provider !== previous.provider)) {
+			throw new AIError.AuthBrokerError(`Broker refreshed a different credential for id=${credentialId}`);
+		}
 		const current = JSON.stringify(local()?.credential);
 		if (current !== before && current !== JSON.stringify(entry.credential)) {
 			await this.refreshSnapshot();

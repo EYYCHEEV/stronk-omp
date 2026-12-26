@@ -1,3 +1,4 @@
+import { launchBound } from "./pool";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { $env, $envExact, logger } from "@oh-my-pi/pi-utils";
 import {
@@ -93,6 +94,7 @@ export class KeyOverrides {
 	 * Used for CLI --api-key flag.
 	 */
 	setRuntime(provider: string, apiKey: string): void {
+		if (launchBound(provider)) throw new Error("--oauth-account conflicts with --api-key for this provider");
 		this.#runtimeOverrides.set(provider, apiKey);
 	}
 
@@ -119,6 +121,7 @@ export class KeyOverrides {
 	 * resolves to its literal text) cannot shadow the key the user logged in with.
 	 */
 	setConfig(provider: string, apiKeyConfig: string, options?: { fallback?: boolean }): void {
+		if (launchBound(provider) && !options?.fallback) throw new Error("--oauth-account conflicts with a configured key for this provider");
 		if (options?.fallback) {
 			this.#configOverrides.delete(provider);
 			this.#configFallbacks.set(provider, apiKeyConfig);
@@ -248,6 +251,11 @@ export class KeyCascade implements KeysApi {
 	 */
 	source(provider: string, { env = "dedicated" }: AuthSourceOptions = {}): AuthSource | undefined {
 		if (providerPauseReason(provider) !== undefined) return undefined;
+		if (launchBound(provider)) {
+			return !this.#deps.overrides.has(provider) && this.#deps.pool.hasOAuth(provider)
+				? { kind: "oauth", concrete: true }
+				: undefined;
+		}
 		if (this.#deps.overrides.runtimeKey(provider) !== undefined) return { kind: "runtime", concrete: true };
 		if (this.#deps.overrides.configKey(provider) !== undefined) return { kind: "config", concrete: true };
 		const bearing = this.#getAuthBearingCredentials(provider);
@@ -290,6 +298,7 @@ export class KeyCascade implements KeysApi {
 	 */
 	async peek(provider: string, options?: AuthPeekOptions): Promise<string | undefined> {
 		if (providerPauseReason(provider) !== undefined) return undefined;
+		if (launchBound(provider) && this.#deps.overrides.has(provider)) return undefined;
 		const runtimeKey = this.#deps.overrides.runtimeKey(provider);
 		if (runtimeKey) {
 			return runtimeKey;
@@ -333,6 +342,7 @@ export class KeyCascade implements KeysApi {
 			if (getApiKey) return this.#encodeOAuthKey(getApiKey, oauthSelection.credential);
 			return oauthSelection.credential.access;
 		}
+		if (launchBound(provider)) return undefined;
 
 		const loginApiKeySelection = this.#deps.selector.selectByType(
 			provider,
@@ -545,6 +555,7 @@ export class KeyCascade implements KeysApi {
 		// A provider turned off in its auth rules is reached by no key source:
 		// runtime, models.yml, stored, env or broker.
 		if (providerPauseReason(provider) !== undefined) return undefined;
+		if (launchBound(provider) && this.#deps.overrides.has(provider)) throw new Error("--oauth-account conflicts with a configured key");
 		const restricted = this.#deps.affinity.isRestricted(provider, sessionId);
 		// Runtime override takes highest priority
 		const runtimeKey = restricted ? undefined : this.#deps.overrides.runtimeKey(provider);
@@ -713,6 +724,7 @@ export class KeyCascade implements KeysApi {
 	 */
 	describe(provider: string, sessionId?: string): string | undefined {
 		if (providerPauseReason(provider) !== undefined) return undefined;
+		if (launchBound(provider) && this.#deps.overrides.has(provider)) return undefined;
 		if (this.#deps.overrides.runtimeKey(provider) !== undefined) {
 			return "runtime override (--api-key)";
 		}
@@ -743,7 +755,7 @@ export class KeyCascade implements KeysApi {
 
 		// Deliberate login credentials win; then an explicit env var; then a stored static api_key.
 		const oauthSource = describeStored("oauth");
-		if (oauthSource) return oauthSource;
+		if (oauthSource || launchBound(provider)) return oauthSource;
 		const loginApiKeySource = describeStored(
 			"api_key",
 			credential =>

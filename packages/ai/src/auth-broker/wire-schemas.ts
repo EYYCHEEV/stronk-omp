@@ -25,7 +25,7 @@ import {
 	REMOTE_REFRESH_SENTINEL,
 	type RemoteOAuthCredential,
 	type SnapshotCredential,
-} from "../auth-storage";
+} from "../auth/types";
 import { usageModelSharesSchema, usageStatusSchema, usageUnitSchema } from "../usage";
 import type {
 	ClientUsageReportRequest,

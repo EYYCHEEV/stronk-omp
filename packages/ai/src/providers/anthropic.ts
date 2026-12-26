@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import {
 	anthropicApiVersionAcceptsSamplingParams,
 	isAnthropicSigningProxyUrl,
@@ -5,7 +6,7 @@ import {
 	resolveAnthropicApiVersion,
 } from "@oh-my-pi/pi-catalog/compat/anthropic";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
-import { hostMatchesUrl, isVertexRawPredictUrl, modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
+import { hostMatchesUrl, isVertexRawPredictUrl } from "@oh-my-pi/pi-catalog/hosts";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	getSupportedStandardEfforts,
@@ -176,6 +177,8 @@ import {
 	wrapFetchForCopilotFallback,
 } from "./github-copilot-headers";
 import { prepareAnthropicImageContext } from "./anthropic-images";
+export { anthropicHostRunsTool } from "./anthropic-policy";
+import { getUmansWebSearchHeader, shouldUseUmansGatewayWebSearch } from "./anthropic-policy";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
@@ -579,35 +582,6 @@ export function wrapFetchForCch(base: FetchImpl): FetchImpl {
 	};
 }
 
-const UMANS_WEBSEARCH_PROVIDER_HEADER = "X-Umans-Websearch-Provider";
-const UMANS_WEBSEARCH_TOOL_NAME = "web_search";
-
-function getUmansWebSearchHeader(
-	model: Model<"anthropic-messages">,
-	headers: Record<string, string> | undefined,
-): Record<string, string> | undefined {
-	if (!modelMatchesHost(model, "umans")) return undefined;
-	const explicit = getHeaderCaseInsensitive(headers, UMANS_WEBSEARCH_PROVIDER_HEADER);
-	const provider = (explicit !== undefined ? explicit : $env.UMANS_WEBSEARCH_PROVIDER)?.trim().toLowerCase();
-	return provider === "native" || provider === "exa" ? { [UMANS_WEBSEARCH_PROVIDER_HEADER]: provider } : undefined;
-}
-
-/**
- * Whether a request to `model` sends the tool `name` for the host to run itself, never dispatching the call to the
- * client: the same decision `encodeAnthropicToolName` makes on the wire.
- */
-export function anthropicHostRunsTool(
-	model: Model<"anthropic-messages">,
-	name: string,
-	headers?: Record<string, string>,
-): boolean {
-	const gatewayWebSearch = getUmansWebSearchHeader(model, mergeHeaders(model.headers, headers)) !== undefined;
-	return shouldUseUmansGatewayWebSearch(name, gatewayWebSearch);
-}
-
-function shouldUseUmansGatewayWebSearch(name: string, enabled: boolean): boolean {
-	return enabled && name.toLowerCase() === UMANS_WEBSEARCH_TOOL_NAME;
-}
 
 function encodeAnthropicToolName(
 	name: string,
@@ -1726,11 +1700,18 @@ const streamAnthropicOnce = (
 			// Key the clock by the returned Response, not by the most recent request on the client.
 			const fetchStarts =
 				options?.dumpRefusals && !options.client && !transport ? new WeakMap<Response, number>() : undefined;
-			const fetchImpl: FetchImpl | undefined = fetchStarts
+			const audit = process.env.OMP_OAUTH_AUDIT_ROW;
+			const fetchImpl: FetchImpl | undefined = fetchStarts || audit
 				? async (input, init) => {
-						const start = performance.now();
+						if (audit) {
+							const row = options?.credentialId;
+							if (!fs.fstatSync(3).isFIFO()) throw new Error("Missing OAuth audit pipe");
+							fs.writeSync(3, `omp-oauth-attempt:${row ?? "unknown"}\n`);
+							if (!row || String(row) !== audit) throw new Error("Unexpected OAuth credential on request");
+						}
+						const start = fetchStarts ? performance.now() : 0;
 						const response = await (options?.fetch ?? fetch)(input, init);
-						fetchStarts.set(response, start);
+						fetchStarts?.set(response, start);
 						return response;
 					}
 				: options?.fetch;

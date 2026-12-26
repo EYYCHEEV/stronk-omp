@@ -214,6 +214,7 @@ export interface StatusFacts {
 	readonly quota?: StatusQuota;
 	readonly promptCache?: PromptCacheStatus;
 	/** Extension statuses, ordered by key. */
+	readonly extensionSegments?: readonly import("../../extensibility/extensions/types").ExtensionStatusSegmentDefinition[];
 	readonly hooks: readonly string[];
 }
 

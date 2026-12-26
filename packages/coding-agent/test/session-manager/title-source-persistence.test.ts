@@ -4,7 +4,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	CURRENT_SESSION_VERSION,
-	SESSION_TITLE_SLOT_BYTES,
 	type SessionHeader,
 	TITLE_CHANGE_ENTRY_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -40,7 +39,7 @@ describe("session title source persistence", () => {
 		removeSyncWithRetries(testAgentDir);
 	});
 
-	it("persists the auto title in a fixed slot, then renames in place with audit entries", async () => {
+	it("preserves the original title bytes and appends the manual title with its audit entry", async () => {
 		const storage = new FileSessionStorage();
 		const session = SessionManager.create(cwd, undefined, storage);
 		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
@@ -48,17 +47,8 @@ describe("session title source persistence", () => {
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();
 		const sessionFile = session.getSessionFile()!;
-		const expectSlot = async (title: string, source: string) => {
-			const text = fs.readFileSync(sessionFile, "utf8");
-			expect(text.indexOf("\n") + 1).toBe(SESSION_TITLE_SLOT_BYTES);
-			expect(text.split("\n", 2).map(l => JSON.parse(l))).toMatchObject([
-				{ type: "title", v: 1, title, source },
-				{ type: "session" },
-			]);
-			expect(await loadHeader(sessionFile)).toMatchObject({ title, titleSource: source });
-		};
-
-		await expectSlot("Auto title", "auto");
+		const original = fs.readFileSync(sessionFile, "utf8");
+		expect(await loadHeader(sessionFile)).toMatchObject({ title: "Auto title", titleSource: "auto" });
 		const reopened = await SessionManager.open(sessionFile);
 		expect(reopened.getSessionName()).toBe("Auto title");
 		expect(reopened.titleSource).toBe("auto");
@@ -67,10 +57,9 @@ describe("session title source persistence", () => {
 		const spies = (["updateSessionTitle", "writeTextSync", "writeTextAtomic"] as const).map(m => spyOn(storage, m));
 		await session.setSessionName("Manual title", "user", "rename");
 		await session.flush();
-		// Rename patches the slot in place: no full-file rewrite.
-		expect(spies.map(spy => spy.mock.calls.length)).toEqual([1, 0, 0]);
-
-		await expectSlot("Manual title", "user");
+		expect(spies.map(spy => spy.mock.calls.length)).toEqual([0, 0, 0]);
+		expect(fs.readFileSync(sessionFile, "utf8").startsWith(original)).toBe(true);
+		expect(await loadHeader(sessionFile)).toMatchObject({ title: "Manual title", titleSource: "user" });
 		const titleChanges = (await loadEntriesFromFile(sessionFile)).filter(
 			entry => entry.type === TITLE_CHANGE_ENTRY_TYPE,
 		);

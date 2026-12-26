@@ -28,6 +28,7 @@ export type Mode = "text" | "json" | "rpc" | "acp" | "rpc-ui";
 
 export interface Args extends TableFlagFields {
 	profile?: string;
+	oauthAccount?: { provider: string; credentialId: number };
 	alias?: string;
 	/** Objective for a fresh interactive goal session. */
 	goal?: string;
@@ -232,7 +233,14 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 
 		// Extension-registered flags shadow same-named built-ins: a value-taking built-in branch would
 		// eat the user's message. `--preset` is reserved: it applies before extensions load.
-		const extFlag = arg.startsWith("--") && arg !== "--preset" ? extensionFlags?.get(arg.slice(2)) : undefined;
+		if (arg === "--oauth-account") {
+			if (!valueLike) throw new CliUsageError("--oauth-account requires <provider>:<positive row id>");
+			if (result.oauthAccount) throw new CliUsageError("--oauth-account may only be specified once");
+		}
+		const extFlag =
+			arg.startsWith("--") && arg !== "--preset" && arg !== "--oauth-account"
+				? extensionFlags?.get(arg.slice(2))
+				: undefined;
 		if (extFlag) {
 			// A standalone `--` stays the end-of-options marker; `--flag=--` passes a literal "--".
 			if (extFlag.type === "boolean") {

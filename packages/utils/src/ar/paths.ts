@@ -37,6 +37,13 @@ export function normalizeArchiveEntryPath(rawPath: string): string | undefined {
 	return normalizedParts.join("/");
 }
 
+/** Validate original member metadata, before normalizing or silently dropping the name. */
+export function rejectUnsafeMemberPath(raw: string): void {
+	const portable = raw.replace(/\\/g, "/");
+	if (portable.startsWith("/") || /^[A-Za-z]:/.test(portable) || portable.includes("\0") || portable.split("/").includes(".."))
+		throw new ArchiveError(`Unsafe archive member: ${formatArchivePathForError(raw)}`);
+}
+
 /** Whether raw container metadata spells a directory via a trailing separator. */
 export function isArchiveDirectoryName(rawPath: string): boolean {
 	return rawPath.endsWith("/") || rawPath.endsWith("\\");
