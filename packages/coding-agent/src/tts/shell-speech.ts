@@ -27,7 +27,7 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../tools";
-import { resolveSpeechCandidates, XAI_BUILTIN_VOICES } from "../tools/tts";
+import { resolveSpeechCandidates, XAI_BUILTIN_VOICES } from "./candidates";
 import { isTtsModelCached } from "./downloader";
 import {
 	DEFAULT_TTS_VOICE,
@@ -312,7 +312,9 @@ export class ShellSpeechHost {
 }
 
 /** The speech binding a shell run of `session` hands to its `say` builtin. */
-export function sessionShellSpeech(session: ToolSession): ShellSpeech {
+export { sessionShellSpeech } from "./shell-binding";
+
+export function createSessionShellSpeech(session: ToolSession): ShellSpeech {
 	return new ShellSpeechHost({
 		settings: session.settings,
 		modelRegistry: session.modelRegistry,

@@ -1,6 +1,6 @@
 import { toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../../session/agent-session";
-import { STTController, type SttCallbacks, type SttTarget } from "../../stt";
+import type { STTController, SttCallbacks, SttTarget } from "../../stt";
 import { RPC_LEVELS_INTERVAL_MS, RpcLevelsThrottle } from "./rpc-levels-throttle";
 import type { RpcDictationFrame } from "./rpc-types";
 
@@ -36,7 +36,7 @@ export class RpcDictationBridge {
 		session: AgentSession,
 		output: (frame: RpcDictationFrame) => void,
 		createController: RpcDictationControllerFactory = current =>
-			new STTController({
+			new (require("../../stt/stt-controller") as typeof import("../../stt/stt-controller")).STTController({
 				settings: current.settings,
 				registry: current.modelRegistry,
 				getSessionId: () => current.sessionId,

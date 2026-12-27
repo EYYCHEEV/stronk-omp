@@ -1,3 +1,5 @@
+import { toolWireSchema } from "@oh-my-pi/pi-ai";
+import { renderToolExamples } from "@oh-my-pi/pi-ai/dialect";
 import { ToolError } from "../tools/tool-errors";
 import { getEnabledEvalPreludes } from "../eval/preludes";
 import helpReferenceDoc from "../prompts/internal-urls/help-reference.md" with { type: "text" };
@@ -66,6 +68,17 @@ export class HelpProtocolHandler implements ProtocolHandler {
 			(name === "eval" && !tool
 				? getEvalDocTopics({ preludes: getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []) })
 				: undefined);
+		if (tool && "compactDescription" in tool) {
+			return {
+				get usage() {
+					const { name, description, examples } = tool;
+					const parameters = toolWireSchema(tool);
+					const rendered = renderToolExamples({ name, description, parameters, examples });
+					return [description, JSON.stringify(parameters, null, 2), rendered].filter(Boolean).join("\n\n");
+				},
+				...topics,
+			};
+		}
 		if (!topics) {
 			throw new ToolError(tool ? `Tool '${name}' has no doc topics.` : `No tool '${name}' in this session.`);
 		}

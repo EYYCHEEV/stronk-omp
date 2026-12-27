@@ -3,7 +3,7 @@ import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { clearApprovalGrants } from "../tools/approval-cache";
-import { VibeSessionRegistry } from "../vibe/runtime";
+import { currentVibeRegistry } from "../vibe/registry-access";
 import { clearSubmittedText } from "./helpers/draft";
 import { shutdownHandlerTui } from "./builtin-lifecycle";
 import { commandConsumed, usage } from "./helpers/parse";
@@ -24,7 +24,7 @@ function advisorUnsettledCount(session: AgentSessionHandle): number {
 }
 
 function turnIsUnsettled(session: AgentSessionHandle): boolean {
-	return !session.agent.isPaused && !VibeSessionRegistry.global().isBlockedOnPausedWorkers(session);
+	return !session.agent.isPaused && !currentVibeRegistry?.isBlockedOnPausedWorkers(session);
 }
 
 /**

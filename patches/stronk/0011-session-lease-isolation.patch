@@ -1,0 +1,424 @@
+diff --git a/packages/coding-agent/CHANGELOG.md b/packages/coding-agent/CHANGELOG.md
+index cb58f3c2df..0dea88ff15 100644
+--- a/packages/coding-agent/CHANGELOG.md
++++ b/packages/coding-agent/CHANGELOG.md
+@@ -18,6 +18,7 @@
+ ### Fixed
+ 
+ - `--oauth-account` accepts an active OAuth row in the configured store and stops instead of switching accounts when it becomes unavailable.
++- A writer conflict after reconnecting no longer blocks unrelated sessions or subagents. The displaced session continues in a separate journal.
+ - omp no longer starts another background daemon while the last one it started is still hanging, which could pile up thousands of processes; the error names the hung process ([#24061](https://github.com/can1357/oh-my-pi/issues/24061))
+ - `/compact spotlight` asks for Spotlight access again after a refusal, instead of failing for up to six hours after you get access ([#24537](https://github.com/can1357/oh-my-pi/issues/24537))
+ - Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch
+diff --git a/packages/coding-agent/src/session/lease-client.ts b/packages/coding-agent/src/session/lease-client.ts
+index 742dc8822f..380a0f13b9 100644
+--- a/packages/coding-agent/src/session/lease-client.ts
++++ b/packages/coding-agent/src/session/lease-client.ts
+@@ -235,11 +235,12 @@ class LeaseBridge {
+ 			return;
+ 		}
+ 		if (granted) lease.client = this;
+-		else {
+-			const refusal =
+-				"error" in reply ? reply.error : `Another writer holds ${lease.key}; cannot enroll an offline session`;
+-			failEnrollment(lease, new Error(refusal));
+-		}
++		else if ("result" in reply && reply.result === false) {
++			failEnrollment(
++				lease,
++				new LeaseConflictError(`Another writer holds ${lease.key}; cannot enroll an offline session`),
++			);
++		} else failEnrollment(lease, new Error("error" in reply ? reply.error : "Invalid session lease reply"));
+ 		offline.delete(lease);
+ 		stopEmptyRetry();
+ 	}
+@@ -307,10 +308,14 @@ export interface LeaseHandle {
+ 	assertHeld(): void;
+ 	release(): void;
+ }
++class LeaseConflictError extends Error {}
++
+ interface HeldLease {
+ 	key: string;
+ 	profile: string;
+ 	session?: SessionOwnerInfo;
++	/** Local link from a session claim to its journal, not part of the daemon protocol. */
++	publishKey?: string;
+ 	client?: LeaseBridge;
+ 	share: boolean;
+ 	refs: number;
+@@ -319,9 +324,7 @@ interface HeldLease {
+ }
+ const heldKeys = new Map<string, HeldLease>();
+ const offline = new Map<HeldLease, string>();
+-// A managed descriptor can outlive the session's initial offline registration.
+-// A refused enrollment must also stop that descriptor from writing unlocked.
+-const failedProfiles = new Map<string, Set<HeldLease>>();
++const failedLeases = new Set<HeldLease>();
+ let retry: Timer | undefined;
+ 
+ function stopEmptyRetry(): void {
+@@ -333,9 +336,7 @@ function stopEmptyRetry(): void {
+ 
+ function failEnrollment(lease: HeldLease, error: unknown): void {
+ 	lease.error = error instanceof Error ? error : new Error(String(error));
+-	let failed = failedProfiles.get(lease.profile);
+-	if (!failed) failedProfiles.set(lease.profile, (failed = new Set()));
+-	failed.add(lease);
++	failedLeases.add(lease);
+ 	logger.error("Could not enroll an offline session lease", { error: lease.error.message });
+ }
+ 
+@@ -376,32 +377,56 @@ function recoverLost(lease: HeldLease): void {
+ 	if (lease.client?.lost) lease.client.close();
+ }
+ 
+-function assertProfile(profile: string): void {
+-	const failed = failedProfiles.get(profile);
+-	if (failed) throw failed.values().next().value!.error;
++/** Only a definite competing owner is local to a journal. Move fences and broker errors still block the profile. */
++function assertLease(profile: string, key: string, publishKey?: string): void {
++	if (!failedLeases.size) return;
++	for (const failed of failedLeases) {
++		if (failed.error instanceof LeaseConflictError) {
++			if (failed.key === key || (failed.publishKey ?? failed.key) === (publishKey ?? key)) throw failed.error;
++		} else if (failed.profile === profile) throw failed.error;
++	}
+ }
+ 
+ /** A held key can be shared by managers/writers in this realm, but never by a GC reservation. */
+ export function claimLease(
+ 	profile: string,
+ 	key: string,
+-	{ share, session, managed }: { share: boolean; session?: SessionOwnerInfo; managed?: boolean },
++	{
++		share,
++		session,
++		managed,
++		publishKey,
++	}: {
++		share: boolean;
++		session?: SessionOwnerInfo;
++		managed?: boolean;
++		publishKey?: string;
++	},
+ ): LeaseHandle | null {
+-	assertProfile(profile);
+ 	let held = heldKeys.get(key);
+ 	if (held) {
+-		if (!share || !held.share || held.profile !== profile) return null;
++		if (!share || !held.share || held.profile !== profile || held.error instanceof LeaseConflictError) return null;
++		assertLease(profile, key, publishKey ?? held.publishKey);
+ 		recoverLost(held);
+-		if (session && managed && held.refs === held.rawHolders) updateSessionOwner(profile, session);
++		if (session && managed && held.refs === held.rawHolders) updateSessionOwner(profile, session, publishKey);
+ 		held.refs++;
+ 		if (managed && !held.client && !offline.has(held)) watchOffline(held, daemonTarget().endpoint);
+ 	} else {
+ 		const target = daemonTarget();
+ 		const client = enrolledBridge(target);
+-		assertProfile(profile);
++		assertLease(profile, key, publishKey);
+ 		const granted = client?.request({ method: "claim", params: { profile, key, session } });
+ 		if (granted === false) return null;
+-		held = { key, profile, session, client: granted === true ? client : undefined, refs: 1, rawHolders: 0, share };
++		held = {
++			key,
++			profile,
++			session,
++			publishKey,
++			client: granted === true ? client : undefined,
++			refs: 1,
++			rawHolders: 0,
++			share,
++		};
+ 		heldKeys.set(key, held);
+ 		if (!held.client && (key.startsWith("session:") || managed)) watchOffline(held, target.endpoint);
+ 	}
+@@ -412,7 +437,8 @@ export function claimLease(
+ 	return {
+ 		assertHeld: () => {
+ 			recoverLost(claim);
+-			assertProfile(profile);
++			if (managed && offline.has(claim)) enrolledBridge();
++			assertLease(profile, key, claim.publishKey);
+ 		},
+ 		release: () => {
+ 			if (released) return;
+@@ -421,11 +447,7 @@ export function claimLease(
+ 			if (--claim.refs !== 0) return;
+ 			heldKeys.delete(key);
+ 			if (offline.delete(claim)) stopEmptyRetry();
+-			if (claim.error) {
+-				const failed = failedProfiles.get(profile)!;
+-				failed.delete(claim);
+-				if (!failed.size) failedProfiles.delete(profile);
+-			}
++			if (claim.error) failedLeases.delete(claim);
+ 			// A lost connection's claims expire in the daemon unless this process takes them back.
+ 			if (claim.client && !claim.client.lost) claim.client.request({ method: "release", params: { profile, key } });
+ 		},
+@@ -433,24 +455,27 @@ export function claimLease(
+ }
+ 
+ /** Update an existing writer's identity without dropping its ownership or acquiring another reference. */
+-export function updateSessionOwner(profile: string, session: SessionOwnerInfo): void {
+-	assertProfile(profile);
++export function updateSessionOwner(profile: string, session: SessionOwnerInfo, publishKey: string | undefined): void {
+ 	const key = `session:${session.id}`;
+ 	const held = heldKeys.get(key);
+ 	if (!held?.session || held.profile !== profile) throw new Error(`No ownership claim on ${session.id}`);
+ 	recoverLost(held);
+-	if (!held.client) {
+-		enrolledBridge();
+-		assertProfile(profile);
+-	}
++	if (!held.client) enrolledBridge();
++	assertLease(profile, key, held.publishKey);
++	if (publishKey !== held.publishKey) assertLease(profile, key, publishKey);
+ 	held.client?.request({ method: "updateOwner", params: { profile, key, session } });
+ 	held.session = session;
++	held.publishKey = publishKey;
+ }
+ 
+ /** This realm owns the session as a writer, not as a GC reservation. */
+ export function localLeaseHeld(profile: string, key: string): boolean {
+ 	const lease = heldKeys.get(key);
+-	return lease?.profile === profile && lease.share;
++	if (lease?.profile !== profile || !lease.share) return false;
++	// Resolve the owner's enrollment before the manager chooses where to write, not during publication.
++	recoverLost(lease);
++	if (offline.has(lease)) enrolledBridge();
++	return !(lease.error instanceof LeaseConflictError);
+ }
+ 
+ export function tryAcquireSessionLease(sessionId: string, profile = getSessionsDir()): LeaseHandle | null {
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 39084cd503..872ac53862 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -1731,7 +1731,10 @@ export class SessionManager {
+ 		if (this.#released || this.#sessionFileRelocating) return false;
+ 		this.#claimSession();
+ 		const claim = this.#sessionClaim;
+-		return claim !== undefined && claim.sessionId === this.#sessionId && claim.release === undefined;
++		if (!claim || claim.sessionId !== this.#sessionId) return false;
++		if (!claim.release) return true;
++		// The daemon can refuse an offline claim after the manager has cached its release callback.
++		return !!this.#sessionFile && !!this.#storage.isSessionOwnedElsewhere?.(this.#sessionFile, claim.sessionId);
+ 	}
+ 
+ 	/**
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index c64222765c..caf732fb0f 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -277,7 +277,7 @@ export interface SessionStorage {
+ 	 * starts a new session instead of resuming one a running process writes.
+ 	 * Optional for the same reason as `claimSession`.
+ 	 */
+-	isSessionOwnedElsewhere?(sessionPath: string): boolean;
++	isSessionOwnedElsewhere?(sessionPath: string, knownSessionId?: string): boolean;
+ 	/**
+ 	 * Atomically delete a session and its artifacts only when `shouldDelete`
+ 	 * accepts the current session content. Optional because backends without a
+@@ -587,8 +587,12 @@ class FileSessionStorageWriter implements SessionStorageWriter {
+ }
+ 
+ /** All cooperating publishers of a file, including its managed append descriptor, use this key. */
++function publishKey(target: string): string {
++	return `publish:${target}`;
++}
++
+ function acquirePublishLease(profile: string, target: string, managed = false): LeaseHandle {
+-	const lease = claimLease(profile, `publish:${target}`, { share: true, managed });
++	const lease = claimLease(profile, publishKey(target), { share: true, managed });
+ 	if (!lease) throw new SessionLockError(target, "another writer holds the publish lease");
+ 	return lease;
+ }
+@@ -1170,6 +1174,7 @@ export class FileSessionStorage implements SessionStorage {
+ 		if (onDisk !== undefined && onDisk !== sessionId) return null;
+ 		const lease = claimLease(this.profile ?? getSessionsDir(), `session:${sessionId}`, {
+ 			share: true,
++			publishKey: publishKey(path.resolve(sessionPublishTarget(sessionPath))),
+ 			managed: options?.managed,
+ 			session: {
+ 				id: sessionId,
+@@ -1186,17 +1191,21 @@ export class FileSessionStorage implements SessionStorage {
+ 		sessionPath: string,
+ 		options: { draftCwd: string; draftDirectories: readonly string[] },
+ 	): void {
+-		updateSessionOwner(this.profile ?? getSessionsDir(), {
+-			id: sessionId,
+-			file: path.resolve(sessionPath),
+-			cwd: options.draftCwd,
+-			directories: options.draftDirectories,
+-		});
++		updateSessionOwner(
++			this.profile ?? getSessionsDir(),
++			{
++				id: sessionId,
++				file: path.resolve(sessionPath),
++				cwd: options.draftCwd,
++				directories: options.draftDirectories,
++			},
++			publishKey(path.resolve(sessionPublishTarget(sessionPath))),
++		);
+ 	}
+ 
+ 	/** A session claimed by this realm is not owned elsewhere. */
+-	isSessionOwnedElsewhere(sessionPath: string): boolean {
+-		const sessionId = readSessionHeaderIdSync(sessionPath);
++	isSessionOwnedElsewhere(sessionPath: string, knownSessionId?: string): boolean {
++		const sessionId = knownSessionId ?? readSessionHeaderIdSync(sessionPath);
+ 		const profile = this.profile ?? getSessionsDir();
+ 		if (sessionId === undefined || localLeaseHeld(profile, `session:${sessionId}`)) return false;
+ 		const { held, unknown } = probeSessionLeases([sessionId], profile);
+diff --git a/packages/coding-agent/test/session/session-lease-probe.test.ts b/packages/coding-agent/test/session/session-lease-probe.test.ts
+index f21b730532..69fc40508b 100644
+--- a/packages/coding-agent/test/session/session-lease-probe.test.ts
++++ b/packages/coding-agent/test/session/session-lease-probe.test.ts
+@@ -112,18 +112,25 @@ for await (const _ of console) answer();`,
+  * the first line on its stdin runs that timer and then `act` at once, while the enrollment is unanswered, and
+  * the second line releases the lease `act` put in `lease`. It prints a word after each step.
+  */
+-async function offlineRealm(id: string, dir: TempDir, act: string) {
++async function offlineRealm(
++	id: string,
++	dir: TempDir,
++	act: string,
++	setup = "const release = storage.claimSession(id, file, { draftCwd: cwd });",
++) {
+ 	const child = Bun.spawn(
+ 		[
+ 			process.execPath,
+ 			"-e",
+ 			`
++import assert from "node:assert/strict";
+ import { FileSessionStorage, tryAcquireSessionLease } from ${JSON.stringify(STORAGE)};
+ const [id, file, cwd] = process.argv.slice(-3);
+ const setInterval = globalThis.setInterval;
+ let enroll, lease;
+ globalThis.setInterval = (run, ms) => ms === 500 ? ((enroll = run), setInterval(() => {}, 60_000)) : setInterval(run, ms);
+-const release = new FileSessionStorage().claimSession(id, file, { draftCwd: cwd });
++const storage = new FileSessionStorage();
++${setup}
+ process.stdout.write("offline");
+ const lines = console[Symbol.asyncIterator]();
+ await lines.next();
+@@ -143,7 +150,11 @@ await lines.next();`,
+ 		{ env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+ 	);
+ 	const output = child.stdout.getReader();
+-	const next = async () => new TextDecoder().decode((await output.read()).value);
++	const next = async () => {
++		const { done, value } = await output.read();
++		if (done) throw new Error(`Offline realm exited: ${await new Response(child.stderr).text()}`);
++		return new TextDecoder().decode(value);
++	};
+ 	expect(await next()).toBe("offline");
+ 	return {
+ 		step: () => {
+@@ -264,23 +275,97 @@ describe("session lease bridge", () => {
+ 		expect(await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params)).toEqual([false]);
+ 	}, 30_000);
+ 
+-	it("stops the next claim when an enrollment on its way is refused", async () => {
++	it("fences a refused offline journal and its open descriptor without blocking another session", async () => {
+ 		await using daemon = await IsolatedDaemon.create();
+ 		using dir = TempDir.createSync("omp-lease-refused-");
+ 		const id = Bun.randomUUIDv7();
+ 		await using realm = await offlineRealm(
+ 			id,
+ 			dir,
+-			`try { lease = tryAcquireSessionLease("other"); } catch (error) {
+-	if (!error.message.includes("Another writer holds")) throw error;
+-}`,
++			`assert.throws(() => writer.appendSync("lost"), /Another writer holds/);
++lease = tryAcquireSessionLease("other");
++assert.equal(storage.claimSession(id, file), null);
++assert.throws(() => storage.updateSessionOwner(id, file, { draftCwd: cwd, draftDirectories: [] }), /Another writer holds/);
++await assert.rejects(writer.close(), /Another writer holds/);
++assert.throws(() => storage.writeTextSync(file, "lost"), /Another writer holds/);
++storage.writeTextSync(cwd + "/other.jsonl", "safe");`,
++			`storage.claimSession(id, file, { managed: true });
++const writer = storage.openWriter(file, { managed: true });
++writer.appendSync("original");`,
+ 		);
+ 		const peer = await daemonClient();
+ 		daemon.track(peer.welcome.daemon.pid);
+ 		// Another process claimed the session before the realm reached the daemon.
+ 		const claim = { profile: getSessionsDir(), key: `session:${id}` };
+ 		expect(await peer.call<boolean>(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+-		expect(await realm.step()).toBe("refused");
++		expect(await realm.step()).toBe("held");
++		expect(await Bun.file(dir.join("draft.jsonl")).text()).toBe("original");
++		expect(await Bun.file(dir.join("other.jsonl")).text()).toBe("safe");
++		const probe = { profile: claim.profile, ids: [id, "other"] };
++		expect(await peer.call(SESSION_LEASES_KIND, "probe", probe)).toEqual([true, true]);
++		expect(await realm.step()).toBe("released");
++		expect(await peer.call(SESSION_LEASES_KIND, "probe", probe)).toEqual([true, false]);
++	}, 30_000);
++
++	it("still blocks unrelated journal writes when a project move fences offline enrollment", async () => {
++		await using daemon = await IsolatedDaemon.create();
++		using dir = TempDir.createSync("omp-lease-fenced-");
++		await using realm = await offlineRealm(
++			Bun.randomUUIDv7(),
++			dir,
++			`assert.throws(() => storage.writeTextSync(cwd + "/other.jsonl", "lost"), /project move/);`,
++		);
++		const peer = await daemonClient();
++		daemon.track(peer.welcome.daemon.pid);
++		const { token } = await peer.call<{ token: string }>(SESSION_LEASES_KIND, "beginMove", {
++			profile: getSessionsDir(),
++		});
++		try {
++			expect(await realm.step()).toBe("refused");
++			expect(await Bun.file(dir.join("other.jsonl")).exists()).toBe(false);
++		} finally {
++			await peer.call(SESSION_LEASES_KIND, "endMove", { token });
++		}
++	}, 30_000);
++
++	it("continues a manager that lost offline ownership in a sibling and saves a fresh child", async () => {
++		await using daemon = await IsolatedDaemon.create();
++		using dir = TempDir.createSync("omp-lease-sibling-");
++		const id = Bun.randomUUIDv7();
++		const manager = path.join(import.meta.dir, "../../src/session/session-manager.ts");
++		await using realm = await offlineRealm(
++			id,
++			dir,
++			`assert.equal(parent.isOwnedElsewhere(), true);
++const child = SessionManager.create(cwd, cwd, storage);
++await child.ensureOnDisk();
++child.appendMessage({ role: "user", content: "child turn", timestamp: Date.now() });
++await child.close();
++parent.appendMessage({ role: "user", content: "continued turn", timestamp: Date.now() });
++await parent.close();
++assert.equal(parent.getHeader().continuationOf, id);
++lease = tryAcquireSessionLease(child.getSessionId());`,
++			`import { SessionManager } from ${JSON.stringify(manager)};
++const parent = SessionManager.create(cwd, cwd, storage, { sessionId: id });
++await parent.ensureOnDisk();
++parent.appendMessage({ role: "user", content: "original turn", timestamp: Date.now() });
++await parent.flush();`,
++		);
++		const original = dir.join(fs.readdirSync(dir.path()).find(name => name.endsWith(`_${id}.jsonl`))!);
++		const before = await Bun.file(original).text();
++		const peer = await daemonClient();
++		daemon.track(peer.welcome.daemon.pid);
++		const claim = { profile: getSessionsDir(), key: `session:${id}` };
++		expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
++		expect(await realm.step()).toBe("held");
++		expect(await Bun.file(original).text()).toBe(before);
++		const journals = fs
++			.readdirSync(dir.path())
++			.filter(name => name.endsWith(".jsonl") && dir.join(name) !== original);
++		const turns = await Promise.all(journals.map(name => Bun.file(dir.join(name)).text()));
++		expect(turns).toHaveLength(2);
++		expect(turns.some(text => text.includes("child turn") && !text.includes("original turn"))).toBe(true);
++		expect(turns.some(text => text.includes("continued turn") && text.includes("original turn"))).toBe(true);
+ 	}, 30_000);
+ 
+ 	it("keeps same-realm claims refcounted but takes no cross-process lock offline", async () => {

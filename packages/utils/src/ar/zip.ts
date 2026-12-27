@@ -25,6 +25,7 @@ import {
 	assertArchivePathString,
 	isArchiveDirectoryName,
 	normalizeArchiveEntryPath,
+	rejectUnsafeMemberPath,
 	normalizeArchiveLookupPath,
 } from "./paths";
 import { type ByteSource } from "./source";
@@ -508,6 +509,7 @@ function parseCentralDirectory(
 		if ((flags & (ENCRYPTED_FLAG | STRONG_ENCRYPTION_FLAG)) !== 0 || method === 99) {
 			throw new ArchiveError(`Encrypted ZIP member '${rawPath}' is not supported`);
 		}
+		if (options.rejectUnsafePaths) rejectUnsafeMemberPath(rawPath);
 		const normalizedPath = normalizeArchiveEntryPath(rawPath);
 		if (normalizedPath) {
 			assertArchiveMemberSizeField(Math.max(values.uncompressedSize, values.compressedSize), normalizedPath);

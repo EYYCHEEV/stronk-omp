@@ -36,6 +36,7 @@
 			"types": "./src/index.ts",
 			"import": "./src/index.ts"
 		},
+		"./theme": "./src/theme/index.ts",
 		"./*": {
 			"types": "./src/*.ts",
 			"import": "./src/*.ts"

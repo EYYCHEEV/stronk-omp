@@ -29,7 +29,9 @@ import {
 	splitPathAndSel,
 } from "@oh-my-pi/pi-utils";
 import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
-import { cfgDisasmBackend, databaseOwner, isExecutableFile } from "../disasm";
+import { cfgDisasmBackend } from "../disasm/active";
+import { databaseOwner } from "../disasm/backend";
+import { isExecutableFile } from "../disasm/store";
 import { normalizeToLF } from "../edit/normalize";
 import { isRemoteTextWritable, writeRemoteMirror } from "../edit/remote-mirror";
 import { writeResourceBackingFile } from "../internal-urls/filesystem-resource";
@@ -200,7 +202,6 @@ import {
 	shapingExperiment,
 } from "../spotlight";
 import type { ShapeInput } from "../spotlight/types";
-import { readBinary, resolveBinaryViewPath } from "./read-binary";
 import { readSqlite, resolveSqliteReadPath } from "./read-sqlite";
 import {
 	type JsonSelector,
@@ -1568,6 +1569,7 @@ function isSingleWebUrl(readPath: string): boolean {
  */
 export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, FileTouchingTool {
 	readonly name = "read";
+	readonly compactDescription = "Read files or URLs; ranges in path, :raw exact. Copy snapshot tag; honor refusals.";
 	readonly readsSkillUris = true;
 	readonly approval = (args: unknown): ToolTier => {
 		let readPath = "";
@@ -2924,8 +2926,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			if (question === undefined && !isVideoPath(literalSplit.path)) {
 				const binaryParsed = parseSel(literalSplit.sel);
 				if (!isRawSelector(binaryParsed)) {
-					const binaryView = await resolveBinaryViewPath(this.session, literalSplit.path);
-					if (binaryView) return readBinary(this.session, binaryView, binaryParsed, signal);
+					const binaryView = await (await import("./read-binary")).resolveBinaryViewPath(this.session, literalSplit.path);
+					if (binaryView) return (await import("./read-binary")).readBinary(this.session, binaryView, binaryParsed, signal);
 				}
 			}
 
@@ -3111,7 +3113,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			(databaseOwner(absolutePath) !== undefined || (await isExecutableFile(absolutePath)))
 		) {
 			const backend = cfgDisasmBackend.get(this.session.settings);
-			return readBinary(this.session, { backend, absolutePath, view: "" }, parsed, signal);
+			return (await import("./read-binary")).readBinary(this.session, { backend, absolutePath, view: "" }, parsed, signal);
 		}
 
 		const ext = path.extname(absolutePath).toLowerCase();

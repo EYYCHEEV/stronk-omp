@@ -235,11 +235,12 @@ class LeaseBridge {
 			return;
 		}
 		if (granted) lease.client = this;
-		else {
-			const refusal =
-				"error" in reply ? reply.error : `Another writer holds ${lease.key}; cannot enroll an offline session`;
-			failEnrollment(lease, new Error(refusal));
-		}
+		else if ("result" in reply && reply.result === false) {
+			failEnrollment(
+				lease,
+				new LeaseConflictError(`Another writer holds ${lease.key}; cannot enroll an offline session`),
+			);
+		} else failEnrollment(lease, new Error("error" in reply ? reply.error : "Invalid session lease reply"));
 		offline.delete(lease);
 		stopEmptyRetry();
 	}
@@ -307,10 +308,14 @@ export interface LeaseHandle {
 	assertHeld(): void;
 	release(): void;
 }
+class LeaseConflictError extends Error {}
+
 interface HeldLease {
 	key: string;
 	profile: string;
 	session?: SessionOwnerInfo;
+	/** Local link from a session claim to its journal, not part of the daemon protocol. */
+	publishKey?: string;
 	client?: LeaseBridge;
 	share: boolean;
 	refs: number;
@@ -319,9 +324,7 @@ interface HeldLease {
 }
 const heldKeys = new Map<string, HeldLease>();
 const offline = new Map<HeldLease, string>();
-// A managed descriptor can outlive the session's initial offline registration.
-// A refused enrollment must also stop that descriptor from writing unlocked.
-const failedProfiles = new Map<string, Set<HeldLease>>();
+const failedLeases = new Set<HeldLease>();
 let retry: Timer | undefined;
 
 function stopEmptyRetry(): void {
@@ -333,9 +336,7 @@ function stopEmptyRetry(): void {
 
 function failEnrollment(lease: HeldLease, error: unknown): void {
 	lease.error = error instanceof Error ? error : new Error(String(error));
-	let failed = failedProfiles.get(lease.profile);
-	if (!failed) failedProfiles.set(lease.profile, (failed = new Set()));
-	failed.add(lease);
+	failedLeases.add(lease);
 	logger.error("Could not enroll an offline session lease", { error: lease.error.message });
 }
 
@@ -376,32 +377,56 @@ function recoverLost(lease: HeldLease): void {
 	if (lease.client?.lost) lease.client.close();
 }
 
-function assertProfile(profile: string): void {
-	const failed = failedProfiles.get(profile);
-	if (failed) throw failed.values().next().value!.error;
+/** Only a definite competing owner is local to a journal. Move fences and broker errors still block the profile. */
+function assertLease(profile: string, key: string, publishKey?: string): void {
+	if (!failedLeases.size) return;
+	for (const failed of failedLeases) {
+		if (failed.error instanceof LeaseConflictError) {
+			if (failed.key === key || (failed.publishKey ?? failed.key) === (publishKey ?? key)) throw failed.error;
+		} else if (failed.profile === profile) throw failed.error;
+	}
 }
 
 /** A held key can be shared by managers/writers in this realm, but never by a GC reservation. */
 export function claimLease(
 	profile: string,
 	key: string,
-	{ share, session, managed }: { share: boolean; session?: SessionOwnerInfo; managed?: boolean },
+	{
+		share,
+		session,
+		managed,
+		publishKey,
+	}: {
+		share: boolean;
+		session?: SessionOwnerInfo;
+		managed?: boolean;
+		publishKey?: string;
+	},
 ): LeaseHandle | null {
-	assertProfile(profile);
 	let held = heldKeys.get(key);
 	if (held) {
-		if (!share || !held.share || held.profile !== profile) return null;
+		if (!share || !held.share || held.profile !== profile || held.error instanceof LeaseConflictError) return null;
+		assertLease(profile, key, publishKey ?? held.publishKey);
 		recoverLost(held);
-		if (session && managed && held.refs === held.rawHolders) updateSessionOwner(profile, session);
+		if (session && managed && held.refs === held.rawHolders) updateSessionOwner(profile, session, publishKey);
 		held.refs++;
 		if (managed && !held.client && !offline.has(held)) watchOffline(held, daemonTarget().endpoint);
 	} else {
 		const target = daemonTarget();
 		const client = enrolledBridge(target);
-		assertProfile(profile);
+		assertLease(profile, key, publishKey);
 		const granted = client?.request({ method: "claim", params: { profile, key, session } });
 		if (granted === false) return null;
-		held = { key, profile, session, client: granted === true ? client : undefined, refs: 1, rawHolders: 0, share };
+		held = {
+			key,
+			profile,
+			session,
+			publishKey,
+			client: granted === true ? client : undefined,
+			refs: 1,
+			rawHolders: 0,
+			share,
+		};
 		heldKeys.set(key, held);
 		if (!held.client && (key.startsWith("session:") || managed)) watchOffline(held, target.endpoint);
 	}
@@ -412,7 +437,8 @@ export function claimLease(
 	return {
 		assertHeld: () => {
 			recoverLost(claim);
-			assertProfile(profile);
+			if (managed && offline.has(claim)) enrolledBridge();
+			assertLease(profile, key, claim.publishKey);
 		},
 		release: () => {
 			if (released) return;
@@ -421,11 +447,7 @@ export function claimLease(
 			if (--claim.refs !== 0) return;
 			heldKeys.delete(key);
 			if (offline.delete(claim)) stopEmptyRetry();
-			if (claim.error) {
-				const failed = failedProfiles.get(profile)!;
-				failed.delete(claim);
-				if (!failed.size) failedProfiles.delete(profile);
-			}
+			if (claim.error) failedLeases.delete(claim);
 			// A lost connection's claims expire in the daemon unless this process takes them back.
 			if (claim.client && !claim.client.lost) claim.client.request({ method: "release", params: { profile, key } });
 		},
@@ -433,24 +455,27 @@ export function claimLease(
 }
 
 /** Update an existing writer's identity without dropping its ownership or acquiring another reference. */
-export function updateSessionOwner(profile: string, session: SessionOwnerInfo): void {
-	assertProfile(profile);
+export function updateSessionOwner(profile: string, session: SessionOwnerInfo, publishKey: string | undefined): void {
 	const key = `session:${session.id}`;
 	const held = heldKeys.get(key);
 	if (!held?.session || held.profile !== profile) throw new Error(`No ownership claim on ${session.id}`);
 	recoverLost(held);
-	if (!held.client) {
-		enrolledBridge();
-		assertProfile(profile);
-	}
+	if (!held.client) enrolledBridge();
+	assertLease(profile, key, held.publishKey);
+	if (publishKey !== held.publishKey) assertLease(profile, key, publishKey);
 	held.client?.request({ method: "updateOwner", params: { profile, key, session } });
 	held.session = session;
+	held.publishKey = publishKey;
 }
 
 /** This realm owns the session as a writer, not as a GC reservation. */
 export function localLeaseHeld(profile: string, key: string): boolean {
 	const lease = heldKeys.get(key);
-	return lease?.profile === profile && lease.share;
+	if (lease?.profile !== profile || !lease.share) return false;
+	// Resolve the owner's enrollment before the manager chooses where to write, not during publication.
+	recoverLost(lease);
+	if (offline.has(lease)) enrolledBridge();
+	return !(lease.error instanceof LeaseConflictError);
 }
 
 export function tryAcquireSessionLease(sessionId: string, profile = getSessionsDir()): LeaseHandle | null {

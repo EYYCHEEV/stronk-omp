@@ -1,0 +1,445 @@
+import fs from "node:fs";
+
+export interface TimerPort {
+  setTimeout(callback: () => void, delay: number): unknown;
+  clearTimer(handle: unknown): void;
+}
+
+export interface FileWakeContext extends TimerPort {
+  cwd?: string;
+  agent?: { kind?: string };
+  sessionManager?: { getSessionId(): string | undefined };
+}
+
+export interface DeliveryPort {
+  sendMessage(
+    message: { customType: string; content: string; display: boolean },
+    options: { deliverAs: "aside" | "followUp"; triggerTurn: true },
+  ): void;
+}
+
+export const EDGE_CODES = [
+  "session.start",
+  "session.shutdown",
+  "bind.registry",
+  "bind.whoami",
+  "bind.abort",
+  "heal.timer",
+  "heal.stale",
+  "look.tail",
+  "look.read",
+  "look.cancel",
+  "look.exit",
+  "watch.error",
+  "watch.event",
+  "deliver.aside",
+  "deliver.followup",
+  "notice.down",
+  "notice.recovery",
+] as const;
+
+export type EdgeCode = (typeof EDGE_CODES)[number];
+
+export type Outcome<T> = { ok: true; value: T } | { ok: false; code: EdgeCode };
+
+export interface EdgeFailure {
+  code: EdgeCode;
+  count: number;
+  lastAt: number;
+}
+
+export type AttemptResult = "failed" | "idle" | { start(): void | Promise<void> };
+
+export interface AttemptContext {
+  signal: AbortSignal;
+  current(): boolean;
+}
+
+export interface HealerOptions {
+  timers: TimerPort;
+  now: () => number;
+  initialMs: number;
+  maximumMs: number;
+  downAfterMs: number;
+  reportAfterMs: number;
+  attempt(context: AttemptContext): Promise<AttemptResult>;
+  report(): unknown;
+  done(): void;
+  announce(line: string): boolean;
+  downLine(sinceMs: number): Promise<string | undefined>;
+  recoveryLine(): Promise<string | undefined>;
+}
+
+const failures = new Map<EdgeCode, EdgeFailure>();
+let clock: () => number = Date.now;
+let beforeEdge: ((edge: EdgeCode) => void | Promise<void>) | undefined;
+
+export function configureEdge(options: { now?: () => number; beforeEdge?: (edge: EdgeCode) => void | Promise<void> }) {
+  clock = options.now ?? Date.now;
+  beforeEdge = options.beforeEdge;
+}
+
+export function edgeFailures(): EdgeFailure[] {
+  return [...failures.values()].map((failure) => ({ ...failure }));
+}
+
+export function resetEdgeFailures() {
+  failures.clear();
+}
+
+function record(code: EdgeCode) {
+  let at = 0;
+  try {
+    at = clock();
+  } catch {
+    at = 0;
+  }
+  failures.set(code, { code, count: (failures.get(code)?.count ?? 0) + 1, lastAt: at });
+}
+
+function lost(edge: EdgeCode): Outcome<never> {
+  record(edge);
+  return { ok: false, code: edge };
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return typeof value === "object" && value !== null && "then" in value && typeof value.then === "function";
+}
+
+async function finish(options: HealerOptions, result: "idle" | { start(): void | Promise<void> }) {
+  if (result !== "idle") {
+    try {
+      await result.start();
+    } catch {
+      record("session.start");
+      return false;
+    }
+  }
+  try {
+    options.done();
+  } catch {
+    record("heal.timer");
+  }
+  return true;
+}
+
+function runWork<T>(edge: EdgeCode, work: () => T | Promise<T>): Promise<Outcome<T>> {
+  try {
+    return Promise.resolve(work()).then(
+      (value): Outcome<T> => ({ ok: true, value }),
+      () => lost(edge),
+    );
+  } catch {
+    return Promise.resolve(lost(edge));
+  }
+}
+
+export function guarded<T>(edge: EdgeCode, work: () => T | Promise<T>): Promise<Outcome<T>> {
+  try {
+    const gate = beforeEdge?.(edge);
+    if (isThenable(gate)) {
+      return Promise.resolve(gate).then(
+        () => runWork(edge, work),
+        () => lost(edge),
+      );
+    }
+    return runWork(edge, work);
+  } catch {
+    return Promise.resolve(lost(edge));
+  }
+}
+
+export async function quiet(work: () => unknown) {
+  try {
+    await work();
+  } catch {
+    return;
+  }
+}
+
+export function detach(edge: EdgeCode, work: () => unknown, fallback?: () => unknown): Promise<void> {
+  return guarded(edge, work).then(async (outcome) => {
+    if (!outcome.ok && fallback) await quiet(fallback);
+  });
+}
+
+export function after(
+  timers: TimerPort,
+  edge: EdgeCode,
+  delay: number,
+  work: () => unknown,
+  fallback?: () => unknown,
+): unknown {
+  try {
+    return timers.setTimeout(() => detach(edge, work, fallback), delay);
+  } catch {
+    record(edge);
+    return undefined;
+  }
+}
+
+export function cleanup(edge: EdgeCode, work: () => void) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      work();
+      return true;
+    } catch {
+      record(edge);
+    }
+  }
+  return false;
+}
+
+export function cancel(timers: TimerPort, handle: unknown) {
+  return handle === undefined || cleanup("heal.timer", () => timers.clearTimer(handle));
+}
+
+export function onAbort(signal: AbortSignal, edge: EdgeCode, work: () => unknown) {
+  if (signal.aborted) {
+    detach(edge, work);
+    return () => undefined;
+  }
+  const listener = () => detach(edge, work);
+  signal.addEventListener("abort", listener, { once: true });
+  return () => signal.removeEventListener("abort", listener);
+}
+
+export function handle<E, C>(
+  pi: { on(name: string, handler: (event: E, context: C) => unknown): void },
+  name: string,
+  edge: EdgeCode,
+  work: (event: E, context: C) => unknown,
+  fallback?: (event: E, context: C) => unknown,
+) {
+  pi.on(name, async (event, context) => {
+    const outcome = await guarded(edge, () => work(event, context));
+    if (!outcome.ok && fallback) await quiet(() => fallback(event, context));
+  });
+}
+
+export function cancelReader(reader: { cancel(): Promise<unknown> }, edge: EdgeCode = "look.cancel") {
+  detach(edge, () => reader.cancel());
+}
+
+export function watchFolder(
+  folder: string,
+  onEvent: (filename: unknown) => unknown,
+  onError: () => unknown,
+): fs.FSWatcher | undefined {
+  try {
+    const watcher = fs.watch(folder, { persistent: false }, (_event, filename) =>
+      detach("watch.event", () => onEvent(filename)),
+    );
+    watcher.on("error", () => detach("watch.error", onError));
+    return watcher;
+  } catch {
+    return undefined;
+  }
+}
+
+export function deliver(
+  port: DeliveryPort,
+  message: { customType: string; content: string; display: boolean },
+): boolean {
+  try {
+    port.sendMessage(message, { deliverAs: "aside", triggerTurn: true });
+    return true;
+  } catch {
+    record("deliver.aside");
+  }
+  try {
+    port.sendMessage(message, { deliverAs: "followUp", triggerTurn: true });
+    return true;
+  } catch {
+    record("deliver.followup");
+    return false;
+  }
+}
+
+export class Backoff {
+  private current: number;
+
+  constructor(
+    private readonly initialMs: number,
+    private readonly maximumMs: number,
+  ) {
+    this.current = initialMs;
+  }
+
+  next() {
+    const delay = this.current;
+    this.current = Math.min(this.maximumMs, Math.max(delay + 1, delay * 2));
+    return delay;
+  }
+
+  reset() {
+    this.current = this.initialMs;
+  }
+}
+
+export class Healer {
+  private readonly backoff: Backoff;
+  private generation = 0;
+  private running = false;
+  private attempting = false;
+  private sending = false;
+  private timer: unknown;
+  private downTimer: unknown;
+  private reportTimer: unknown;
+  private controller: AbortController | undefined;
+  private inFlight: Promise<void> = Promise.resolve();
+  private downSince: number | undefined;
+  private downSent = false;
+
+  constructor(private readonly options: HealerOptions) {
+    this.backoff = new Backoff(options.initialMs, options.maximumMs);
+  }
+
+  begin(failed = false) {
+    this.running = true;
+    if (failed) {
+      this.noteFailure();
+      this.schedule(this.backoff.next());
+      return Promise.resolve();
+    }
+    return this.runAttempt();
+  }
+
+  stop() {
+    this.running = false;
+    this.generation += 1;
+    const timer = this.clearTimer();
+    const outage = this.clearOutage();
+    this.controller?.abort();
+    if (!timer || !outage) throw new Error("file wake timer cleanup failed");
+  }
+
+  alive() {
+    return this.running;
+  }
+
+  settled() {
+    return this.inFlight;
+  }
+
+  private clearTimer() {
+    if (!cancel(this.options.timers, this.timer)) return false;
+    this.timer = undefined;
+    return true;
+  }
+
+  private clearOutage() {
+    let cleared = true;
+    if (cancel(this.options.timers, this.downTimer)) this.downTimer = undefined;
+    else cleared = false;
+    if (cancel(this.options.timers, this.reportTimer)) this.reportTimer = undefined;
+    else cleared = false;
+    this.downSince = undefined;
+    this.downSent = false;
+    return cleared;
+  }
+
+  private schedule(delay: number) {
+    if (!this.running) return;
+    if (!this.clearTimer()) return;
+    this.timer = after(
+      this.options.timers,
+      "heal.timer",
+      delay,
+      () => this.runAttempt(),
+      () => this.recoverTimer(),
+    );
+  }
+
+  private recoverTimer() {
+    this.timer = undefined;
+    if (!this.running || this.attempting) return;
+    this.noteFailure();
+    this.schedule(this.backoff.next());
+  }
+
+  private runAttempt() {
+    this.timer = undefined;
+    if (!this.running || this.attempting) return this.inFlight;
+    this.attempting = true;
+    const generation = this.generation;
+    const controller = new AbortController();
+    this.controller = controller;
+    const current = () => this.running && this.generation === generation && !controller.signal.aborted;
+    this.inFlight = this.settle(controller, current);
+    return this.inFlight;
+  }
+
+  private async settle(controller: AbortController, current: () => boolean) {
+    const outcome = await guarded("heal.timer", () => this.options.attempt({ signal: controller.signal, current }));
+    this.attempting = false;
+    if (this.controller === controller) this.controller = undefined;
+    const result: AttemptResult = outcome.ok ? outcome.value : "failed";
+    if (!current()) {
+      await guarded("heal.stale", async () => undefined);
+      return;
+    }
+    if (result === "failed") {
+      this.noteFailure();
+      this.schedule(this.backoff.next());
+      await this.resendDown();
+      return;
+    }
+    const completed = await finish(this.options, result);
+    if (!current()) {
+      await guarded("heal.stale", async () => undefined);
+      return;
+    }
+    if (!completed) {
+      this.noteFailure();
+      this.schedule(this.backoff.next());
+      await this.resendDown();
+      return;
+    }
+    this.running = false;
+    this.clearTimer();
+    const owed = this.downSent;
+    this.clearOutage();
+    if (result === "idle") return;
+    this.backoff.reset();
+    if (owed) await guarded("notice.recovery", () => this.sendRecovery());
+  }
+
+  private noteFailure() {
+    if (this.downSince !== undefined) return;
+    this.downSince = this.options.now();
+    this.downSent = false;
+    this.downTimer = after(this.options.timers, "notice.down", this.options.downAfterMs, () => {
+      this.downTimer = undefined;
+      return this.sendDown();
+    });
+    this.reportTimer = after(this.options.timers, "heal.timer", this.options.reportAfterMs, () => {
+      this.reportTimer = undefined;
+      return this.options.report();
+    });
+  }
+
+  private async resendDown() {
+    if (this.downSince === undefined || this.downSent) return;
+    if (this.options.now() - this.downSince < this.options.downAfterMs) return;
+    await guarded("notice.down", () => this.sendDown());
+  }
+
+  private async sendDown() {
+    const since = this.downSince;
+    if (!this.running || since === undefined || this.downSent || this.sending) return;
+    this.sending = true;
+    try {
+      const line = await this.options.downLine(since);
+      if (line === undefined || !this.running || this.downSince !== since || this.downSent) return;
+      if (this.options.announce(line)) this.downSent = true;
+    } finally {
+      this.sending = false;
+    }
+  }
+
+  private async sendRecovery() {
+    const line = await this.options.recoveryLine();
+    if (line !== undefined) this.options.announce(line);
+  }
+}

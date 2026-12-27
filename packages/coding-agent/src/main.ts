@@ -207,6 +207,7 @@ import {
 	cfgOmitThinking,
 	cfgPrewalkEnabled,
 	cfgPrewalkInto,
+	cfgRetryModelFallback,
 	cfgSessionMaxCost,
 	cfgSessionWarnCost,
 	cfgSessionWorktreeScope,
@@ -1930,6 +1931,18 @@ export async function runRootCommand(
 			exitWithError(`Error: ${message}`);
 		}
 
+		if (parsedArgs.oauthAccount) {
+			const { provider, credentialId } = parsedArgs.oauthAccount;
+			try {
+				await authStorage.credentials.revalidate();
+				authStorage.bindLaunchAccount(provider, credentialId);
+				cfgRetryModelFallback.override(settingsInstance, false);
+			} catch (error) {
+				authStorage.close();
+				exitWithError(error instanceof Error ? error.message : "--oauth-account unavailable");
+			}
+		}
+
 		// Runtime overrides (not persisted). `--auto-approve`/`--yolo` without `--approval-mode` sets yolo so
 		// setup-time checks see it too.
 		const approvalMode = parsedArgs.approvalMode || (parsedArgs.autoApprove ? "yolo" : undefined);
@@ -2239,7 +2252,8 @@ export async function runRootCommand(
 				authStorage,
 				modelRegistry,
 				hasUI: isInteractive || mode === "rpc-ui",
-				allowSessionModelFallback: isInteractive,
+				allowSessionModelFallback: isInteractive && !parsedArgs.oauthAccount,
+				disableModelFallback: Boolean(parsedArgs.oauthAccount),
 				settingsApproval: isInteractive,
 				tuiTranscript: isInteractive,
 				backgroundLifecycle: isInteractive ? "interactive" : "externalHost",
@@ -2589,6 +2603,24 @@ export async function runRootCommand(
 			);
 			if (rebuilt) scopedModels = rebuilt;
 		}
+		const startCatalogDependentWork = () => {
+			session.startHintCompression();
+			session.validateRetryFallbackChains();
+			// Discovered configured models join the scope once the tracked background refresh settles (#9220).
+			if (configuredScope.length > 0) {
+				rebuildScopedModelsInBackground(session, parsedArgs, modelRegistry, settingsInstance);
+			}
+			void startBackgroundModelDiscovery?.();
+		};
+		const startIdleDiscovery = isInteractive && hydrateDeferredModelCaches
+			? modelRegistry.prepareInteractiveDiscovery(() => session.model?.provider, async providers => {
+				try {
+					await hydrateDeferredModelCaches(providers);
+				} finally {
+					if (!session.isDisposed) startCatalogDependentWork();
+				}
+			}) : undefined;
+
 		// Interactive-only warmup runs after the live composer has had time to handle input; first-turn
 		// dependencies (deferred extensions and MCP) also start on demand.
 		const startDeferredStartupWork = (interactive: InteractiveMode): void => {
@@ -2604,24 +2636,8 @@ export async function runRootCommand(
 					.catch(error => logger.warn("Startup changelog failed", { error: String(error) }));
 			}
 			void session.loadDeferredExtensions();
-			const startCatalogDependentWork = () => {
-				session.startHintCompression();
-				session.validateRetryFallbackChains();
-				// Discovered configured models join the scope once the tracked background refresh settles (#9220).
-				if (configuredScope.length > 0) {
-					rebuildScopedModelsInBackground(session, parsedArgs, modelRegistry, settingsInstance);
-				}
-				void startBackgroundModelDiscovery?.();
-			};
-			if (hydrateDeferredModelCaches) {
-				modelRegistry.refreshInBackgroundAfterStartup(async () => {
-					try {
-						await hydrateDeferredModelCaches();
-					} finally {
-						if (!session.isDisposed) startCatalogDependentWork();
-					}
-				});
-			} else {
+			if (startIdleDiscovery) startIdleDiscovery();
+			else {
 				modelRegistry.refreshInBackground();
 				startCatalogDependentWork();
 			}

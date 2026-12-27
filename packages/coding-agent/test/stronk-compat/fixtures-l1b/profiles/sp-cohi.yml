@@ -1,0 +1,30 @@
+enabledModels:
+- anthropic/claude-opus-5-5
+- anthropic/claude-sonnet-5-5
+- anthropic/claude-haiku-4-5
+modelRoles:
+  default: anthropic/claude-opus-5-5:high
+  smol: anthropic/claude-sonnet-5-5:medium
+  slow: anthropic/claude-opus-5-5:xhigh
+  vision: anthropic/claude-sonnet-5-5:high
+  plan: anthropic/claude-opus-5-5:xhigh
+  planner: anthropic/claude-opus-5-5:xhigh
+  designer: anthropic/claude-opus-5-5:xhigh
+  commit: anthropic/claude-sonnet-5-5:high
+  tiny: anthropic/claude-haiku-4-5:high
+  task: anthropic/claude-opus-5-5:high
+  advisor: anthropic/claude-opus-5-5:high
+  memory: anthropic/claude-opus-5-5:high
+  widget: anthropic/claude-opus-5-5:high
+  judge: anthropic/claude-opus-5-5:high
+task:
+  agentModelOverrides:
+    planner: '@planner'
+    reviewer: anthropic/claude-opus-5-5:xhigh
+    security-reviewer: anthropic/claude-opus-5-5:xhigh
+    scout: anthropic/claude-sonnet-5-5:high
+    verifier: anthropic/claude-opus-5-5:high
+retry:
+  modelFallback: false
+advisor:
+  enabled: false

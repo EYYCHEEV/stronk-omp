@@ -95,6 +95,7 @@ function extensionSource(version: string): string {
 		register("late_tool");
 		await pi.setSessionName("${version}:" + pi.getFlag("hot-reload-flag"));
 	});
+	pi.on("session_ready", event => pi.appendEntry("ready-probe", ["${version}", event.sessionId]));
 	pi.events.on("reload-probe", () => pi.appendEntry("reload-probe", "${version}"));
 };`;
 }
@@ -135,6 +136,10 @@ test("reload rebinds live actions, flags and providers and replaces tools and su
 		{ type: "text", text: "custom" },
 	]);
 	expect(inlineStarts).toBe(2);
+	expect(sessionManager.getEntries().filter(e => e.type === "custom" && e.customType === "ready-probe")).toMatchObject([
+		{ data: ["v1", sessionManager.getSessionId()] },
+		{ data: ["v2", sessionManager.getSessionId()] },
+	]);
 	expect(runner.getRegisteredCommands().map(command => command.name)).toContain("autoresearch");
 	eventBus.emit("reload-probe", null);
 	expect(

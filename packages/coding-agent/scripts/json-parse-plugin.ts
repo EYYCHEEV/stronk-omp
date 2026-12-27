@@ -1,4 +1,5 @@
 import type { BunPlugin } from "bun";
+import { registerCatalogFrames } from "./catalog-frames-plugin";
 
 /** Assets below this size stay object literals. */
 const DEFAULT_MIN_BYTES = 256 * 1024;
@@ -17,6 +18,7 @@ export function createJsonParsePlugin(minBytes: number = DEFAULT_MIN_BYTES): Bun
 		name: "omp-json-parse-asset",
 		target: "bun",
 		setup(build) {
+			registerCatalogFrames(build);
 			build.onResolve({ filter: /^omp-json-asset:/ }, ({ path }) => ({
 				path: `${path.slice("omp-json-asset:".length)}.zst`,
 				namespace: "omp-json-asset",

@@ -1,0 +1,178 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/index.ts b/packages/coding-agent/src/extensibility/extensions/index.ts
+index 428d5e1e2dad3b817c2eb03d65be17f3a17bd974..b1b48ae7956baead8a87c09278b68bad74fc9e0b 100644
+--- a/packages/coding-agent/src/extensibility/extensions/index.ts
++++ b/packages/coding-agent/src/extensibility/extensions/index.ts
+@@ -9,6 +9,7 @@ export {
+ 	discoverExtensionPaths,
+ 	ExtensionRuntimeNotInitializedError,
+ 	extensionToolSourceInfo,
++	disposeLoadedExtensions,
+ 	loadExtensionFromFactory,
+ 	loadExtensions,
+ } from "./loader";
+diff --git a/packages/coding-agent/src/extensibility/shared-events.ts b/packages/coding-agent/src/extensibility/shared-events.ts
+index a7fd882b81a100afc394bab55fdd4c05df9c9a09..a241ee362c35676c8213091302597b9f44d9c74b 100644
+--- a/packages/coding-agent/src/extensibility/shared-events.ts
++++ b/packages/coding-agent/src/extensibility/shared-events.ts
+@@ -33,6 +33,11 @@ import type { WriteToolDetails } from "../tools/details/write";
+ // ============================================================================
+ 
+ /** Fired on initial session load */
++export interface SessionReadyEvent {
++	type: "session_ready";
++	sessionId: string;
++}
++
+ export interface SessionStartEvent {
+ 	type: "session_start";
+ }
+@@ -191,6 +196,7 @@ export interface GoalUpdatedEvent {
+ }
+ 
+ export type SessionEvent =
++	| SessionReadyEvent
+ 	| SessionStartEvent
+ 	| SessionBeforeSwitchEvent
+ 	| SessionSwitchEvent
+@@ -259,6 +265,21 @@ export interface AgentStartEvent {
+ 	type: "agent_start";
+ }
+ 
++export type AgentActivityState = "running" | "waiting_for_human" | "settled";
++export type AgentActivityOutcome = "completed" | "interrupted" | "error";
++
++/**
++ * Fired for the user-visible lifecycle of one root prompt. Unlike the raw
++ * agent_start/agent_end pair, continuation and retry loops do not create new
++ * activity runs.
++ */
++export interface AgentActivityStateEvent {
++	type: "agent_activity_state";
++	runId: string;
++	state: AgentActivityState;
++	outcome?: AgentActivityOutcome;
++}
++
+ /** Fired when an agent loop ends */
+ export interface AgentEndEvent {
+ 	type: "agent_end";
+diff --git a/packages/coding-agent/src/modes/interactive/status-line.ts b/packages/coding-agent/src/modes/interactive/status-line.ts
+index e6a0a3d39facc926d67e3fe502d63b747adf7ffb..2522c66313a94af634a3535afce5f1b752326897 100644
+--- a/packages/coding-agent/src/modes/interactive/status-line.ts
++++ b/packages/coding-agent/src/modes/interactive/status-line.ts
+@@ -20,6 +20,7 @@
+  * snapshot reads; {@link SessionStatusLine.refresh} does the same for changes
+  * that emit no event (a model switch through the API, a settings edit).
+  */
++import type { ExtensionStatusSegmentDefinition } from "../../extensibility/extensions/types";
+ import * as os from "node:os";
+ import * as path from "node:path";
+ import type { UsageReport } from "@oh-my-pi/pi-ai";
+@@ -137,6 +138,7 @@ export class SessionStatusLine implements StatusLineModel {
+ 	readonly #clock = signal(Date.now());
+ 	readonly #saved: Signal<StatusLineSettings>;
+ 	readonly #preview = signal<Partial<StatusLineSettings> | undefined>(undefined);
++	readonly #extensionSegments = new Map<string, ExtensionStatusSegmentDefinition>();
+ 	readonly #hooks = signal<ReadonlyMap<string, string>>(new Map());
+ 	readonly #awaiting = signal(false);
+ 	readonly #collab = signal<CollabStatus | null>(null);
+@@ -466,6 +468,14 @@ export class SessionStatusLine implements StatusLineModel {
+ 		return meter;
+ 	}
+ 
++	registerExtensionSegment(key: string, definition: ExtensionStatusSegmentDefinition): () => void {
++		this.#extensionSegments.set(key, definition);
++		this.refresh();
++		return () => {
++			if (this.#extensionSegments.get(key) === definition) { this.#extensionSegments.delete(key); this.refresh(); }
++		};
++	}
++
+ 	setHookStatus(key: string, text: string | undefined): void {
+ 		const next = new Map(this.#hooks.peek());
+ 		if (text === undefined) next.delete(key);
+@@ -833,6 +843,7 @@ export class SessionStatusLine implements StatusLineModel {
+ 				? { treePosition: this.#treePosition() }
+ 				: {}),
+ 			...(this.#quota() ? { quota: this.#quota() } : {}),
++			...(this.#extensionSegments.size ? { extensionSegments: [...this.#extensionSegments.values()] } : {}),
+ 			hooks: [...this.#hooks()].sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text),
+ 		};
+ 	}
+diff --git a/packages/coding-agent/src/modes/types.ts b/packages/coding-agent/src/modes/types.ts
+index 0d62c7a82fd39d11c5d23b6f835c8d82cacb87fd..e29c271e30fd34cbdc611ec9798e28d413cfcdc5 100644
+--- a/packages/coding-agent/src/modes/types.ts
++++ b/packages/coding-agent/src/modes/types.ts
+@@ -207,6 +207,7 @@ export interface StatusLineView {
+  * draw, recomputed from the viewed session, settings, git and quota reads.
+  */
+ export interface StatusLineModel extends StatusLineView {
++	registerExtensionSegment?(key: string, definition: import("../extensibility/extensions/types").ExtensionStatusSegmentDefinition): () => void;
+ 	/** Re-read session-derived facts now (usage, model, context, modes). Replaces `statusLine.invalidate()`. */
+ 	refresh(): void;
+ 	/** Re-read the git/jj facts too: a user `!`/`$` command may have moved HEAD or edited the tree. */
+diff --git a/packages/coding-agent/src/session/messages.ts b/packages/coding-agent/src/session/messages.ts
+index 464055eaaaa527f4a535e27c4aed66e3e933f2d7..6d9d258ecc4ef4c95114c752749bffaded34c207 100644
+--- a/packages/coding-agent/src/session/messages.ts
++++ b/packages/coding-agent/src/session/messages.ts
+@@ -1772,3 +1772,26 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
+ 	});
+ 	return out;
+ }
++
++export type MessageAdmission =
++	| { sessionId: string; admitted: true; location: "queue" | "context"; deliverAs: CustomMessageDelivery }
++	| {
++			sessionId: string;
++			admitted: false;
++			reason:
++				| "admission-failed"
++				| "runtime-requirement"
++				| "session-changed"
++				| "session-transition"
++				| "session-disposed"
++				| "turn-not-started";
++	  };
++
++export type CustomMessageDelivery = "steer" | "followUp" | "nextTurn" | "aside";
++
++export interface CustomMessageOptions {
++	triggerTurn?: boolean;
++	deliverAs?: CustomMessageDelivery;
++	queueChipText?: string;
++	acceptTerminalEmptyStop?: boolean;
++}
+diff --git a/packages/coding-agent/src/ui/status/facts.ts b/packages/coding-agent/src/ui/status/facts.ts
+index 027b0ec90d7183122508138c2143aa175d4045d2..cfd61f125f5a9025f5ec5d88535d6586a885744e 100644
+--- a/packages/coding-agent/src/ui/status/facts.ts
++++ b/packages/coding-agent/src/ui/status/facts.ts
+@@ -214,6 +214,7 @@ export interface StatusFacts {
+ 	readonly quota?: StatusQuota;
+ 	readonly promptCache?: PromptCacheStatus;
+ 	/** Extension statuses, ordered by key. */
++	readonly extensionSegments?: readonly import("../../extensibility/extensions/types").ExtensionStatusSegmentDefinition[];
+ 	readonly hooks: readonly string[];
+ }
+ 
+diff --git a/packages/coding-agent/src/ui/status/status-line.tsx b/packages/coding-agent/src/ui/status/status-line.tsx
+index d446bb2c2e1aa2c640b64740ef25b4b4a5d9491e..4bf4f8b8863ab7621d1b02edd6d35aae9733531a 100644
+--- a/packages/coding-agent/src/ui/status/status-line.tsx
++++ b/packages/coding-agent/src/ui/status/status-line.tsx
+@@ -148,6 +148,17 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
+ 			...view,
+ 		});
+ 	});
++	for (const def of facts.extensionSegments ?? []) {
++		const text = sanitizeStatusText(def.render() ?? "");
++		if (!text) continue;
++		const anchor = def.placement.afterBuiltin;
++		const at = out.findLastIndex(seg => seg.key === anchor || seg.key.startsWith(`extension:${anchor}:`));
++		const side = out[at]?.side ?? (effective.leftSegments.some(id => id === anchor) ? "left" : "right");
++		const end = side === "left" ? out.findIndex(seg => seg.side === "right") : -1;
++		const piece = { t: text, s: def.color };
++		out.splice(at >= 0 ? at + 1 : end >= 0 ? end : out.length, 0,
++			{ key: `extension:${anchor}:${def.id}`, side, priority: out[at]?.priority ?? 0, spans: [piece], look: { pieces: [piece] } });
++	}
+ 	return out;
+ }
+ 

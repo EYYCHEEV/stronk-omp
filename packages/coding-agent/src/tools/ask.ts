@@ -487,6 +487,7 @@ async function askFieldByField(
 /** Asks the user to fill in one HTML form and returns the submitted form data. */
 export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, FileTouchingTool {
 	readonly name = "ask";
+	readonly compactDescription = "One labeled HTML form; name controls, group options, preselect defaults. No scripts, styles, buttons or manual Other.";
 	readonly approval = "read" as const;
 	/** Touches no file: later edits run while the user answers. */
 	touchedFiles(): readonly string[] {

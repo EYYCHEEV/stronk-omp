@@ -1,6 +1,5 @@
 import type { Settings } from "../config/settings";
 import { clearClaudePluginRootsCache } from "../discovery/helpers";
-import { memoryBeforeCwdMove, rebindMemoryBackendForCwd } from "../hindsight/backend";
 import { discoverTitleSystemPromptFile, resolvePromptInput } from "../system-prompt";
 import type { AgentSession } from "./agent-session";
 
@@ -35,6 +34,7 @@ export async function rescopeSessionToCwd(
 ): Promise<string | undefined> {
 	let memoryWarning: string | undefined;
 	if (settings) {
+		const { memoryBeforeCwdMove, rebindMemoryBackendForCwd } = await import("../hindsight/backend");
 		// A forward move reads memory before the reload, whose memory scope hooks can already tear the running
 		// backend down. A return reads none: what runs now is the rejected destination's.
 		const memoryBefore = options?.restore ? undefined : await memoryBeforeCwdMove(session);

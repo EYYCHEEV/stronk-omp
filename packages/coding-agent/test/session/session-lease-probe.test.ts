@@ -112,18 +112,25 @@ for await (const _ of console) answer();`,
  * the first line on its stdin runs that timer and then `act` at once, while the enrollment is unanswered, and
  * the second line releases the lease `act` put in `lease`. It prints a word after each step.
  */
-async function offlineRealm(id: string, dir: TempDir, act: string) {
+async function offlineRealm(
+	id: string,
+	dir: TempDir,
+	act: string,
+	setup = "const release = storage.claimSession(id, file, { draftCwd: cwd });",
+) {
 	const child = Bun.spawn(
 		[
 			process.execPath,
 			"-e",
 			`
+import assert from "node:assert/strict";
 import { FileSessionStorage, tryAcquireSessionLease } from ${JSON.stringify(STORAGE)};
 const [id, file, cwd] = process.argv.slice(-3);
 const setInterval = globalThis.setInterval;
 let enroll, lease;
 globalThis.setInterval = (run, ms) => ms === 500 ? ((enroll = run), setInterval(() => {}, 60_000)) : setInterval(run, ms);
-const release = new FileSessionStorage().claimSession(id, file, { draftCwd: cwd });
+const storage = new FileSessionStorage();
+${setup}
 process.stdout.write("offline");
 const lines = console[Symbol.asyncIterator]();
 await lines.next();
@@ -143,7 +150,11 @@ await lines.next();`,
 		{ env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
 	);
 	const output = child.stdout.getReader();
-	const next = async () => new TextDecoder().decode((await output.read()).value);
+	const next = async () => {
+		const { done, value } = await output.read();
+		if (done) throw new Error(`Offline realm exited: ${await new Response(child.stderr).text()}`);
+		return new TextDecoder().decode(value);
+	};
 	expect(await next()).toBe("offline");
 	return {
 		step: () => {
@@ -264,23 +275,97 @@ describe("session lease bridge", () => {
 		expect(await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params)).toEqual([false]);
 	}, 30_000);
 
-	it("stops the next claim when an enrollment on its way is refused", async () => {
+	it("fences a refused offline journal and its open descriptor without blocking another session", async () => {
 		await using daemon = await IsolatedDaemon.create();
 		using dir = TempDir.createSync("omp-lease-refused-");
 		const id = Bun.randomUUIDv7();
 		await using realm = await offlineRealm(
 			id,
 			dir,
-			`try { lease = tryAcquireSessionLease("other"); } catch (error) {
-	if (!error.message.includes("Another writer holds")) throw error;
-}`,
+			`assert.throws(() => writer.appendSync("lost"), /Another writer holds/);
+lease = tryAcquireSessionLease("other");
+assert.equal(storage.claimSession(id, file), null);
+assert.throws(() => storage.updateSessionOwner(id, file, { draftCwd: cwd, draftDirectories: [] }), /Another writer holds/);
+await assert.rejects(writer.close(), /Another writer holds/);
+assert.throws(() => storage.writeTextSync(file, "lost"), /Another writer holds/);
+storage.writeTextSync(cwd + "/other.jsonl", "safe");`,
+			`storage.claimSession(id, file, { managed: true });
+const writer = storage.openWriter(file, { managed: true });
+writer.appendSync("original");`,
 		);
 		const peer = await daemonClient();
 		daemon.track(peer.welcome.daemon.pid);
 		// Another process claimed the session before the realm reached the daemon.
 		const claim = { profile: getSessionsDir(), key: `session:${id}` };
 		expect(await peer.call<boolean>(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
-		expect(await realm.step()).toBe("refused");
+		expect(await realm.step()).toBe("held");
+		expect(await Bun.file(dir.join("draft.jsonl")).text()).toBe("original");
+		expect(await Bun.file(dir.join("other.jsonl")).text()).toBe("safe");
+		const probe = { profile: claim.profile, ids: [id, "other"] };
+		expect(await peer.call(SESSION_LEASES_KIND, "probe", probe)).toEqual([true, true]);
+		expect(await realm.step()).toBe("released");
+		expect(await peer.call(SESSION_LEASES_KIND, "probe", probe)).toEqual([true, false]);
+	}, 30_000);
+
+	it("still blocks unrelated journal writes when a project move fences offline enrollment", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-fenced-");
+		await using realm = await offlineRealm(
+			Bun.randomUUIDv7(),
+			dir,
+			`assert.throws(() => storage.writeTextSync(cwd + "/other.jsonl", "lost"), /project move/);`,
+		);
+		const peer = await daemonClient();
+		daemon.track(peer.welcome.daemon.pid);
+		const { token } = await peer.call<{ token: string }>(SESSION_LEASES_KIND, "beginMove", {
+			profile: getSessionsDir(),
+		});
+		try {
+			expect(await realm.step()).toBe("refused");
+			expect(await Bun.file(dir.join("other.jsonl")).exists()).toBe(false);
+		} finally {
+			await peer.call(SESSION_LEASES_KIND, "endMove", { token });
+		}
+	}, 30_000);
+
+	it("continues a manager that lost offline ownership in a sibling and saves a fresh child", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-sibling-");
+		const id = Bun.randomUUIDv7();
+		const manager = path.join(import.meta.dir, "../../src/session/session-manager.ts");
+		await using realm = await offlineRealm(
+			id,
+			dir,
+			`assert.equal(parent.isOwnedElsewhere(), true);
+const child = SessionManager.create(cwd, cwd, storage);
+await child.ensureOnDisk();
+child.appendMessage({ role: "user", content: "child turn", timestamp: Date.now() });
+await child.close();
+parent.appendMessage({ role: "user", content: "continued turn", timestamp: Date.now() });
+await parent.close();
+assert.equal(parent.getHeader().continuationOf, id);
+lease = tryAcquireSessionLease(child.getSessionId());`,
+			`import { SessionManager } from ${JSON.stringify(manager)};
+const parent = SessionManager.create(cwd, cwd, storage, { sessionId: id });
+await parent.ensureOnDisk();
+parent.appendMessage({ role: "user", content: "original turn", timestamp: Date.now() });
+await parent.flush();`,
+		);
+		const original = dir.join(fs.readdirSync(dir.path()).find(name => name.endsWith(`_${id}.jsonl`))!);
+		const before = await Bun.file(original).text();
+		const peer = await daemonClient();
+		daemon.track(peer.welcome.daemon.pid);
+		const claim = { profile: getSessionsDir(), key: `session:${id}` };
+		expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+		expect(await realm.step()).toBe("held");
+		expect(await Bun.file(original).text()).toBe(before);
+		const journals = fs
+			.readdirSync(dir.path())
+			.filter(name => name.endsWith(".jsonl") && dir.join(name) !== original);
+		const turns = await Promise.all(journals.map(name => Bun.file(dir.join(name)).text()));
+		expect(turns).toHaveLength(2);
+		expect(turns.some(text => text.includes("child turn") && !text.includes("original turn"))).toBe(true);
+		expect(turns.some(text => text.includes("continued turn") && text.includes("original turn"))).toBe(true);
 	}, 30_000);
 
 	it("keeps same-realm claims refcounted but takes no cross-process lock offline", async () => {

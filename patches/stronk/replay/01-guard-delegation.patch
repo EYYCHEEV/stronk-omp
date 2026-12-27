@@ -1,0 +1,93 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/runner.ts b/packages/coding-agent/src/extensibility/extensions/runner.ts
+index d0d1f4d0fdf0e706a4da4147dea7859a5d9038db..8cc8f5f5f5cc6dd3ca0350bfef4517238807d1ce 100644
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -55,6 +55,7 @@ import {
+ import { ManagedTimers } from "./managed-timers";
+ import { createExtensionModelQuery } from "./model-api";
+ import { trackUserWaits, type UserWaitTracker } from "./user-wait";
++import { ExtensionToolWrapper } from "./wrapper";
+ import type { ComposerShapeDefinition } from "@oh-my-pi/pi-tui/overlays/composer-shape-registry";
+ import { extensionLinkClicksAvailable } from "@oh-my-pi/pi-tui/render/extension-links";
+ import {
+@@ -921,14 +922,6 @@ export class ExtensionRunner {
+ 		return this.#nativeToolResolver?.(name)?.tool.delegationGuidance ?? "";
+ 	}
+ 
+-	/**
+-	 * Run the native built-in of `name` with `params` and return its result — the delegation target
+-	 * of a same-tool `ctx.invokeTool`. Calls the unwrapped native `execute` directly with the loop's
+-	 * ordinary tool context, so it inherits the caller's already-granted approval (the caller is the
+-	 * same tool) rather than re-running the gate. `depth` guards a wrapper that recurses into itself;
+-	 * it is per call chain (threaded from the caller), not session-global, so concurrent independent
+-	 * delegations do not interfere.
+-	 */
+ 	async invokeNativeTool<TDetails = unknown>(
+ 		name: string,
+ 		params: Record<string, unknown>,
+@@ -953,12 +946,13 @@ export class ExtensionRunner {
+ 			throw new Error(`invokeTool: delegation depth exceeded 8 (recursive invokeTool for "${name}"?)`);
+ 		}
+ 		const toolCallId = options?.toolCallId ?? `invoke-${name}-${Date.now().toString(36)}-${depth}`;
+-		return (await resolved.tool.execute(
++		const { xdevPolicyKey: _outerApproval, ...context } = options?.callerContext ?? resolved.makeContext();
++		return (await new ExtensionToolWrapper(resolved.tool, this).execute(
+ 			toolCallId,
+ 			params as never,
+ 			options?.signal,
+ 			options?.onUpdate as never,
+-			options?.callerContext ?? resolved.makeContext(),
++			context,
+ 		)) as AgentToolResult<TDetails>;
+ 	}
+ 
+diff --git a/packages/coding-agent/src/extensibility/extensions/types.ts b/packages/coding-agent/src/extensibility/extensions/types.ts
+index 4060dc55fe0c52c61b68b079a2f6332266ad8335..17fcafa254d3858af4d165963f07f2413c812791 100644
+--- a/packages/coding-agent/src/extensibility/extensions/types.ts
++++ b/packages/coding-agent/src/extensibility/extensions/types.ts
+@@ -925,17 +925,6 @@ export interface ExtensionContext {
+ 	 * must stay in the ordinary tool result.
+ 	 */
+ 	addAdditionalContext?(context: string): void;
+-	/**
+-	 * Run the NATIVE built-in implementation of the tool this handler re-registered, with `params`,
+-	 * and return its result. Lets a tool that re-registers a built-in (e.g. wrapping `write` to add
+-	 * logging or a policy check) delegate to the original instead of reimplementing it — the native
+-	 * tool performs its own side effects and internal bookkeeping.
+-	 *
+-	 * Delegation is same-tool only: it invokes the built-in of the SAME name as the registering tool,
+-	 * never an arbitrary target, so it cannot escalate past the approval already granted for this
+-	 * call. Present only when a native built-in of that name exists (undefined otherwise, e.g. for a
+-	 * net-new tool that shadows no built-in). Recursion is depth-guarded per call chain.
+-	 */
+ 	invokeTool?<TDetails = unknown>(
+ 		params: Record<string, unknown>,
+ 		options?: { signal?: AbortSignal; onUpdate?: AgentToolUpdateCallback<TDetails> },
+diff --git a/packages/coding-agent/src/sdk.ts b/packages/coding-agent/src/sdk.ts
+index 19dd41b8e7242b3e3f5327bf7b7902b7c885dd3c..f6337f2de1d13a5a70e94ea18e8115eae5299006 100644
+--- a/packages/coding-agent/src/sdk.ts
++++ b/packages/coding-agent/src/sdk.ts
+@@ -4346,13 +4346,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			setActiveToolNames(snapshot);
+ 			toolContextStore.setToolNames(snapshot);
+ 		};
+-		// Native built-in implementations backing same-tool `ctx.invokeTool`, so a tool that
+-		// re-registers a built-in (e.g. wrapping `write`) can delegate to the original — reaching the
+-		// unwrapped native execute, which inherits the caller's already-granted approval rather than
+-		// re-running the gate. Seeded from the xdev registry when present (it retains discoverable
+-		// built-ins like `browser` that xdev partitioning removes from the active tool array), else
+-		// from the built-in registry; captured before the ExtensionToolWrapper pass so the natives
+-		// stay unwrapped. The extension runner exposes it to re-registered tools via createContext.
+ 		const nativeToolsByName = new Map<string, Tool>(toolSession.xdev?.tools ?? undefined);
+ 
+ 		const registeredTools =
+@@ -4404,9 +4397,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 
+ 		// All built-in tools are active (conditional tools like git/ask return null from factory if disabled)
+ 		const builtInRegistryToolNames = toolSession.xdev?.builtInNames ?? new Set(toolRegistry.keys());
+-		// Capture the native built-in implementations before extension re-registration replaces registry
+-		// entries and before the ExtensionToolWrapper pass below, so `ctx.invokeTool` reaches the
+-		// unwrapped native execute (inheriting the caller's already-granted approval, not re-gating).
+ 		for (const [name, tool] of toolRegistry) {
+ 			nativeToolsByName.set(name, tool);
+ 		}

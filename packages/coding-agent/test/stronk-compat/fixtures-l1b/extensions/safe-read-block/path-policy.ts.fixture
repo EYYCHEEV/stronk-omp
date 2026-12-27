@@ -1,0 +1,305 @@
+import { constants } from "node:fs";
+import { access, lstat, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import policy from "./path-policy.json" with { type: "json" };
+
+type CanonicalResult =
+  | { path: string; unsafe: false }
+  | { unsafe: true };
+type PathCandidate =
+  | { kind: "filesystem"; path: string }
+  | { kind: "url"; path: string; supported: boolean }
+  | { kind: "unsafe" };
+
+function stringArray(value: unknown): value is string[] {
+  return Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((item) => typeof item === "string" && item.length > 0);
+}
+
+function validatePolicy(): void {
+  if (
+    policy.version !== 1 ||
+    typeof policy.fixedReason !== "string" ||
+    policy.fixedReason.length === 0 ||
+    !stringArray(policy.protectedDirectorySegments) ||
+    !stringArray(policy.protectedBasenames) ||
+    !Array.isArray(policy.protectedSuffixes) ||
+    !policy.protectedSuffixes.every(stringArray) ||
+    !stringArray(policy.backupDirectories) ||
+    !stringArray(policy.backupSuffixes)
+  ) {
+    throw new Error("invalid safe-read path policy");
+  }
+}
+
+validatePolicy();
+
+export const BLOCK_REASON = policy.fixedReason;
+
+const backupDirectoryByName = Object.fromEntries(
+  policy.backupDirectories.map((name) => [name.toLowerCase(), true]),
+) as Record<string, true>;
+const backupSuffixes = policy.backupSuffixes
+  .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  .join("|");
+const backupSuffixPattern = new RegExp(
+  `^(?:[._~-](?:${backupSuffixes}|20\\d{2}(?:[-_.]?\\d{2}){1,5}))+$`,
+  "i",
+);
+const dateDirectoryPattern = /^20\d{2}(?:[-_.]?\d{2}){1,5}$/;
+const readSelectorPattern = /:(?:(?:raw|img|conflicts)|(?:-?\d+(?:(?:-\d*)|(?:\+\d+))?)(?:,(?:-?\d+(?:(?:-\d*)|(?:\+\d+))?))*)$/;
+const hierarchicalUrlPattern = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+const supportedUrlSchemeByName: Record<string, true> = {
+  agent: true,
+  artifact: true,
+  cfg: true,
+  conflict: true,
+  history: true,
+  http: true,
+  https: true,
+  issue: true,
+  local: true,
+  mcp: true,
+  omp: true,
+  op: true,
+  pr: true,
+  proc: true,
+  sftp: true,
+  skill: true,
+  ssh: true,
+  xd: true,
+};
+
+function stripReadSelectors(value: string): string {
+  let current = value;
+  while (readSelectorPattern.test(current)) current = current.replace(readSelectorPattern, "");
+  return current;
+}
+
+function unwrapPathAlias(raw: string, home: string): PathCandidate {
+  let value = raw.trim();
+  if (value.length >= 2 && (value[0] === "\"" || value[0] === "'") && value.at(-1) === value[0]) {
+    value = value.slice(1, -1);
+  }
+  value = stripReadSelectors(value);
+
+  if (
+    value.startsWith("@") &&
+    (
+      /^@(?:\/|~(?:\/|$)|\.{1,2}\/)/.test(value) ||
+      hierarchicalUrlPattern.test(value.slice(1))
+    )
+  ) {
+    value = value.slice(1);
+  }
+  if (
+    value.startsWith(":") &&
+    (
+      /^:(?:\/|~(?:\/|$)|\.{1,2}\/)/.test(value) ||
+      hierarchicalUrlPattern.test(value.slice(1))
+    )
+  ) {
+    value = value.slice(1);
+  }
+
+  if (hierarchicalUrlPattern.test(value)) {
+    try {
+      const parsed = new URL(value);
+      const scheme = parsed.protocol.slice(0, -1).toLowerCase();
+      if (scheme === "file") {
+        return { kind: "filesystem", path: fileURLToPath(parsed) };
+      }
+
+      const pathname = decodeURIComponent(parsed.pathname);
+      if (pathname.includes("\0")) return { kind: "unsafe" };
+      return {
+        kind: "url",
+        path: pathname,
+        supported: supportedUrlSchemeByName[scheme] === true,
+      };
+    } catch {
+      return { kind: "unsafe" };
+    }
+  }
+  if (value === "~") return { kind: "filesystem", path: home };
+  if (value.startsWith("~/")) {
+    return { kind: "filesystem", path: resolve(home, value.slice(2)) };
+  }
+  return { kind: "filesystem", path: value };
+}
+
+function withoutBackupDirectories(segments: string[]): string[] {
+  const filtered: string[] = [];
+  let removedBackupDirectory = false;
+  for (const segment of segments) {
+    if (backupDirectoryByName[segment.toLowerCase()]) {
+      removedBackupDirectory = true;
+      continue;
+    }
+    if (removedBackupDirectory && dateDirectoryPattern.test(segment)) {
+      removedBackupDirectory = false;
+      continue;
+    }
+    removedBackupDirectory = false;
+    filtered.push(segment);
+  }
+  return filtered;
+}
+
+function isSameOrBackup(name: string, protectedName: string): boolean {
+  if (name === protectedName) return true;
+  if (!name.startsWith(protectedName)) return false;
+  const suffix = name.slice(protectedName.length);
+  return suffix === "~" || backupSuffixPattern.test(suffix);
+}
+
+function matchesSuffix(segments: string[], suffix: string[]): boolean {
+  if (segments.length < suffix.length) return false;
+  const offset = segments.length - suffix.length;
+  for (let index = 0; index < suffix.length - 1; index += 1) {
+    if (segments[offset + index] !== suffix[index]) return false;
+  }
+  return isSameOrBackup(segments.at(-1) ?? "", suffix.at(-1) ?? "");
+}
+
+function pathMatchesPolicy(absolutePath: string): boolean {
+  const requestedSegments = absolutePath.split(sep).filter((segment) => segment.length > 0);
+  const requestedName = requestedSegments.at(-1) ?? "";
+  if (
+    requestedSegments[0] === "proc" &&
+    requestedSegments.length >= 3 &&
+    /[*?[\]{}]/.test(requestedName) &&
+    new Bun.Glob(requestedName).match("environ")
+  ) return true;
+  const variants = [requestedSegments, withoutBackupDirectories(requestedSegments)];
+
+  for (const segments of variants) {
+    if (
+      segments.some((segment) =>
+        policy.protectedDirectorySegments.some((protectedName) =>
+          isSameOrBackup(segment, protectedName),
+        ),
+      )
+    ) {
+      return true;
+    }
+
+    const name = segments.at(-1) ?? "";
+    if (/(?:^|.+)\.env(?:$|[._~-])/.test(name)) return true;
+    if (policy.protectedBasenames.some((protectedName) => isSameOrBackup(name, protectedName))) return true;
+    if (policy.protectedSuffixes.some((suffix) => matchesSuffix(segments, suffix))) return true;
+  }
+  return false;
+}
+
+function missingPath(error: unknown): boolean {
+  if (typeof error !== "object" || error === null || !("code" in error)) return false;
+  return error.code === "ENOENT" || error.code === "ENOTDIR";
+}
+
+function permissionDenied(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === "EACCES"
+  );
+}
+
+async function mutableByCurrentUser(absolutePath: string): Promise<boolean> {
+  if (typeof process.getuid !== "function") return true;
+  const uid = process.getuid();
+  if (uid === 0) return true;
+
+  let cursor = absolutePath;
+  while (true) {
+    try {
+      if ((await lstat(cursor)).uid === uid) return true;
+    } catch {
+      return true;
+    }
+
+    try {
+      await access(cursor, constants.W_OK | constants.X_OK);
+      return true;
+    } catch (error) {
+      if (!permissionDenied(error)) return true;
+    }
+
+    const parent = dirname(cursor);
+    if (parent === cursor) return false;
+    cursor = parent;
+  }
+}
+
+async function canonicalPath(
+  absolutePath: string,
+  allowInaccessibleParent: boolean,
+): Promise<CanonicalResult> {
+  let cursor = absolutePath;
+  const remainder: string[] = [];
+  let crossedInaccessibleParent = false;
+
+  while (true) {
+    try {
+      const canonical = await realpath(cursor);
+      if (crossedInaccessibleParent && await mutableByCurrentUser(cursor)) {
+        return { unsafe: true };
+      }
+      return { path: resolve(canonical, ...remainder), unsafe: false };
+    } catch (realpathError) {
+      try {
+        await lstat(cursor);
+        return { unsafe: true };
+      } catch (lstatError) {
+        const missingOverlongLinuxName =
+          process.platform === "linux" &&
+          typeof lstatError === "object" &&
+          lstatError !== null &&
+          "code" in lstatError &&
+          lstatError.code === "ENAMETOOLONG" &&
+          cursor.split(sep).some((piece) => Buffer.byteLength(piece, "utf8") > 255);
+        const inaccessibleParent = allowInaccessibleParent && permissionDenied(lstatError);
+        if (inaccessibleParent) crossedInaccessibleParent = true;
+        if (!missingPath(lstatError) && !missingOverlongLinuxName && !inaccessibleParent) {
+          return { unsafe: true };
+        }
+      }
+
+      const parent = dirname(cursor);
+      if (parent === cursor) return missingPath(realpathError)
+        ? { path: absolutePath, unsafe: false }
+        : { unsafe: true };
+      remainder.unshift(basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+export async function isProtectedPath(
+  rawPath: string,
+  cwd: string,
+  home: string = homedir(),
+  allowInaccessibleParent: boolean = false,
+): Promise<boolean> {
+  const candidate = unwrapPathAlias(rawPath, home);
+  if (candidate.kind === "unsafe") return true;
+  if (candidate.kind === "url") {
+    if (!candidate.supported) return true;
+    return pathMatchesPolicy(resolve("/", candidate.path));
+  }
+  if (candidate.path.length === 0) return false;
+
+  const requested = isAbsolute(candidate.path)
+    ? resolve(candidate.path)
+    : resolve(cwd, candidate.path);
+  if (pathMatchesPolicy(requested)) return true;
+
+  const canonical = await canonicalPath(requested, allowInaccessibleParent);
+  if (canonical.unsafe) return true;
+  return pathMatchesPolicy(canonical.path);
+}

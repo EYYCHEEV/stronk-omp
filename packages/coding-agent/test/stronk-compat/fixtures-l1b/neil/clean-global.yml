@@ -1,0 +1,12 @@
+enabledModels:
+- openai-codex/gpt-6.2-sol
+modelRoles:
+  default: openai-codex/gpt-6.2-sol:xhigh
+  advisor: '@default'
+  planner: '@default'
+retry:
+  fallbackChains:
+    web:
+    - web/kimi
+    default:
+    - '@default'

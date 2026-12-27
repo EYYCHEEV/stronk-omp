@@ -419,19 +419,8 @@ interface QueuedMessageClaim {
 }
 
 export class Agent {
-	#state: AgentState = {
-		systemPrompt: [],
-		model: getBundledModel("google", "gemini-2.5-flash-lite-preview-06-17"),
-		thinkingLevel: undefined,
-		disableReasoning: false,
-		tools: [],
-		messages: [],
-		isStreaming: false,
-		streamMessage: null,
-		pendingToolCalls: new Set<string>(),
-		error: undefined,
-	};
-	#tokenizer = new Tokenizer(this.#state.model);
+	#state: AgentState;
+	#tokenizer: Tokenizer;
 	#listeners = new Set<(e: AgentEvent) => void>();
 	#queueListeners = new Set<() => void>();
 	#pauseListeners = new Set<(paused: boolean) => void>();
@@ -601,11 +590,27 @@ export class Agent {
 	hasQueuedAsides?: AgentLoopConfig["hasQueuedAsides"];
 
 	constructor(opts: AgentOptions = {}) {
-		this.#state = { ...this.#state, ...opts.initialState };
+		this.#state = {
+			systemPrompt: [],
+			model: opts.initialState && Object.hasOwn(opts.initialState, "model")
+				? opts.initialState.model as AgentState["model"]
+				: getBundledModel("google", "gemini-2.5-flash-lite-preview-06-17"),
+			thinkingLevel: undefined,
+			disableReasoning: false,
+			tools: [],
+			messages: [],
+			isStreaming: false,
+			streamMessage: null,
+			pendingToolCalls: new Set<string>(),
+			error: undefined,
+			...opts.initialState,
+		};
 		if (opts.initialState?.messages) this.#state.messages = opts.initialState.messages.slice();
 		if (opts.initialState?.pendingToolCalls)
 			this.#state.pendingToolCalls = new Set(opts.initialState.pendingToolCalls);
-		this.#syncTokenizer(this.#state.model);
+		this.#tokenizer = new Tokenizer(this.#state.model, {
+			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(this.#state.model, this.#providerSessionState),
+		});
 		this.#convertToLlm = opts.convertToLlm || defaultConvertToLlm;
 		this.#transformContext = opts.transformContext;
 		this.#steeringMode = opts.steeringMode || "one-at-a-time";
@@ -1549,6 +1554,9 @@ export class Agent {
 	 * {@link setBeforeModelCall}, the first gate installed while a run is in
 	 * flight takes effect on the next run.
 	 */
+	/** Session admission before a direct SDK prompt or a replay can append/dequeue input. */
+	beforeSessionWork?: (signal?: AbortSignal) => void | Promise<void>;
+
 	addBeforeModelCall(fn: AgentBeforeModelCall): () => void {
 		this.#additionalBeforeModelCalls.add(fn);
 		return () => {
@@ -2086,6 +2094,8 @@ export class Agent {
 		imagesOrOptions?: ImageContent[] | AgentPromptOptions,
 		options?: AgentPromptOptions,
 	) {
+		const admission = this.beforeSessionWork?.();
+		if (admission) await admission;
 		if (this.#state.isStreaming) {
 			throw new AgentBusyError();
 		}
@@ -2153,6 +2163,8 @@ export class Agent {
 	}
 
 	async #continue(signal?: AbortSignal, options?: AgentContinueOptions) {
+		const admission = this.beforeSessionWork?.(signal);
+		if (admission) await admission;
 		if (this.#state.isStreaming) {
 			throw new AgentBusyError();
 		}

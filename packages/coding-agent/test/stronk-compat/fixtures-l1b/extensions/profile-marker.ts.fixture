@@ -1,0 +1,47 @@
+import { homedir } from "node:os";
+import { basename, dirname, resolve } from "node:path";
+
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+
+export function profileNameFromArgs(
+  args: readonly string[],
+  home = homedir(),
+  cwd = process.cwd(),
+): string | undefined {
+  const profileDirectory = resolve(home, ".omp", "profiles");
+  const configs: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index];
+    if (argument === "--") break;
+    if (argument === "--config" && args[index + 1]) {
+      configs.push(args[index + 1]);
+      index += 1;
+    } else if (argument.startsWith("--config=")) {
+      configs.push(argument.slice("--config=".length));
+    }
+  }
+  for (const config of configs) {
+    const expanded = config.startsWith("~/") ? resolve(home, config.slice(2)) : resolve(cwd, config);
+    if (dirname(expanded) !== profileDirectory) continue;
+    const filename = basename(expanded);
+    if (filename === "glm-base.yml") return "sp-glm";
+    const match = /^(sp(?:-[a-z0-9-]+)?)\.yml$/.exec(filename);
+    if (match) return match[1];
+  }
+  return undefined;
+}
+
+export function applyProfileMarker(
+  args: readonly string[],
+  environment: Record<string, string | undefined>,
+  home = homedir(),
+  cwd = process.cwd(),
+): void {
+  const profile = profileNameFromArgs(args, home, cwd) ?? environment.OMP_PROFILE ?? environment.PI_PROFILE;
+  if (profile) environment.OMP_PROFILE_NAME = profile;
+  else delete environment.OMP_PROFILE_NAME;
+}
+
+export default function profileMarkerExtension(_pi: ExtensionAPI): void {
+  applyProfileMarker(process.argv, process.env);
+}

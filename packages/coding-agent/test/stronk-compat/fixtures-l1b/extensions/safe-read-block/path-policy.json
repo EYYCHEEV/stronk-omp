@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "fixedReason": "Blocked by safe-read path policy.",
+  "protectedDirectorySegments": [".ssh", ".aliyun", "known_hosts.d", "ssh_known_hosts.d", "op-pass"],
+  "protectedBasenames": ["environ", "known_hosts", "known_hosts2", "ssh_known_hosts", "ssh_known_hosts2", "devbox-s1.token", "stronk-pages-devbox-s1.token"],
+  "protectedSuffixes": [
+    ["Library", "Preferences", "io.tailscale.ipn.macsys.plist"],
+    ["Library", "Preferences", "io.tailscale.ipn.macos.plist"],
+    ["Library", "Preferences", "io.tailscale.ipn.macos.network-extension.plist"],
+    ["Library", "Tailscale", "tailscaled.state"],
+    ["var", "lib", "tailscale", "tailscaled.state"],
+    [".codex", "auth.json"],
+    [".omp", "agent", "auth.json"],
+    [".config", "gh", "hosts.yml"],
+    [".aws", "credentials"],
+    [".config", "gcloud", "application_default_credentials.json"],
+    [".netrc"],
+    [".npmrc"]
+  ],
+  "backupDirectories": ["backup", "backups", "archive", "archives", "copies"],
+  "backupSuffixes": ["bak", "backup", "copy", "old", "orig", "save", "saved", "tmp", "swp"]
+}

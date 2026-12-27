@@ -1,0 +1,170 @@
+enabledModels:
+- kimi-code/kimi-for-coding
+- kimi-code/k3
+- kimi-code/k3.1-pro
+- moonshot/kimi-k2.7-code
+- moonshot/kimi-k2.7-code-highspeed
+- neuralwatt/glm-5.2
+- neuralwatt/glm-5.2-short
+- deepseek/deepseek-v4-pro
+- deepseek/deepseek-v4-flash
+- deepseek/deepseek-flash
+- openrouter/qwen/qwen3.6-plus
+- openrouter/qwen/qwen3.6-27b
+- openrouter/z-ai/glm-5.2
+- zai/glm-5.2
+- alibaba-coding/qwen3-coder-plus
+- alibaba-coding/qwen3-coder-next
+- alibaba-coding/qwen3.6-plus
+- openai-codex/gpt-5.5
+- openai-codex/gpt-5.4
+- openai-codex/gpt-5.4-mini
+- openai-codex/gpt-5.6-luna
+- openai-codex/gpt-5.6-terra
+- openai-codex/gpt-5.6-sol
+- openai-codex/gpt-6-astra
+- cmecloud/ZHIPU/GLM-5.2
+- cdm-ai/qwen3.8-27b
+- cdm-ai/qwen3.8-flash-next
+- stronk-ai/GLM-5.3-Flash
+- stronk-ai/deepseek-flash-v4.1-1017
+modelRoles:
+  default: openai-codex/gpt-6-astra:max
+  smol: openai-codex/gpt-5.6-sol:medium
+  slow: openai-codex/gpt-5.6-sol:high
+  plan: openai-codex/gpt-5.6-sol:high
+  planner: openai-codex/gpt-6-astra:xhigh
+  designer: openai-codex/gpt-5.6-sol:xhigh
+  task: openai-codex/gpt-5.6-sol:high
+  advisor: openai-codex/gpt-5.6-sol:high
+  vision: openai-codex/gpt-5.6-sol:high
+  commit: openai-codex/gpt-5.6-sol:medium
+  tiny: openai-codex/gpt-5.6-luna:medium
+  web: openai-codex/gpt-5.6-luna
+defaultThinkingLevel: xhigh
+disabledProviders:
+- abliteration
+- aiand
+- aimlapi
+- alibaba-coding-plan
+- alibaba-token-plan
+- amazon-bedrock
+- antigravity-cli
+- apple
+- azure
+- baseten
+- bedrock-mantle
+- bifrost
+- cerebras
+- charm-hyper
+- chutes
+- cline-pass
+- cloudflare-ai-gateway
+- cloudflare-workers-ai
+- commandcode
+- coralbricks
+- coreweave
+- cursor
+- deepinfra
+- devin
+- factory-droid
+- firepass
+- fireworks
+- github-copilot
+- gitlab-duo
+- gitlab-duo-agent
+- gmi-cloud
+- google-gemini-cli
+- google-vertex
+- groq
+- helmcode
+- huggingface
+- inception
+- kilo
+- kiro
+- liquid
+- litellm
+- llama.cpp
+- lm-studio
+- meta
+- minimax
+- minimax-code
+- minimax-code-cn
+- mistral
+- modal
+- modular
+- muse-code
+- nace
+- nanogpt
+- novita
+- nvidia
+- ollama
+- ollama-cloud
+- openai
+- opencode-go
+- opencode-zen
+- otari
+- qianfan
+- qwen-portal
+- sakana
+- sambanova
+- scaleway
+- siliconflow
+- siliconflow-cn
+- singularityapi-dev
+- singularityapi-tech
+- snowflake
+- stepfun
+- synthetic
+- together
+- typesafe
+- umans
+- venice
+- vercel-ai-gateway
+- vllm
+- wafer-serverless
+- xiaomi
+- xiaomi-token-plan-ams
+- xiaomi-token-plan-cn
+- xiaomi-token-plan-sgp
+- yolo-auto
+- zenmux
+- zhipu-coding-plan
+task:
+  agentModelOverrides:
+    planner: '@planner'
+    security-reviewer: openai-codex/gpt-5.6-sol:xhigh
+    scout: openai-codex/gpt-5.6-sol:medium
+retry:
+  fallbackChains:
+    default:
+    - openai-codex/gpt-5.6-sol
+    web:
+    - web/kimi
+    - web/exa
+    - web/tavily
+    - web/brave
+    - web/parallel
+    - web/perplexity
+    - google/gemini-2.5-flash
+    - google-antigravity/gemini-2.5-flash
+    - anthropic/claude-haiku-4-5
+    - openai-codex/gpt-5.6-sol
+    - xai/grok-4.5
+    - xai-oauth/grok-4.5
+    - web/zai
+    - web/tinyfish
+    - web/jina
+    - web/kagi
+    - web/firecrawl
+    - web/synthetic
+    - web/ollama
+    - web/searxng
+    - web/startpage
+    - web/duckduckgo
+    - web/ecosia
+    - web/google
+    - web/mojeek
+    - web/public
+advisor:
+  enabled: false

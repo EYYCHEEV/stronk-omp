@@ -1,0 +1,20 @@
+import type { Component } from "@oh-my-pi/pi-tui";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+
+/**
+ * Display-only divider rendered below each visible assistant thinking block,
+ * marking the reasoning -> final-answer boundary. Registered via
+ * `registerAssistantThinkingRenderer`; appended below every visible thinking
+ * block. Does not mutate messages.
+ *
+ * `render(width)` is the pi-tui Component contract — called per-frame with the
+ * current terminal width, so the bar always spans the full viewport.
+ */
+export default function (pi: ExtensionAPI): void {
+	pi.registerAssistantThinkingRenderer((_context, theme): Component => ({
+		render(width: number): readonly string[] {
+			const bar = "─".repeat(Math.max(1, width));
+			return [theme.fg("muted", bar)];
+		},
+	}));
+}
